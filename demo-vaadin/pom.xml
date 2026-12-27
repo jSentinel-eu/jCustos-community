@@ -157,6 +157,17 @@
             <version>1.0.0</version>
             <scope>test</scope>
         </dependency>
+        <!--
+          SL111: an embedded Jetty - the container jetty:run starts - deploys the
+          demo's real web.xml in SessionTrackingModeJettyTest, which checks that a
+          session id in the URL (;jsessionid=...) is not accepted.
+        -->
+        <dependency>
+            <groupId>org.eclipse.jetty.ee11</groupId>
+            <artifactId>jetty-ee11-webapp</artifactId>
+            <version>${jetty.version}</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

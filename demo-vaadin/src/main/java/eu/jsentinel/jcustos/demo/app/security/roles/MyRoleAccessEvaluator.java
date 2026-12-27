@@ -36,7 +36,11 @@ import static java.util.Arrays.stream;
 /**
  * Role-based access evaluator for the demo application.
  * <ul>
- *   <li>No subject in the SubjectStore: reroute to the login view.</li>
+ *   <li>No subject in the SubjectStore: reroute to the login view. This check runs first,
+ *       whatever the annotation requires (SL084).</li>
+ *   <li>Empty role list ({@code @VisibleFor({})}): any signed-in subject is granted, never
+ *       an anonymous visitor - the semantics of the library's
+ *       {@code RoleBasedAccessEvaluator} (JS-SEC-011).</li>
  *   <li>Subject without any of the required roles: forward to {@link MainView}, the home of
  *       every signed-in subject. {@code MainView} must admit every signed-in subject
  *       ({@code @SecureRoute()}): a denial that forwards to the denied view itself ends in
@@ -51,6 +55,14 @@ public class MyRoleAccessEvaluator
   @Override
   public AccessDecision evaluate(AccessContext context, VisibleFor annotation) {
 
+    // SL084 (CWE-863): authenticate first, as RoleBasedAccessEvaluator does since JS-SEC-011.
+    // An empty role list means "any signed-in subject", never "anyone", so the subject check
+    // runs before the empty-roles short-circuit.
+    var currentSubject = SubjectStores.subjectStore().currentSubject(MyUser.class);
+    if (currentSubject.isEmpty()) {
+      return AccessDecision.denied(MyLoginView.NAV, false);
+    }
+
     Set<RoleName> requiredRoles = stream(annotation.value())
         .map(Enum::name)
         .map(RoleName::new)
@@ -58,11 +70,6 @@ public class MyRoleAccessEvaluator
 
     if (requiredRoles.isEmpty()) {
       return AccessDecision.granted();
-    }
-
-    var currentSubject = SubjectStores.subjectStore().currentSubject(MyUser.class);
-    if (currentSubject.isEmpty()) {
-      return AccessDecision.denied(MyLoginView.NAV, false);
     }
 
     AuthorizationService<MyUser> authorizationService =

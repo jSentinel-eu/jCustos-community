@@ -51,8 +51,17 @@ public class {{SUBJECT_PREFIX}}LoginView
    */
   public static final String REASON_SUBJECT_REMOVED = "subject-removed-during-login";
 
+  /**
+   * Audit reason of a login whose session could not be recorded in the session inventory
+   * (SL106): an unrecorded session cannot be revoked, so the login is undone.
+   */
+  public static final String REASON_SESSION_NOT_RECORDED = "session-not-recorded";
+
   private final AuthenticationService<Credentials, {{SUBJECT_TYPE}}> authenticationService
       = JCustosServiceResolver.authenticationService();
+
+  /** SL106: set by {@link #onSessionRotated} when the session could not be recorded. */
+  private boolean sessionNotRecorded;
 
   @Override
   public void beforeEnter(BeforeEnterEvent event) {
@@ -87,6 +96,11 @@ public class {{SUBJECT_PREFIX}}LoginView
    */
   @Override
   public void navigateToApp() {
+    if (sessionNotRecorded) {
+      // SL106: onSessionRotated has ended the session - the login is refused
+      reactOnUndoneLogin();
+      return;
+    }
     if (!refreshBoundSubject()) {
       return;
     }
@@ -131,14 +145,7 @@ public class {{SUBJECT_PREFIX}}LoginView
     if (fresh.isEmpty()) {
       logger().warn("Login refused: the account was removed while the login was in progress.");
       VaadinSessionRevocation.endCurrentSession(REASON_SUBJECT_REMOVED);
-      try {
-        reactOnFailedLogin();
-      } catch (RuntimeException reactionFailure) {
-        // the session of this UI has just been ended; a reaction that cannot render in it
-        // must not turn the refusal into an error page
-        logger().warn("reactOnFailedLogin failed after the login was undone: {}",
-            reactionFailure.getClass().getName());
-      }
+      reactOnUndoneLogin();
       return false;
     }
     if (!fresh.get().equals(bound.get())) {
@@ -147,15 +154,36 @@ public class {{SUBJECT_PREFIX}}LoginView
     return true;
   }
 
+  /** Tells the user that the login failed, after the session of the login has been ended. */
+  private void reactOnUndoneLogin() {
+    try {
+      reactOnFailedLogin();
+    } catch (RuntimeException reactionFailure) {
+      // the session of this UI has just been ended; a reaction that cannot render in it
+      // must not turn the refusal into an error page
+      logger().warn("reactOnFailedLogin failed after the login was undone: {}",
+          reactionFailure.getClass().getName());
+    }
+  }
+
   /**
    * JS-SEC-060 (CWE-384): the session is recorded only after the HTTP session
    * id rotated, so the inventory row carries the id that lives on. Recording
    * inside {@link #checkCredentials()} would persist the retired id.
+   * <p>
+   * SL106 (CWE-390, CWE-613): a session that cannot be recorded cannot be revoked by an
+   * administrator either, so it does not stay signed in. The session ends with
+   * {@value #REASON_SESSION_NOT_RECORDED} and {@link #navigateToApp()} refuses the login.
    */
   @Override
   protected void onSessionRotated(String previousSessionId, String currentSessionId) {
+    sessionNotRecorded = false;
     SubjectStores.subjectStore().currentSubject({{SUBJECT_TYPE}}.class)
-        .ifPresent(user -> recordSession(user, currentSessionId));
+        .filter(user -> !recordSession(user, currentSessionId))
+        .ifPresent(user -> {
+          sessionNotRecorded = true;
+          VaadinSessionRevocation.endCurrentSession(REASON_SESSION_NOT_RECORDED);
+        });
   }
 
   /**
@@ -165,11 +193,17 @@ public class {{SUBJECT_PREFIX}}LoginView
    * whoever reads the inventory must not be able to take the session over
    * (JS-SEC-117, CWE-522). The per-request revocation check and
    * {@code VaadinSessionRevocation.revoke} look the live session up by the
-   * same reference. Best-effort: any failure is swallowed — session
-   * bookkeeping must not block login.
+   * same reference.
+   * <p>
+   * SL106 (CWE-390): a failure is not swallowed. It is logged at WARN with the class of the
+   * exception only - neither the message nor the session id, which is the session cookie -
+   * and reported as {@code false}, so {@link #onSessionRotated(String, String)} ends the
+   * session. A Vaadin session without an HTTP session id has nothing to record.
+   *
+   * @return {@code false} if the store refused the record
    */
-  private static void recordSession({{SUBJECT_TYPE}} user, String sessionId) {
-    if (sessionId == null || sessionId.isBlank()) return;
+  private boolean recordSession({{SUBJECT_TYPE}} user, String sessionId) {
+    if (sessionId == null || sessionId.isBlank()) return true;
     try {
       Instant now = Instant.now(Clock.systemUTC());
       SessionStoreProvider.sessionStore().save(new SessionRecord(
@@ -179,8 +213,12 @@ public class {{SUBJECT_PREFIX}}LoginView
           now, now,
           JCustosVersion.INITIAL,
           SessionStatus.ACTIVE));
-    } catch (RuntimeException ignored) {
-      // session bookkeeping must not block login
+      return true;
+    } catch (RuntimeException failure) {
+      logger().warn("The session could not be recorded in the session inventory ({}); the "
+          + "login is undone, because an unrecorded session cannot be revoked",
+          failure.getClass().getName());
+      return false;
     }
   }
 }

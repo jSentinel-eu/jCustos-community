@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.app.security.services;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.autoservice.api.JCustosAutoService;
 import eu.jsentinel.jcustos.authorization.api.permissions.HasPermissions;
@@ -83,12 +84,27 @@ public class MyAuthorizationService
   @Override
   public HasPermissions permissionsFor(MyUser subject) {
     Objects.requireNonNull(subject);
-    Set<RoleName> roles = subject.roles().stream()
+    Set<PermissionName> permissions = permissionsOf(subject.roles());
+    return () -> List.copyOf(permissions);
+  }
+
+  /**
+   * The permissions the given roles carry together, from the demo's role table. The role
+   * administration compares them to decide whether an administrator may grant a role or
+   * change an account (SL098, CWE-269): only what lies within the administrator's own
+   * permissions.
+   *
+   * @param roles the roles; never {@code null}
+   * @return the union of their permissions, unmodifiable
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static Set<PermissionName> permissionsOf(Set<AuthorizationRole> roles) {
+    Objects.requireNonNull(roles, "roles");
+    Set<RoleName> names = roles.stream()
         .map(MyAuthorizationService::roleName)
         .collect(Collectors.toSet());
-    Set<PermissionName> permissions =
-        RolePermissionResolver.permissionsForRoles(roles, ROLE_PERMISSIONS);
-    return () -> List.copyOf(permissions);
+    return Set.copyOf(RolePermissionResolver.permissionsForRoles(names, ROLE_PERMISSIONS));
   }
 
   private static RoleName roleName(AuthorizationRole role) {

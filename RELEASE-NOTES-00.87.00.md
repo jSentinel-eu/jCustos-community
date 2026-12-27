@@ -1883,6 +1883,51 @@ deploy.
 | `Credentials` (`demo-vaadin`, `demo-vaadin-rest-client`, the four `demo-jcustos-vaadin*` modules, `Credentials.java.tmpl` of the `jcustos-vaadin` skill), `LoginResult.Authenticated`, `BootstrapAdminRequest` (`demo-vaadin-rest-client`), CWE-532 | `toString()` prints `***` for the password, the bearer token and the bootstrap token; user name, display name and e-mail address stay. Until 00.86.00 the generated record `toString()` wrote them in plain text into any log line or exception message that formatted the record. |
 | Tests | `SecretBearingRecordToStringGuardTest` (new in `demo-vaadin` and `demo-vaadin-rest-client`, the class-file check of `jCustos-rest`): no record with a secret component uses the generated `toString()`. `CredentialsToStringTest`, `SecretBearingRecordsToStringTest` (new) with synthetic values; `HttpDemoBackendClientTest.loginResultMasksToken` against the real demo server. |
 
+### An empty role list in the Vaadin demos means "signed in", never "anyone" (SL084)
+
+| Area | Change |
+|---|---|
+| `MyRoleAccessEvaluator` (`demo-vaadin`), `RoleAccessEvaluator` (the four `demo-jcustos-vaadin*` modules, `RoleAccessEvaluator.java.tmpl` of the `jcustos-vaadin` skill), CWE-863, behaviour change | The subject is looked up before the role list is read, as `RoleBasedAccessEvaluator` does since JS-SEC-011: an anonymous visitor of a route whose role list is empty - `@VisibleFor({})`, or a custom `@JCustosAnnotation` whose `value()` defaults to `{}` - is sent to the login view; any signed-in subject is admitted. Until 00.86.00 the evaluators granted an empty list before they looked for a subject. |
+| `MySessionAccessor` (`demo-vaadin`), behaviour change | `isCurrentUserAuthorizedFor(...)` answers `false` without a signed-in subject and for a `null` or empty role array, also for a subject with every role; the new `isAuthenticated()` is the explicit "signed in" check. `MainView` adds the always-visible "Demo Useless" tab without a check. |
+| Tests | `MyRoleAccessEvaluatorTest`, `MySessionAccessorTest` (empty list anonymous and signed in, `isAuthenticated`); `RoleAccessEvaluatorTest` (new in the four `demo-jcustos-vaadin*` modules); `EmptyVisibleForBrowserlessTest` (new, `demo-vaadin`): an anonymous visitor of a `@VisibleFor({})` route ends on the login view, after a real login the route is shown. `SkillTemplateParityTest` checks the evaluator template. |
+
+### The Vaadin demos log no raw user name (SL089)
+
+| Area | Change |
+|---|---|
+| `MyLoginView` (`demo-vaadin`, `demo-vaadin-rest-client`), CWE-117, CWE-532 | The log lines of a failed, throttled or unchecked login carry no user name any more ("Login failed", "Login throttled", "Login could not be checked by the backend"). Until 00.86.00 the raw value of the user-name field was logged: a line break in it forged a log line, and a password typed into the field landed in the log. |
+| `LoginView.username()` (`jCustos-vaadin`), Javadoc | States that the value is unvalidated client input and must not be logged raw; `LogFieldScrubber.scrub(...)` or a line without the name. |
+| `jcustos-vaadin-hardening` skill | New pitfall "No raw values of input fields in the log". |
+| Tests | `LoginLogLinesBrowserlessTest` (new in `demo-vaadin` and `demo-vaadin-rest-client`, the real login view and, for the REST client, the real `DemoRestServer` on the loopback interface; the log is read from the test binding on `System.err`): a user name with a line break forges no line, a password in the user-name field reaches no log line of the demo, also once the attempts are throttled and when the backend cannot be reached. |
+
+### Administrators of the demo grant and revoke only within their own rights (SL098)
+
+| Area | Change |
+|---|---|
+| `AdminRolesView` (`demo-vaadin`), CWE-269, CWE-863, behaviour change | Every change is checked against the current directory records of the signed-in administrator and of the target account - never against the copy the grid row captured at its last refresh, so an account promoted in another session meanwhile is judged by its new roles, and an account that is gone is not changed: a role may be granted or revoked only when its permissions lie within the administrator's own (`MyAuthorizationService.permissionsOf`), an account may be changed or deleted only when its rights do not exceed the administrator's, and no administrator changes or deletes their own account. A refusal changes nothing, shows the reason and is audited as `ActionDenied` (`admin:roles:assign:<ROLE>`, `admin:roles:revoke:<ROLE>`, `admin:users:create:<ROLE>`, `admin:users:delete`). The role lists of the grid and of the dialog "New user" offer only the grantable roles. Until 00.86.00 a `Q_ADMIN`, who holds `admin:roles` and `admin:sessions` but not `audit:purge`, could grant `ADMIN` to themselves or to anybody, create administrators and delete or demote every other administrator. |
+| `MyAuthorizationService.permissionsOf(Set)` (`demo-vaadin`, new) | The permissions of a set of roles, the same mapping `permissionsFor` uses. |
+| Tests | `AdminRolesViewAuthorityBrowserlessTest` (new, the real directory and the real view): a `Q_ADMIN` grants `ADMIN` neither to themselves nor to others, creates no administrator and neither demotes nor deletes an administrator; `NERD` stays grantable; an administrator grants `ADMIN` to another account but cannot change their own; the role lists; an account promoted to `ADMIN` directly in the directory after the grid was rendered is neither demoted nor deleted through the stale row (`qAdminCannotChangeAnAccountPromotedBehindTheView`). `AccountUniquenessBrowserlessTest`: changes of the own row are refused; the directory still refuses to remove the last administrator (`directoryKeepsTheLastAdministrator`). |
+| Skill templates | Checked: the demos generated from the `jcustos-vaadin*` skills know `ADMIN` and `USER` only, and only `ADMIN` holds `admin:roles`; no change needed. |
+
+### The session inventory of the Vaadin demos follows sign-out and session end (SL106)
+
+| Area | Change |
+|---|---|
+| `MainView`, `BootstrapServiceInitListener`, `DemoSessionStoreProvider` (`demo-vaadin`), CWE-613, CWE-770 | Sign-out removes the session's record, and a session-destroy listener, registered for every Vaadin service, removes the `ACTIVE` record of a session the container ends (idle timeout, invalidation); a `REVOKED` record stays, so every node that shares the store keeps refusing the session. The record id is kept in the Vaadin session. The store is a `SweepingSessionStore` over `TimeoutSessionPolicy.secureDefault("login")`: a record past the absolute lifetime of 12 hours reads as `EXPIRED`, a terminal record is dropped after 30 days. Until 00.86.00 every login left an `ACTIVE` record in `/admin/sessions` for the lifetime of the JVM. |
+| `MyLoginView` (`demo-vaadin`, the four `demo-jcustos-vaadin*` modules, `MyLoginView.java.tmpl` of the `jcustos-vaadin` and `jcustos-vaadin-persistence` skills), CWE-390, behaviour change | A login whose record cannot be saved is undone: the session ends with the reason `session-not-recorded` (`REASON_SESSION_NOT_RECORDED`, new), a WARN line names the exception class only - never its message or the session id - and the login view shows the refusal. Until 00.86.00 the failure was swallowed (in `demo-jcustos-vaadin-rest-client` logged), and the session stayed signed in where no administrator could revoke it. |
+| `SessionStoreProvider` (`demo-jcustos-vaadin`, `demo-jcustos-vaadin-rest-client`, `SessionStoreProvider.java.tmpl` of the `jcustos-vaadin` skill) | The same sweeping store over the in-memory store. |
+| Tests | `SessionInventoryLifecycleBrowserlessTest` (new, `demo-vaadin`, the real login view, the real sign-out and the demo's destroy listener): one `ACTIVE` record after a login, none after sign-out, ten rounds do not grow the store, the destroy path removes the record, a store whose `save` fails ends the session with its own reason and logs the exception class only. `DemoSessionStoreProviderTest` (new): the store sweeps, a record older than the absolute lifetime reads as `EXPIRED`; on a store built like the shared one with a clock the test moves, a `REVOKED` record is still read one minute before the 30-day retention ends and is gone one second after it, and an `EXPIRED` record is dropped once the retention has passed. `SessionNotRecordedBrowserlessTest` (new, `demo-jcustos-vaadin-hardening` and `demo-jcustos-vaadin-persistence`, the real login view and a real Eclipse-Store storage with a session store of two records full of fresh revocations, which refuses a new session with `persistence/session-store-capacity-exceeded`): the login is undone with `session-not-recorded`, no subject stays bound, the WARN line names the exception class only and not the session id. `SkillTemplateParityTest` (`demo-jcustos-vaadin`) checks the store template. |
+| `DemoSessionStoreProvider` (`demo-vaadin`) | The store can no longer be replaced from outside the package: the test seam is package-private and reached from the test sources only, so application code copied from the demo cannot swap the inventory store - logins recorded in a swapped store would land where the per-request revocation check never looks. The store is built on one clock for the lifetime policy and the sweep (`TimeoutSessionPolicy.Config.defaults("login")` on the system UTC clock, the same thresholds as `secureDefault("login")`). |
+| Known gaps | The demos generated from the skills do not yet remove the record at sign-out or session end; the sweep bounds their stores. The undo of a login whose record cannot be saved is tested at run time in `demo-vaadin`, `demo-jcustos-vaadin-hardening` and `demo-jcustos-vaadin-persistence`, but not in `demo-jcustos-vaadin` and `demo-jcustos-vaadin-rest-client`: their in-memory store cannot fail and offers no seam to replace it, and the reference code is not to teach one (decision SL106-D1). Both gaps are carried over as SL106-F1. |
+
+### The Vaadin demos track the session by the cookie alone (SL111)
+
+| Area | Change |
+|---|---|
+| `web.xml` (`demo-vaadin`, `demo-vaadin-rest-client`, the four `demo-jcustos-vaadin*` modules, `web.xml.tmpl` of the `jcustos-vaadin` skill), CWE-598, CWE-384 | `<session-config>` declares `<tracking-mode>COOKIE</tracking-mode>`. Until 00.86.00 the container also accepted a session id from the URL (`;jsessionid=...`): it could leak through access logs and `Referer` headers, and a link could make a first request run in a session the sender knew. The login rotation already kept such an id out of the signed-in session. |
+| `jcustos-vaadin` skill | Names the cookie-only tracking and, for an existing descriptor, the element to merge into `<session-config>`. Installed copies of the skill reach the change only through a new installation (SB35). |
+| Tests | `SessionCookieConfigTest` (all six demos): exactly one `<tracking-mode>`, `COOKIE`, inside `<session-config>`. `SessionTrackingModeJettyTest` (new, `demo-vaadin`, an embedded Jetty 12.1 ee11 on the loopback interface deploying the real descriptor; `jetty-ee11-webapp` is a new test dependency): the effective tracking modes are `[COOKIE]`, a request without a cookie that names a known id in its URL gets a new session and a cookie for it. Without the element both tests fail (`[COOKIE, URL]`, the known session is joined). `SkillTemplateParityTest` (`demo-jcustos-vaadin`) checks `web.xml.tmpl` against the demo's descriptor. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -3475,3 +3520,22 @@ deploying, check:
   (no-argument constructor) as a filter bean there. `metadata-complete` does not stop the
   initialiser; a `web.xml` whose `<absolute-ordering>` leaves the jCustos-vaadin jar out does, and
   registers the filter itself as `jcustos-security-headers`.
+- **Empty role lists in code copied from the Vaadin demos (SL084), behaviour change.** A copy of
+  `MyRoleAccessEvaluator` or of the skill's `RoleAccessEvaluator` moves the subject check above the
+  empty-list check, so `@VisibleFor({})` admits signed-in subjects only. A copy of
+  `MySessionAccessor.isCurrentUserAuthorizedFor` answers `false` for an empty or `null` list; use
+  `isAuthenticated()` where "signed in" is meant, and show content for everyone without a check.
+- **Role administration of demo-vaadin within the administrator's own rights (SL098), behaviour
+  change.** A `Q_ADMIN` can no longer grant, revoke or create `ADMIN`, nor change or delete an
+  account with more rights than their own, and no administrator changes their own account -
+  another administrator does that. Code copied from `AdminRolesView` takes over the check of the
+  fresh directory records of the administrator and of the target account before every change.
+- **Session inventory of the Vaadin demos (SL106), behaviour change.** Signed-out and ended sessions
+  disappear from `/admin/sessions`, and a login whose session record cannot be saved ends at once
+  with `session-not-recorded`. Code copied from the demo removes the record at sign-out and on
+  session destroy, wraps its store in a `SweepingSessionStore` and no longer swallows a failing
+  `save`.
+- **Cookie-only session tracking (SL111), behaviour change.** Applications that took over the
+  descriptor of a demo or of the `jcustos-vaadin` skill add `<tracking-mode>COOKIE</tracking-mode>`
+  after `<cookie-config>` inside `<session-config>`. Clients without cookies can no longer carry
+  the session in the URL; Vaadin needs the cookie anyway.

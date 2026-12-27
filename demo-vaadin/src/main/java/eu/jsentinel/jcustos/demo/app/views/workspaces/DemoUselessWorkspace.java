@@ -41,9 +41,9 @@ public class DemoUselessWorkspace extends Composite<Div> {
     header.setSpacing(true);
 
     Paragraph description = new Paragraph(
-        "Experimental sandbox. This tab demonstrates the "
-        + "isCurrentUserAuthorizedFor(null) check — it is always visible because "
-        + "a null role list is treated as 'no restriction'.");
+        "Experimental sandbox. This tab is always visible because the drawer adds it "
+        + "without a role check. An empty or null role list is no shortcut for "
+        + "'no restriction': isCurrentUserAuthorizedFor() grants nothing for it.");
 
     VerticalLayout content = new VerticalLayout(
         badge, header, description,

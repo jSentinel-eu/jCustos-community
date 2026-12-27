@@ -244,6 +244,20 @@ stream. The bootstrap reports the state as `audit/logging-sink-disabled` -
 without `.storeBacked(...)` an ERROR in STRICT, which refuses the start,
 otherwise a WARNING.
 
+### No raw values of input fields in the log (SL089)
+
+`LoginView.username()` returns what the client sent, line breaks and
+control characters included; the field's maximum length is a client-side
+hint only. A log line such as `logger().info("Login failed for user {}",
+username())` lets an anonymous visitor forge log lines (CWE-117), and a
+password typed into the user-name field lands in the log (CWE-532). Log the
+event without the name (`logger().info("Login throttled")`); the library's
+audit events (`LoginFailed`, `BruteForceLimitReached`) already record the
+name filtered. Where a value is needed for troubleshooting, pass it through
+`LogFieldScrubber.scrub(...)` and log it at DEBUG - and never in
+`checkCredentials()`, where it is not yet certain that the value is a user
+name. The rule holds for every input field, not only the login form.
+
 ### Drift detection requires BOTH SPIs
 
 `JCustosVersionStore` + `SubjectIdResolver` must BOTH be SPI-registered

@@ -24,6 +24,7 @@ import eu.jsentinel.jcustos.demo.app.security.model.Credentials;
 import eu.jsentinel.jcustos.demo.app.security.model.DemoUserDirectory;
 import eu.jsentinel.jcustos.demo.app.security.model.DemoUserDirectoryProvider;
 import eu.jsentinel.jcustos.demo.app.security.model.MyUser;
+import eu.jsentinel.jcustos.demo.app.security.model.UserDirectoryError;
 import eu.jsentinel.jcustos.demo.app.security.roles.AuthorizationRole;
 import eu.jsentinel.jcustos.demo.app.views.AdminRolesView;
 import eu.jsentinel.jcustos.demo.app.views.MyLoginView;
@@ -108,6 +109,9 @@ class AccountUniquenessBrowserlessTest extends BrowserlessTest {
 
   @Test
   @DisplayName("Delete on the only administrator is refused: the account stays, the view warns")
+  // SL098: the only administrator is the signed-in one, and the own account is never
+  // changeable in the view - the refusal comes before the directory's last-administrator
+  // guard, which directoryKeepsTheLastAdministrator covers
   void lastAdministratorIsNotDeleted() {
     navigateAsAdmin();
     GridTester<Grid<MyUser>, MyUser> grid = grid();
@@ -118,11 +122,12 @@ class AccountUniquenessBrowserlessTest extends BrowserlessTest {
     assertEquals(Optional.of(ADMIN), directory().findById(ADMIN.id()),
         "the last administrator must not be deleted");
     assertTrue(directory().hasAnyAdministrator());
-    assertNotification("last administrator");
+    assertNotification("your own account");
   }
 
   @Test
   @DisplayName("Revoke ADMIN on the only administrator is refused: the role stays, the view warns")
+  // SL098: refused as a change of the own account, see lastAdministratorIsNotDeleted
   void lastAdministratorKeepsTheAdminRole() {
     navigateAsAdmin();
     GridTester<Grid<MyUser>, MyUser> grid = grid();
@@ -137,7 +142,18 @@ class AccountUniquenessBrowserlessTest extends BrowserlessTest {
 
     assertEquals(Optional.of(ADMIN), directory().findById(ADMIN.id()),
         "the last administrator must keep the ADMIN role");
-    assertNotification("last administrator");
+    assertNotification("your own account");
+  }
+
+  @Test
+  @DisplayName("the directory itself refuses to delete the last administrator or revoke its ADMIN role")
+  void directoryKeepsTheLastAdministrator() {
+    assertEquals(Optional.of(UserDirectoryError.LAST_ADMINISTRATOR),
+        directory().deleteUser(ADMIN.id()).fold(user -> Optional.empty(), Optional::of));
+    assertEquals(Optional.of(UserDirectoryError.LAST_ADMINISTRATOR),
+        directory().revokeRole(ADMIN.id(), AuthorizationRole.ADMIN)
+            .fold(user -> Optional.empty(), Optional::of));
+    assertEquals(Optional.of(ADMIN), directory().findById(ADMIN.id()));
   }
 
   @Test

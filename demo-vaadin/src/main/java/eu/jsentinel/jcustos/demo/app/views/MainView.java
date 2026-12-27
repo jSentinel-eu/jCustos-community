@@ -20,6 +20,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.demo.app.security.model.MyUser;
 import eu.jsentinel.jcustos.demo.app.security.roles.AuthorizationRole;
+import eu.jsentinel.jcustos.demo.app.security.services.DemoSessionStoreProvider;
 import eu.jsentinel.jcustos.demo.app.views.components.PermissionDemoCard;
 import eu.jsentinel.jcustos.demo.app.views.components.ViewNavigationCard;
 import eu.jsentinel.jcustos.demo.app.views.workspaces.*;
@@ -41,6 +42,7 @@ import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.component.tabs.Tab;
 import com.vaadin.flow.component.tabs.Tabs;
 import com.vaadin.flow.router.Route;
+import com.vaadin.flow.server.VaadinSession;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -110,7 +112,8 @@ public class MainView
     if (isCurrentUserAuthorizedFor(ADMIN, NERD)) tabs.add(nerdTab());
     if (isCurrentUserAuthorizedFor(USER)) tabs.add(userTab());
     tabs.add(publicAllTab());
-    if (isCurrentUserAuthorizedFor(null)) tabs.add(demoUselessTab());
+    // SL084: always visible, so added without a check - an empty role list grants nothing
+    tabs.add(demoUselessTab());
 
     tabs.addSelectedChangeListener(event -> setContent(tab2Workspace.get(event.getSelectedTab())));
     return tabs;
@@ -272,6 +275,11 @@ public class MainView
             .map(u -> SubjectId.of(
                 String.valueOf(u.id())))
             .orElse(SubjectId.of("anonymous"));
+    // SL106 (CWE-613): the session ends here, so its inventory record goes with it - an ended
+    // session no longer shows as ACTIVE in AdminSessionsView. The record is removed before the
+    // logout closes the session; the per-request revocation
+    // check treats a record that was seen and is gone as revoked.
+    DemoSessionStoreProvider.forget(VaadinSession.getCurrent());
     LOGOUT_SERVICE.logout(subjectId,
         eu.jsentinel.jcustos.logout.LogoutScope.CurrentSession);
   }

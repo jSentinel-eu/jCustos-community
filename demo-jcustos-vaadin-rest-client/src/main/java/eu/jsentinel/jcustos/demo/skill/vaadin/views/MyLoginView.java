@@ -19,6 +19,7 @@ import com.vaadin.flow.router.Route;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.Credentials;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.User;
+import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -50,6 +51,17 @@ public class MyLoginView extends LoginView implements HasLogger {
    */
   public static final String MSG_TOO_MANY_SIGN_INS =
       "Too many sign-ins right now, please try again in %d seconds.";
+
+  /**
+   * Audit reason of a login whose session could not be recorded in the session inventory
+   * (SL106): an unrecorded session cannot be revoked, so the login is undone.
+   *
+   * @since 00.87.00
+   */
+  public static final String REASON_SESSION_NOT_RECORDED = "session-not-recorded";
+
+  /** SL106: set by {@link #onSessionRotated} when the session could not be recorded. */
+  private boolean sessionNotRecorded;
 
   /**
    * {@inheritDoc}
@@ -94,6 +106,18 @@ public class MyLoginView extends LoginView implements HasLogger {
 
   @Override
   public void navigateToApp() {
+    if (sessionNotRecorded) {
+      // SL106: onSessionRotated has ended the session - the login is refused
+      try {
+        reactOnFailedLogin();
+      } catch (RuntimeException reactionFailure) {
+        // the session of this UI has just been ended; a reaction that cannot render in it
+        // must not turn the refusal into an error page
+        logger().warn("reactOnFailedLogin failed after the login was undone: {}",
+            reactionFailure.getClass().getName());
+      }
+      return;
+    }
     UI.getCurrent().navigate(DashboardView.class);
   }
 
@@ -104,24 +128,35 @@ public class MyLoginView extends LoginView implements HasLogger {
    * per-request revocation check finds no record to refuse. Recording only after the
    * rotation keeps the id that lives on, not the retired pre-login id (JS-SEC-060,
    * CWE-384); recording inside {@link #checkCredentials()} would persist the retired id.
+   * <p>
+   * SL106 (CWE-390, CWE-613): a session that cannot be recorded cannot be revoked by an
+   * administrator either, so it does not stay signed in. The session ends with
+   * {@value #REASON_SESSION_NOT_RECORDED} and {@link #navigateToApp()} refuses the login.
    */
   @Override
   protected void onSessionRotated(String previousSessionId, String currentSessionId) {
+    sessionNotRecorded = false;
     SubjectStores.subjectStore().currentSubject(User.class)
-        .ifPresent(user -> recordSession(user, currentSessionId));
+        .filter(user -> !recordSession(user, currentSessionId))
+        .ifPresent(user -> {
+          sessionNotRecorded = true;
+          VaadinSessionRevocation.endCurrentSession(REASON_SESSION_NOT_RECORDED);
+        });
   }
 
   /**
    * Saves an {@code ACTIVE} {@link SessionRecord} for {@code user} into the store the
    * bootstrap registered. The record is keyed by the reference of the session id, never by
    * the id itself: the id is the session cookie, and whoever reads the inventory must not be
-   * able to take the session over (JS-SEC-117, CWE-522). Session bookkeeping must not block
-   * the login, so a failure is logged - with the exception class only, never an id
-   * (XR09-3, CWE-532) - and the login goes on.
+   * able to take the session over (JS-SEC-117, CWE-522). A failure is logged - with the
+   * exception class only, never an id (XR09-3, CWE-532) - and reported as {@code false}: since
+   * SL106 (CWE-390) the login does not go on, because an unrecorded session cannot be revoked.
+   *
+   * @return {@code false} if the store refused the record
    */
-  private void recordSession(User user, String sessionId) {
+  private boolean recordSession(User user, String sessionId) {
     if (sessionId == null || sessionId.isBlank()) {
-      return;
+      return true;
     }
     try {
       Instant now = Instant.now(Clock.systemUTC());
@@ -132,8 +167,11 @@ public class MyLoginView extends LoginView implements HasLogger {
           now, now,
           JCustosVersion.INITIAL,
           SessionStatus.ACTIVE));
+      return true;
     } catch (RuntimeException failure) {
-      logger().warn("Could not record the session: {}", failure.getClass().getName());
+      logger().warn("Could not record the session: {}; the login is undone",
+          failure.getClass().getName());
+      return false;
     }
   }
 }

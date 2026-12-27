@@ -56,8 +56,26 @@ class MyRoleAccessEvaluatorTest {
   }
 
   @Test
-  @DisplayName("Empty @VisibleFor (no roles required) grants access")
-  void emptyAnnotationGrants() {
+  @DisplayName("SL084: empty @VisibleFor for an anonymous visitor reroutes to the login view")
+  void emptyAnnotationAnonymousReroutesToLogin() {
+    // store is empty
+    AccessDecision decision = evaluator.evaluate(ctx(),
+        new VisibleForLiteral());
+
+    AccessDecision.Reroute reroute = assertInstanceOf(AccessDecision.Reroute.class, decision);
+    assertEquals(MyLoginView.NAV, reroute.target(),
+        "an empty role list means any signed-in subject, never anyone");
+    assertFalse(reroute.asForward(),
+        "anonymous reroute must not be a forward");
+  }
+
+  @Test
+  @DisplayName("SL084: empty @VisibleFor grants any signed-in subject")
+  void emptyAnnotationSignedInGrants() {
+    store.setCurrentSubject(
+        new MyUser(4L, "Dave", EnumSet.of(AuthorizationRole.USER)),
+        MyUser.class);
+
     AccessDecision decision = evaluator.evaluate(ctx(),
         new VisibleForLiteral());
 

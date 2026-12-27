@@ -106,7 +106,9 @@ public class MyLoginView extends LoginView implements HasLogger, BeforeEnterObse
 
   @Override
   public void reactOnFailedLogin() {
-    logger().info("Login failed for user {}", username());
+    // SL089 (CWE-117, CWE-532): the event type only - the user name is unfiltered client
+    // input; the library's audit events record it filtered
+    logger().info("Login failed");
     LoginAttemptDecision decision = currentLockoutDecision(username());
     if (decision instanceof LoginAttemptDecision.LockedOut lockout) {
       showLockoutBanner(lockout);
@@ -118,7 +120,7 @@ public class MyLoginView extends LoginView implements HasLogger, BeforeEnterObse
   /** SB75: "could not check" is not "wrong" - the user is asked to try again. */
   @Override
   protected void reactOnVerificationUnavailable() {
-    logger().info("Login of user {} could not be checked by the backend", username());
+    logger().info("Login could not be checked by the backend"); // SL089: no user name
     Notification.show(MSG_TEMPORARILY_UNAVAILABLE);
   }
 
@@ -169,7 +171,7 @@ public class MyLoginView extends LoginView implements HasLogger, BeforeEnterObse
    */
   @Override
   protected void reactOnLockedOut(LoginAttemptDecision.LockedOut lockout) {
-    logger().info("Login throttled for user {}", username());
+    logger().info("Login throttled"); // SL089: no user name
     showLockoutBanner(lockout);
   }
 

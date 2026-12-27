@@ -30,6 +30,7 @@ import eu.jsentinel.jcustos.dx.vaadin.bootstrap.VaadinSecurity;
 import eu.jsentinel.jcustos.policy.api.JCustosPolicies;
 import eu.jsentinel.jcustos.starter.profile.VaadinJCustosStarter;
 import com.vaadin.flow.server.ServiceInitEvent;
+import com.vaadin.flow.server.SessionDestroyEvent;
 import com.vaadin.flow.server.VaadinServiceInitListener;
 
 import java.util.Objects;
@@ -95,6 +96,26 @@ public class BootstrapServiceInitListener implements VaadinServiceInitListener, 
     BootstrapWiring.instance();
     if (DX_BOOTSTRAP_DONE.compareAndSet(false, true)) {
       runDxBootstrap(mode);
+    }
+    // SL106 (CWE-613, CWE-770): per service, not once per JVM - every Vaadin service ends
+    // its own sessions
+    if (event != null) {
+      event.getSource().addSessionDestroyListener(BootstrapServiceInitListener::forgetEndedSession);
+    }
+  }
+
+  /**
+   * SL106 (CWE-613, CWE-770): a session the container ends - idle timeout, invalidation -
+   * takes its inventory record with it, so {@code AdminSessionsView} shows no ended session as
+   * {@code ACTIVE} and the store does not grow with every login. A failure is logged with the
+   * class of the exception only and never thrown: the session ends either way.
+   */
+  static void forgetEndedSession(SessionDestroyEvent event) {
+    try {
+      DemoSessionStoreProvider.forget(event.getSession());
+    } catch (RuntimeException failure) {
+      HasLogger.staticLogger().warn("The inventory record of an ended session could not be "
+          + "removed ({})", failure.getClass().getName());
     }
   }
 

@@ -28,7 +28,9 @@ Flow application. The end state is a working app with:
   account); the authentication service does **not** call the
   `LoginAttemptPolicy` itself (JS-SEC-124)
 - an application-specific, `HttpOnly`, `Secure`, `SameSite=Lax` session
-  cookie (`src/main/webapp/WEB-INF/web.xml`)
+  cookie (`src/main/webapp/WEB-INF/web.xml`); the session is tracked by
+  the cookie alone (`<tracking-mode>COOKIE</tracking-mode>`, SL111), so the
+  container accepts no `;jsessionid=...` from a URL
 - security response headers on every response (SL080, since 00.87.00):
   jCustos-vaadin's `ServletContainerInitializer` registers the filter
   `jcustos-security-headers` - `frame-ancestors 'none'`, `X-Frame-Options:
@@ -160,7 +162,7 @@ src/main/resources/META-INF/services/
 ├── eu.jsentinel.jcustos.authorization.api.AccessEvaluator
 └── com.vaadin.flow.server.VaadinServiceInitListener
 
-src/main/webapp/WEB-INF/web.xml           ← session cookie {{SESSION_COOKIE_NAME}}, HttpOnly, Secure, SameSite=Lax
+src/main/webapp/WEB-INF/web.xml           ← session cookie {{SESSION_COOKIE_NAME}}, HttpOnly, Secure, SameSite=Lax; tracking-mode COOKIE only
 ```
 
 **Distribution of registration mechanisms** — match the demo exactly:
@@ -332,7 +334,7 @@ Template-to-target file mapping (apply after substitution):
 | `services-LoginListener.tmpl` | `src/main/resources/META-INF/services/eu.jsentinel.jcustos.authorization.LoginListener` |
 | `services-AccessEvaluator.tmpl` | `src/main/resources/META-INF/services/eu.jsentinel.jcustos.authorization.api.AccessEvaluator` |
 | `services-VaadinServiceInitListener.tmpl` | `src/main/resources/META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener` |
-| `web.xml.tmpl` | `src/main/webapp/WEB-INF/web.xml` (merge the `<session-config>` if the file exists) |
+| `web.xml.tmpl` | `src/main/webapp/WEB-INF/web.xml` (merge the `<session-config>` if the file exists - the `<cookie-config>` and the `<tracking-mode>COOKIE</tracking-mode>` after it, SL111) |
 
 ---
 
@@ -653,6 +655,18 @@ ends in the error view. The same holds for a target that sits in the
 restricted layout of the denied view: its own navigation is denied
 again. Point denials at a view every denied visitor may see.
 
+### An empty role list means "signed in", never "anyone"
+
+`RoleAccessEvaluator` asks the subject store first and sends an
+anonymous visitor to the login view whatever the annotation requires.
+Only then does it read the role list: `@VisibleFor({})` admits every
+signed-in subject, the semantics of the library's
+`RoleBasedAccessEvaluator` (JS-SEC-011). Until 00.87.00 the template
+granted an empty list before it looked for a subject, so a route whose
+role list arrived empty was open to anonymous visitors (SL084, CWE-863).
+Projects generated from an older version of this skill move the subject
+check above the empty-list check in their own copy.
+
 ### Session inventory: references, and Revoke that ends the session
 
 The login view records the session in `onSessionRotated(...)` (after
@@ -674,6 +688,18 @@ the session on its next request, as it does for a record marked
 `REVOKED` (JS-SEC-131). The library matches live sessions by reference,
 so no decorating store is needed (before 00.84.00 the skill shipped a
 `SessionReferenceStore`; delete it from generated projects).
+
+Since 00.87.00 (SL106, CWE-390, CWE-613, CWE-770) a login whose record
+cannot be saved does not go on: an unrecorded session cannot be revoked,
+so `onSessionRotated(...)` ends it with `session-not-recorded`, logs the
+exception class at WARN (never the session id) and `navigateToApp()`
+refuses the login. `SessionStoreProvider` wraps the in-memory store in a
+`SweepingSessionStore` over `TimeoutSessionPolicy.secureDefault(...)`, so
+a record past the absolute lifetime reads as `EXPIRED` and terminal
+records are dropped after the retention period instead of piling up for
+the lifetime of the JVM. Do not enable the idle sweep: nothing advances
+`lastActivityAt` (SB71). Projects generated from an older version of
+this skill apply both changes to their own copies.
 
 ### Role changes end the user's sessions
 

@@ -36,6 +36,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@code JSESSIONID}, and marks it HttpOnly, Secure and SameSite=Lax. The browserless
  * harness does not read {@code web.xml}, so the descriptor itself is checked - the file
  * the servlet container deploys.
+ * <p>
+ * SL111 (CWE-598, CWE-384): the session is tracked by the cookie alone - exactly one
+ * {@code <tracking-mode>}, {@code COOKIE}. Without it the container also accepts a session id
+ * from the URL ({@code ;jsessionid=...}).
  */
 @DisplayName("JS-SEC-137 — the session cookie is application-specific, HttpOnly, Secure and SameSite=Lax")
 class SessionCookieConfigTest {
@@ -45,13 +49,7 @@ class SessionCookieConfigTest {
   @Test
   @DisplayName("web.xml configures the session cookie")
   void cookieConfig() throws Exception {
-    Path descriptor = Path.of("src/main/webapp/WEB-INF/web.xml");
-    assertTrue(Files.isRegularFile(descriptor), "missing " + descriptor.toAbsolutePath());
-    DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-    factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
-    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-    factory.setNamespaceAware(true);
-    Document document = factory.newDocumentBuilder().parse(descriptor.toFile());
+    Document document = descriptor();
 
     NodeList configs = document.getElementsByTagNameNS("*", "cookie-config");
     assertEquals(1, configs.getLength(), "exactly one <cookie-config>");
@@ -61,6 +59,27 @@ class SessionCookieConfigTest {
     assertEquals("true", text(cookie, "secure"));
     assertEquals("SameSite", text(cookie, "attribute-name"));
     assertEquals("Lax", text(cookie, "attribute-value"));
+  }
+
+  @Test
+  @DisplayName("SL111: web.xml tracks the session by the cookie alone")
+  void cookieOnlyTracking() throws Exception {
+    Document document = descriptor();
+    NodeList modes = document.getElementsByTagNameNS("*", "tracking-mode");
+    assertEquals(1, modes.getLength(), "exactly one <tracking-mode>");
+    assertEquals("COOKIE", modes.item(0).getTextContent().trim());
+    assertEquals("session-config", modes.item(0).getParentNode().getLocalName(),
+        "<tracking-mode> belongs into <session-config>");
+  }
+
+  private static Document descriptor() throws Exception {
+    Path descriptor = Path.of("src/main/webapp/WEB-INF/web.xml");
+    assertTrue(Files.isRegularFile(descriptor), "missing " + descriptor.toAbsolutePath());
+    DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+    factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+    factory.setNamespaceAware(true);
+    return factory.newDocumentBuilder().parse(descriptor.toFile());
   }
 
   private static String text(Element parent, String child) {

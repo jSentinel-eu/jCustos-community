@@ -17,7 +17,6 @@
 package eu.jsentinel.jcustos.demo.app.views;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
-import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
@@ -36,12 +35,14 @@ import com.vaadin.flow.component.select.Select;
 import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.BeforeEnterObserver;
 import com.vaadin.flow.router.Route;
+import com.vaadin.flow.server.VaadinSession;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.demo.app.security.model.Credentials;
 import eu.jsentinel.jcustos.demo.app.security.model.DemoUserDirectoryProvider;
 import eu.jsentinel.jcustos.demo.app.security.model.MyUser;
 import eu.jsentinel.jcustos.authorization.LoginView;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
@@ -68,6 +69,15 @@ public class MyLoginView
    */
   public static final String REASON_SUBJECT_REMOVED = "subject-removed-during-login";
 
+  /**
+   * Audit reason of a login whose session could not be recorded in the session inventory
+   * (SL106): an unrecorded session cannot be revoked, so the login is undone.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_SESSION_NOT_RECORDED = "session-not-recorded";
+
   public static final String DEMO_GROUPS_ID = "my-login-view-demo-groups";
 
   //TODO demo for customizing the LoginView
@@ -82,6 +92,9 @@ public class MyLoginView
 
   private final AuthenticationService<Credentials, MyUser> authenticationService
       = JCustosServiceResolver.authenticationService();
+
+  /** SL106: set by {@link #onSessionRotated} when the session could not be recorded. */
+  private boolean sessionNotRecorded;
 
   public MyLoginView() {
     super();
@@ -134,7 +147,10 @@ public class MyLoginView
    */
   @Override
   protected void reactOnLockedOut(LoginAttemptDecision.LockedOut lockout) {
-    logger().info("Login throttled for user {}", username());
+    // SL089 (CWE-117, CWE-532): the event type only. The user name is unfiltered client input -
+    // a line break in it forges log lines, and a password typed into the wrong field would
+    // land in the log; the library's audit events record the name filtered.
+    logger().info("Login throttled");
     showLockoutBanner(lockout);
   }
 
@@ -168,6 +184,11 @@ public class MyLoginView
    */
   @Override
   public void navigateToApp() {
+    if (sessionNotRecorded) {
+      // SL106: onSessionRotated has ended the session - the login is refused
+      reactOnUndoneLogin();
+      return;
+    }
     if (!refreshBoundSubject()) {
       return;
     }
@@ -192,7 +213,8 @@ public class MyLoginView
   public boolean checkCredentials() {
     final String username = username();
     final String password = password();
-    logger().info("checkCredentials - username {}", username);
+    // SL089 (CWE-117, CWE-532): no log line with the user name here - before the check it is
+    // not even certain that the value is a user name and not a mistyped password
     final Credentials credentials = new Credentials(username, password);
     final Optional<MyUser> user = authenticate(credentials);
     user.ifPresent(u -> SubjectStores.subjectStore().setCurrentSubject(u, MyUser.class));
@@ -237,14 +259,7 @@ public class MyLoginView
     if (fresh.isEmpty()) {
       logger().warn("Login refused: the account was removed while the login was in progress.");
       VaadinSessionRevocation.endCurrentSession(REASON_SUBJECT_REMOVED);
-      try {
-        reactOnFailedLogin();
-      } catch (RuntimeException reactionFailure) {
-        // the session of this UI has just been ended; a reaction that cannot render in it
-        // must not turn the refusal into an error page
-        logger().warn("reactOnFailedLogin failed after the login was undone: {}",
-            reactionFailure.getClass().getName());
-      }
+      reactOnUndoneLogin();
       return false;
     }
     if (!fresh.get().equals(bound.get())) {
@@ -253,15 +268,36 @@ public class MyLoginView
     return true;
   }
 
+  /** Tells the user that the login failed, after the session of the login has been ended. */
+  private void reactOnUndoneLogin() {
+    try {
+      reactOnFailedLogin();
+    } catch (RuntimeException reactionFailure) {
+      // the session of this UI has just been ended; a reaction that cannot render in it
+      // must not turn the refusal into an error page
+      logger().warn("reactOnFailedLogin failed after the login was undone: {}",
+          reactionFailure.getClass().getName());
+    }
+  }
+
   /**
    * JS-SEC-060 (CWE-384): the session is recorded only after the HTTP session
    * id rotated, so the inventory row carries the id that lives on. Recording
    * inside {@link #checkCredentials()} would persist the retired id.
+   * <p>
+   * SL106 (CWE-390, CWE-613): a session that cannot be recorded cannot be revoked by an
+   * administrator either, so it does not stay signed in. The session ends with
+   * {@value #REASON_SESSION_NOT_RECORDED} and {@link #navigateToApp()} refuses the login.
    */
   @Override
   protected void onSessionRotated(String previousSessionId, String currentSessionId) {
+    sessionNotRecorded = false;
     SubjectStores.subjectStore().currentSubject(MyUser.class)
-        .ifPresent(user -> recordSession(user, currentSessionId));
+        .filter(user -> !recordSession(user, currentSessionId))
+        .ifPresent(user -> {
+          sessionNotRecorded = true;
+          VaadinSessionRevocation.endCurrentSession(REASON_SESSION_NOT_RECORDED);
+        });
   }
 
   /**
@@ -273,25 +309,38 @@ public class MyLoginView
    * inventory must not be able to take the session over (JS-SEC-117,
    * CWE-522). The per-request revocation check and
    * {@code VaadinSessionRevocation.revoke} look the live session up by
-   * the same reference. Best-effort: any failure is swallowed — recording sessions for
-   * the admin UI must never block the login flow.
+   * the same reference.
+   * <p>
+   * SL106 (CWE-390): a failure is no longer swallowed. It is logged at WARN with the class of
+   * the exception only - neither the message nor the session id, which is the session cookie -
+   * and reported as {@code false}, so {@link #onSessionRotated(String, String)} ends the
+   * session. A Vaadin session without an HTTP session id has nothing to record.
+   *
+   * @return {@code false} if the store refused the record
    */
-  private static void recordSession(MyUser user, String sessionId) {
+  private boolean recordSession(MyUser user, String sessionId) {
     if (sessionId == null || sessionId.isBlank()) {
-      return;
+      return true;
     }
     try {
       Instant now = Instant.now(Clock.systemUTC());
+      SessionId recordId = DemoSessionStoreProvider.recordIdOf(sessionId);
       DemoSessionStoreProvider.sessionStore().save(new SessionRecord(
-          SessionId.of(SessionRef.of(sessionId)),
+          recordId,
           SubjectId.of(user.id().toString()),
           TenantId.DEFAULT,
           now,
           now,
           JCustosVersion.INITIAL,
           SessionStatus.ACTIVE));
-    } catch (RuntimeException ignored) {
-      // session bookkeeping must not block login
+      // SL106: noted in the session, so sign-out and the session-destroy listener remove it
+      DemoSessionStoreProvider.remember(VaadinSession.getCurrent(), recordId);
+      return true;
+    } catch (RuntimeException failure) {
+      logger().warn("The session could not be recorded in the session inventory ({}); the "
+          + "login is undone, because an unrecorded session cannot be revoked",
+          failure.getClass().getName());
+      return false;
     }
   }
 }

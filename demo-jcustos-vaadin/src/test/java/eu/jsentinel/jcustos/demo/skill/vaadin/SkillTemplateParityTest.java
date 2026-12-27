@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.demo.skill.vaadin;
 
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -32,7 +33,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * authorisation service of the templates must be the code this demo tests. Each template,
  * rendered with the demo's slot values, must equal the demo source byte for byte. SB40 adds the
  * login path: the user directory, the authentication service and the login view. RF10 adds the
- * directory contract that issues the user ids.
+ * directory contract that issues the user ids. SL084 adds the role access evaluator, which
+ * authenticates before it reads the role list. SL106 adds the bounded session store; SL111 the
+ * deployment descriptor, which tracks the session by the cookie alone.
  */
 @DisplayName("SB31 — skill templates render to the demo source")
 class SkillTemplateParityTest {
@@ -43,12 +46,14 @@ class SkillTemplateParityTest {
   @ParameterizedTest(name = "{0} = {1}")
   @CsvSource({
       "jcustos-vaadin/references/AuthorizationService.java.tmpl, security/services/MyAuthorizationService.java",
+      "jcustos-vaadin/references/RoleAccessEvaluator.java.tmpl, security/roles/RoleAccessEvaluator.java",
       "jcustos-vaadin/references/AdminRolesView.java.tmpl, views/admin/AdminRolesView.java",
       "jcustos-vaadin/references/InMemoryUserDirectory.java.tmpl, security/model/InMemoryUserDirectory.java",
       "jcustos-vaadin/references/AuthenticationService.java.tmpl, security/services/MyAuthenticationService.java",
       "jcustos-vaadin/references/MyLoginView.java.tmpl, views/MyLoginView.java",
       "jcustos-vaadin/references/UserDirectory.java.tmpl, security/model/UserDirectory.java",
-      "jcustos-vaadin/references/UserDirectoryError.java.tmpl, security/model/UserDirectoryError.java"
+      "jcustos-vaadin/references/UserDirectoryError.java.tmpl, security/model/UserDirectoryError.java",
+      "jcustos-vaadin/references/SessionStoreProvider.java.tmpl, security/services/SessionStoreProvider.java"
   })
   void templateRendersToTheDemoSource(String template, String source) throws IOException {
     String rendered = Files.readString(skillsDirectory().resolve(template))
@@ -62,6 +67,17 @@ class SkillTemplateParityTest {
         .replace("{{USER_PASSWORD}}", "user");
     assertEquals(rendered, Files.readString(SOURCES.resolve(source)),
         template + " and the demo's " + source + " differ - regenerate the template from the demo");
+  }
+
+  /** SL111: the template of the deployment descriptor is the descriptor this demo deploys. */
+  @Test
+  @DisplayName("web.xml.tmpl renders to the demo's web.xml")
+  void descriptorTemplateRendersToTheDemoDescriptor() throws IOException {
+    String rendered = Files.readString(
+            skillsDirectory().resolve("jcustos-vaadin/references/web.xml.tmpl"))
+        .replace("{{SESSION_COOKIE_NAME}}", SessionCookieConfigTest.COOKIE_NAME);
+    assertEquals(rendered, Files.readString(Path.of("src", "main", "webapp", "WEB-INF", "web.xml")),
+        "web.xml.tmpl and the demo's web.xml differ - regenerate the template from the demo");
   }
 
   /**

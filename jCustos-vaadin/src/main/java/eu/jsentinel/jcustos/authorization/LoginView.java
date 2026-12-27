@@ -447,6 +447,12 @@ public abstract class LoginView
 
   /**
    * Returns the current value of the username field.
+   * <p>
+   * The value is unvalidated client input: the client sets it through the field's value-change
+   * request, line breaks and control characters included, and the field's maximum length is a
+   * client-side hint only. Do not write it to a log as it is (SL089, CWE-117, CWE-532) - pass it
+   * through {@code LogFieldScrubber.scrub(...)} first, or log the event without the name; the
+   * library's audit events already record it filtered.
    *
    * @return the entered username
    */

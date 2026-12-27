@@ -51,15 +51,38 @@ class MySessionAccessorTest {
   }
 
   @Test
-  @DisplayName("null roles array → always authorized")
-  void nullArgumentAuthorizes() {
-    assertTrue(isCurrentUserAuthorizedFor((AuthorizationRole[]) null));
+  @DisplayName("SL084: null roles array without a subject → not authorized")
+  void nullArgumentWithoutSubjectIsRejected() {
+    assertFalse(isCurrentUserAuthorizedFor((AuthorizationRole[]) null));
   }
 
   @Test
-  @DisplayName("empty roles array → always authorized")
-  void emptyArrayAuthorizes() {
-    assertTrue(isCurrentUserAuthorizedFor());
+  @DisplayName("SL084: empty roles array without a subject → not authorized")
+  void emptyArrayWithoutSubjectIsRejected() {
+    assertFalse(isCurrentUserAuthorizedFor());
+  }
+
+  @Test
+  @DisplayName("SL084: null or empty roles array grants nothing to a signed-in subject either")
+  void nullOrEmptyArrayGrantsNothing() {
+    store.setCurrentSubject(
+        new MyUser(4L, "Dave", EnumSet.allOf(AuthorizationRole.class)),
+        MyUser.class);
+
+    assertFalse(isCurrentUserAuthorizedFor((AuthorizationRole[]) null));
+    assertFalse(isCurrentUserAuthorizedFor());
+  }
+
+  @Test
+  @DisplayName("SL084: isAuthenticated answers for the subject, without a role condition")
+  void isAuthenticatedFollowsTheSubject() {
+    assertFalse(MySessionAccessor.isAuthenticated());
+
+    store.setCurrentSubject(
+        new MyUser(5L, "Erin", EnumSet.of(AuthorizationRole.USER)),
+        MyUser.class);
+
+    assertTrue(MySessionAccessor.isAuthenticated());
   }
 
   @Test

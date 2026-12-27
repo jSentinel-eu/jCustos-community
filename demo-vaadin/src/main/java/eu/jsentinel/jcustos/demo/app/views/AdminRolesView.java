@@ -17,8 +17,12 @@
 package eu.jsentinel.jcustos.demo.app.views;
 
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.audit.ActionDenied;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.demo.app.security.model.DemoPasswordPreflight;
 import eu.jsentinel.jcustos.demo.app.security.model.DemoUserDirectory;
 import eu.jsentinel.jcustos.demo.app.security.model.DemoUserDirectoryProvider;
@@ -27,6 +31,7 @@ import eu.jsentinel.jcustos.demo.app.security.model.UserDirectoryError;
 import eu.jsentinel.jcustos.demo.app.security.roles.AuthorizationRole;
 import eu.jsentinel.jcustos.demo.app.security.services.DemoJCustosVersionBumper;
 import eu.jsentinel.jcustos.demo.app.security.services.DemoSubjectIdResolver;
+import eu.jsentinel.jcustos.demo.app.security.services.MyAuthorizationService;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import com.vaadin.flow.component.Composite;
 import com.vaadin.flow.component.UI;
@@ -49,6 +54,9 @@ import com.vaadin.flow.component.textfield.PasswordField;
 import com.vaadin.flow.component.textfield.TextField;
 import com.vaadin.flow.router.Route;
 
+import java.time.Clock;
+import java.time.Instant;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
@@ -81,9 +89,22 @@ import java.util.Set;
  * chain the first-administrator setup applies: a refused password creates no account, the
  * dialog stays open and says why, and the password field is cleared after every attempt.
  * <p>
- * Demo-only — production deployments would replace the in-memory directory
- * with a real backend and would typically need a more elaborate
- * authorization model around who can edit whose roles.
+ * An administrator acts only within the own rights (SL098, CWE-269). A role is grantable
+ * when its permissions are a subset of the administrator's permissions, read from the
+ * directory's current record of the administrator: a {@code Q_ADMIN} lacks
+ * {@code audit:purge} and therefore can neither grant nor revoke {@code ADMIN}, nor create
+ * an account with it. An account is changeable when its permissions lie within the
+ * administrator's as well, judged by the directory's current record of the account and not
+ * by the grid row's copy, so a {@code Q_ADMIN} neither revokes roles from nor deletes an
+ * {@code ADMIN} - also not one promoted in another session after the grid was rendered. The
+ * administrator's own row is never changeable - no role is granted to, revoked from or
+ * deleted with the own account; another administrator does that. The checks
+ * run in the click handlers, not only in the choice of the {@code ComboBox} items, which
+ * list the grantable roles for convenience. A refusal shows a warning, writes nothing, bumps
+ * no version and audits an {@link ActionDenied} event naming the administrator.
+ * <p>
+ * Demo-only — production deployments replace the in-memory directory with a real backend
+ * and keep the rule: nobody hands out rights beyond the own.
  */
 @Route(AdminRolesView.NAV)
 @RequiresPermission("admin:roles")
@@ -94,7 +115,49 @@ public class AdminRolesView extends Composite<VerticalLayout> {
   /** SL063: maps the signed-in administrator to the actor id the audit events carry. */
   private static final DemoSubjectIdResolver ACTOR_RESOLVER = new DemoSubjectIdResolver();
 
+  /**
+   * SL098: action of a refused role grant in the {@link ActionDenied} event, plus the role.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String ACTION_ASSIGN_ROLE = "admin:roles:assign";
+
+  /**
+   * SL098: action of a refused role revocation in the {@link ActionDenied} event, plus the role.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String ACTION_REVOKE_ROLE = "admin:roles:revoke";
+
+  /**
+   * SL098: action of a refused account creation in the {@link ActionDenied} event, plus the role.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String ACTION_CREATE_USER = "admin:users:create";
+
+  /**
+   * SL098: action of a refused account deletion in the {@link ActionDenied} event.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String ACTION_DELETE_USER = "admin:users:delete";
+
+  /** SL098: reports a failing audit sink instead of dropping the refusal without a trace. */
+  private static final SafeAuditPublisher AUDIT = new SafeAuditPublisher(AdminRolesView.class);
+
   private final Grid<MyUser> grid = new Grid<>(MyUser.class, false);
+
+  /**
+   * SL098: the roles the administrator who opened the view may grant, read once at
+   * construction - the grid builds its cells lazily, when the subject may already have changed.
+   * The {@code ComboBox} items only; every click handler checks the fresh record again.
+   */
+  private final Set<AuthorizationRole> grantable = selectableRoles();
 
   public AdminRolesView() {
     VerticalLayout root = getContent();
@@ -106,9 +169,11 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     root.add(new H1("Role administration"));
     root.add(new Paragraph(
         "Admin-only view (protected by @RequiresPermission(\"admin:roles\")). "
-            + "Lists every demo user and lets you grant or revoke roles. "
-            + "Each change emits a RoleAssigned / RoleRevoked audit event "
-            + "visible in the /audit grid."));
+            + "Lists every demo user and lets you grant or revoke roles within your own "
+            + "rights: only roles whose permissions you hold yourself, only on accounts "
+            + "whose rights do not exceed yours, and never on your own account. "
+            + "Each change emits a RoleAssigned / RoleRevoked audit event, each refusal "
+            + "an ActionDenied event, visible in the /audit grid."));
 
     grid.setSizeFull();
     grid.setPageSize(50);
@@ -159,6 +224,10 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       if (actor.isEmpty()) {
         return;
       }
+      // SL098: never the own account, never an account with rights beyond the actor's
+      if (refusedByAuthority(user, null, ACTION_DELETE_USER)) {
+        return;
+      }
       Optional<UserDirectoryError> refused =
           refusalOf(DemoUserDirectoryProvider.directory().deleteUser(user.id(), actor.get()));
       if (refused.isPresent()) {
@@ -183,10 +252,13 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     TextField displayName = new TextField("Display name");
     displayName.setPlaceholder("(defaults to username)");
     ComboBox<AuthorizationRole> role = new ComboBox<>("Initial role");
-    role.setItems(AuthorizationRole.values());
+    // SL098: only the roles within the administrator's rights; the Create handler checks again
+    role.setItems(grantable);
     role.setItemLabelGenerator(Enum::name);
     role.setRequiredIndicatorVisible(true);
-    role.setValue(AuthorizationRole.USER);
+    if (grantable.contains(AuthorizationRole.USER)) {
+      role.setValue(AuthorizationRole.USER);
+    }
 
     FormLayout form = new FormLayout(username, password, displayName, role);
     dialog.add(new H3("New demo user"), form);
@@ -206,6 +278,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       password.clear();
       Optional<SubjectId> actor = currentActor();
       if (actor.isEmpty()) {
+        return;
+      }
+      // SL098 (CWE-269): the initial role - and USER, which every account gets - within the
+      // administrator's rights; the ComboBox items are no enforcement
+      if (refusedByAuthority(null, r, ACTION_CREATE_USER)
+          || refusedByAuthority(null, AuthorizationRole.USER, ACTION_CREATE_USER)) {
         return;
       }
       // SL064 (CWE-521): the setup's password chain, before anything is created
@@ -243,7 +321,8 @@ public class AdminRolesView extends Composite<VerticalLayout> {
 
   private HorizontalLayout buildRoleEditor(MyUser user) {
     ComboBox<AuthorizationRole> roleSelect = new ComboBox<>();
-    roleSelect.setItems(AuthorizationRole.values());
+    // SL098: only the roles within the administrator's rights; Assign and Revoke check again
+    roleSelect.setItems(grantable);
     roleSelect.setItemLabelGenerator(Enum::name);
     roleSelect.setPlaceholder("role");
 
@@ -259,6 +338,9 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       }
       Optional<SubjectId> actor = currentActor();
       if (actor.isEmpty()) {
+        return;
+      }
+      if (refusedByAuthority(user, role, ACTION_ASSIGN_ROLE)) {
         return;
       }
       Optional<UserDirectoryError> refused = refusalOf(
@@ -286,6 +368,9 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       }
       Optional<SubjectId> actor = currentActor();
       if (actor.isEmpty()) {
+        return;
+      }
+      if (refusedByAuthority(user, role, ACTION_REVOKE_ROLE)) {
         return;
       }
       Optional<UserDirectoryError> refused = refusalOf(
@@ -317,6 +402,75 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       warn("No signed-in administrator - nothing was changed.");
     }
     return actor;
+  }
+
+  /**
+   * SL098 (CWE-269): checks that the signed-in administrator may make the change, and on a
+   * refusal warns, audits an {@link ActionDenied} event and reports {@code true}; nothing is
+   * written and no version is bumped. The administrator's rights come from the directory's
+   * current record, not from the copy in the session, so a role revoked meanwhile no longer
+   * counts; an administrator whose account is gone may change nothing. The target, too, is
+   * read afresh from the directory instead of trusting the grid row's copy from the last
+   * refresh: an account promoted in another session meanwhile is judged by its current roles,
+   * and an account that is gone is not changed.
+   *
+   * @param target the account to change as the grid row shows it, or {@code null} when an
+   *               account is created
+   * @param role   the role to grant or revoke, or {@code null} when an account is deleted
+   * @param action the action named in the {@link ActionDenied} event
+   * @return {@code true} if the change is refused
+   */
+  private boolean refusedByAuthority(MyUser target, AuthorizationRole role, String action) {
+    Optional<MyUser> actor = currentAdministrator();
+    // SL098: never the stale row copy - the directory's current record of the target
+    Optional<MyUser> current = target == null
+        ? Optional.empty()
+        : DemoUserDirectoryProvider.directory().findById(target.id());
+    Optional<String> refusal;
+    if (actor.isEmpty()) {
+      refusal = Optional.of("Your account no longer exists - nothing was changed.");
+    } else if (target != null && current.isEmpty()) {
+      refusal = Optional.of(target.name() + " no longer exists - nothing was changed.");
+    } else {
+      refusal = refusalFor(actor.get(), current.orElse(null), role);
+    }
+    if (refusal.isEmpty()) {
+      return false;
+    }
+    String deniedAction = role == null ? action : action + ":" + role.name();
+    String actorId = SubjectStores.subjectStore().currentSubject(MyUser.class)
+        .map(subject -> ACTOR_RESOLVER.resolve(subject).value())
+        .orElse(null);
+    AUDIT.publish(null, () -> new ActionDenied(Instant.now(Clock.systemUTC()), actorId, deniedAction));
+    warn(refusal.get());
+    refresh();
+    return true;
+  }
+
+  /** SL098: why {@code actor} may not make the change, or empty when it may. */
+  private static Optional<String> refusalFor(MyUser actor, MyUser target, AuthorizationRole role) {
+    Set<PermissionName> own = MyAuthorizationService.permissionsOf(actor.roles());
+    if (target != null && target.id().equals(actor.id())) {
+      return Optional.of("You cannot change your own account - another administrator does that.");
+    }
+    if (target != null && !own.containsAll(MyAuthorizationService.permissionsOf(target.roles()))) {
+      return Optional.of(target.name() + " holds rights beyond your own - only an administrator"
+          + " with at least those rights may change the account.");
+    }
+    if (role != null && !own.containsAll(MyAuthorizationService.permissionsOf(EnumSet.of(role)))) {
+      return Optional.of(role.name() + " carries rights beyond your own - you may only grant or"
+          + " revoke roles within your own rights.");
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * SL098: the directory's current record of the signed-in administrator; empty without a
+   * signed-in subject or when the account no longer exists.
+   */
+  private static Optional<MyUser> currentAdministrator() {
+    return SubjectStores.subjectStore().currentSubject(MyUser.class)
+        .flatMap(subject -> DemoUserDirectoryProvider.directory().findById(subject.id()));
   }
 
   /** The directory's refusal, or empty when it made the change. */
@@ -359,8 +513,19 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     notification.addThemeVariants(NotificationVariant.LUMO_WARNING);
   }
 
-  /** Test seam — full set of selectable roles (the ComboBox items). */
+  /**
+   * The roles the signed-in administrator may grant - the {@code ComboBox} items (SL098): every
+   * role whose permissions lie within the administrator's own. Empty without a signed-in
+   * administrator. Convenience only; the click handlers enforce the rule.
+   */
   static Set<AuthorizationRole> selectableRoles() {
-    return EnumSet.allOf(AuthorizationRole.class);
+    EnumSet<AuthorizationRole> grantable = EnumSet.noneOf(AuthorizationRole.class);
+    currentAdministrator().ifPresent(actor -> {
+      Set<PermissionName> own = MyAuthorizationService.permissionsOf(actor.roles());
+      Arrays.stream(AuthorizationRole.values())
+          .filter(role -> own.containsAll(MyAuthorizationService.permissionsOf(EnumSet.of(role))))
+          .forEach(grantable::add);
+    });
+    return grantable;
   }
 }

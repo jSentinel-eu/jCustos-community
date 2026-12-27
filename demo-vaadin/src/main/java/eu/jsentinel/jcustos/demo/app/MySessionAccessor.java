@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.demo.app;
 import eu.jsentinel.jcustos.demo.app.security.model.MyUser;
 import eu.jsentinel.jcustos.demo.app.security.roles.AuthorizationRole;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
@@ -28,20 +29,47 @@ import java.util.Optional;
 
 import static java.util.Arrays.asList;
 
+/**
+ * Manual role checks of the demo's drawer and cards.
+ * <p>
+ * SL084 (CWE-863, CWE-636): the checks fail closed. Without a signed-in subject every check
+ * answers {@code false}, and a {@code null} or empty role list is no longer read as
+ * "no restriction" - it grants nothing, because a role list that arrives empty (a removed
+ * constant, a configuration value that is blank in one environment) must not open an element
+ * to every visitor. An element that every visitor may see is added without a check; one that
+ * every signed-in subject may see asks {@link #isAuthenticated()}.
+ */
 public interface MySessionAccessor {
 
+  /**
+   * Whether a subject is signed in, without any role condition.
+   *
+   * @return {@code true} if the subject store holds a current {@link MyUser}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  static boolean isAuthenticated() {
+    return SubjectStores.subjectStore().currentSubject(MyUser.class).isPresent();
+  }
+
+  /**
+   * Whether the signed-in subject holds at least one of the given roles.
+   *
+   * @param authorizationRoles the roles of which the subject needs one; {@code null} or empty
+   *                           grants nothing
+   * @return {@code true} only for a signed-in subject holding one of the roles
+   */
   static boolean isCurrentUserAuthorizedFor(AuthorizationRole... authorizationRoles) {
-    if (authorizationRoles == null) return true;
-    if (authorizationRoles.length == 0) return true;
-    final List<AuthorizationRole> roles = asList(authorizationRoles);
     final Optional<MyUser> currentSubject = SubjectStores.subjectStore().currentSubject(MyUser.class);
+    if (currentSubject.isEmpty()) return false;
+    if (authorizationRoles == null || authorizationRoles.length == 0) return false;
+    final List<AuthorizationRole> roles = asList(authorizationRoles);
     final AuthorizationService<MyUser> authorizationService =
         JCustosServiceResolver.authorizationService();
-    return currentSubject.isPresent() && authorizationService.rolesFor(currentSubject.get())
-                                                            .roleNames()
-                                                            .stream()
-                                                            .map(RoleName::roleName)
-                                                            .anyMatch(subjectRole -> roles.contains(
-                                                                AuthorizationRole.valueOf(subjectRole)));
+    return authorizationService.rolesFor(currentSubject.get())
+        .roleNames()
+        .stream()
+        .map(RoleName::roleName)
+        .anyMatch(subjectRole -> roles.contains(AuthorizationRole.valueOf(subjectRole)));
   }
 }

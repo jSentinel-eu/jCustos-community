@@ -42,5 +42,9 @@
                 <attribute-value>Lax</attribute-value>
             </attribute>
         </cookie-config>
+        <!-- SL111 (CWE-598, CWE-384): the session is tracked by the cookie alone. Without this
+             element the container also accepts an id from the URL (;jsessionid=...), which
+             leaks through access logs and Referer headers and lets a link plant a session. -->
+        <tracking-mode>COOKIE</tracking-mode>
     </session-config>
 </web-app>

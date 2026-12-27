@@ -32,7 +32,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * authorisation service of the templates must be the code this demo tests. Each template,
  * rendered with the demo's slot values, must equal the demo source byte for byte. SB40 adds the
  * login path: the user directory, the authentication service and the login view. RF10 adds the
- * directory contract that issues the user ids.
+ * directory contract that issues the user ids. SL084 adds the role access evaluator, which
+ * authenticates before it reads the role list.
  */
 @DisplayName("SB31 — skill templates render to the demo source")
 class SkillTemplateParityTest {
@@ -43,6 +44,7 @@ class SkillTemplateParityTest {
   @ParameterizedTest(name = "{0} = {1}")
   @CsvSource({
       "jcustos-vaadin/references/AuthorizationService.java.tmpl, security/services/MyAuthorizationService.java",
+      "jcustos-vaadin/references/RoleAccessEvaluator.java.tmpl, security/roles/RoleAccessEvaluator.java",
       "jcustos-vaadin/references/AdminRolesView.java.tmpl, views/admin/AdminRolesView.java",
       "jcustos-vaadin/references/AuthenticationService.java.tmpl, security/services/MyAuthenticationService.java",
       "jcustos-vaadin-persistence/references/PersistentUserDirectory.java.tmpl, security/model/PersistentUserDirectory.java",
