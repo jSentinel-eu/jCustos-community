@@ -9,7 +9,6 @@ import eu.jsentinel.jcustos.demo.skill.standalone.security.roles.AuthorizationRo
 
 import java.util.EnumSet;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Adapter from {@link AdministratorAccountStore} (the bootstrap-flow
@@ -27,12 +26,18 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@code InternalError("could not persist administrator")} with no
  * cause attached. Without this local logging the operator sees only
  * the generic error message and can't diagnose persistence failures.
+ *
+ * <p>The administrator's id lies above every id the directory has ever
+ * issued (SL062): the directory refuses an id at or below its high-water
+ * mark, so a setup never hands out the id of a deleted account.
  */
 public final class AdministratorAccountStoreImpl
     implements AdministratorAccountStore, HasLogger {
 
+  /** The lowest id an administrator created by the setup gets. */
+  static final long FIRST_ADMINISTRATOR_ID = 1000L;
+
   private final UserDirectory directory;
-  private final AtomicLong idSequence = new AtomicLong(1000);
 
   public AdministratorAccountStoreImpl(UserDirectory directory) {
     this.directory = Objects.requireNonNull(directory, "directory");
@@ -50,7 +55,7 @@ public final class AdministratorAccountStoreImpl
         ? newAdministrator.username()
         : newAdministrator.displayName();
     User user = new User(
-        idSequence.getAndIncrement(),
+        Math.max(FIRST_ADMINISTRATOR_ID, directory.highestIssuedId() + 1),
         displayName,
         EnumSet.of(AuthorizationRole.ADMIN, AuthorizationRole.USER));
     logger().info("Persisting initial administrator: username='{}', id={}, roles={}",

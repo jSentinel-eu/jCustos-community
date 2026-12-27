@@ -1,6 +1,7 @@
 package eu.jsentinel.jcustos.demo.skill.rest.security.model;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
 
 import java.util.LinkedHashMap;
@@ -16,9 +17,25 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * manager from the {@code JCustosStoragePair} that
  * {@link eu.jsentinel.jcustos.demo.skill.rest.security.bootstrap.JCustosStorageProvider}
  * maintains. The pair's lifecycle owns the shutdown.
+ *
+ * <p>A storage without a root gets a new, empty {@link AppUsersRoot}; a
+ * storage whose root is an {@link AppUsersRoot} is taken over. A root of any
+ * other type is refused with {@value #FOREIGN_ROOT_CODE} and left as it is
+ * (SL082, CWE-665, CWE-636): until 00.86.00 it was replaced by an empty user
+ * directory, which wiped the accounts - or another application's data - and
+ * opened the first-administrator setup again.
  */
 public final class EclipseStoreUserDirectoryPersistence
     implements UserDirectoryPersistence, HasLogger {
+
+  /**
+   * Code of the refusal to take over a storage whose root is not an
+   * {@link AppUsersRoot}; the same value as the framework storage's refusal.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String FOREIGN_ROOT_CODE = "persistence/foreign-root";
 
   public static final class AppUsersRoot {
     public Map<String, StoredUser> byUsername = new LinkedHashMap<>();
@@ -37,15 +54,29 @@ public final class EclipseStoreUserDirectoryPersistence
   public EclipseStoreUserDirectoryPersistence(EmbeddedStorageManager manager) {
     this.manager = Objects.requireNonNull(manager, "manager");
     Object existing = manager.root();
-    if (existing instanceof AppUsersRoot loaded) {
-      this.root = loaded;
-    } else {
+    if (existing == null) {
       this.root = new AppUsersRoot();
       manager.setRoot(this.root);
       manager.storeRoot();
+      logger().info("EclipseStoreUserDirectoryPersistence ready (new user storage created)");
+    } else if (existing instanceof AppUsersRoot loaded) {
+      this.root = loaded;
+      logger().info("EclipseStoreUserDirectoryPersistence ready ({} user(s) loaded)",
+          root.byUsername.size());
+    } else {
+      throw foreignRoot(existing);
     }
-    logger().info("EclipseStoreUserDirectoryPersistence ready ({} user(s) loaded)",
-        root.byUsername.size());
+  }
+
+  /**
+   * The refusal for a root that is not an {@link AppUsersRoot}. It names the
+   * type of the root, never its content.
+   */
+  static IllegalStateException foreignRoot(Object existing) {
+    return new IllegalStateException(FOREIGN_ROOT_CODE + ": the user storage holds a root"
+        + " object of type " + existing.getClass().getName() + ", not a user directory. The"
+        + " directory was written by something else - most likely it is not the directory meant"
+        + " for the application's users; choose another one. Nothing was changed.");
   }
 
   @Override

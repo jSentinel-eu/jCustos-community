@@ -1,12 +1,16 @@
 package eu.jsentinel.jcustos.demo.skill.standalone.security.model;
 
 import eu.jsentinel.jcustos.bootstrap.NewAdministrator;
+import eu.jsentinel.jcustos.credential.compromised.NoOpCompromisedPasswordChecker;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.bootstrap.AdministratorAccountStoreImpl;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.roles.AuthorizationRole;
+import eu.jsentinel.jcustos.demo.skill.standalone.security.services.PasswordPreflight;
 import eu.jsentinel.jcustos.persistence.eclipsestore.JCustosStorageFactory;
 import eu.jsentinel.jcustos.persistence.eclipsestore.JCustosStoragePair;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -50,6 +54,20 @@ class PersistentUserDirectoryRollbackTest {
   private PersistentUserDirectory directory;
   private User mallory;
   private User eve;
+
+  /**
+   * SL061: {@code addUser} runs the directory's policy, which includes the preflight in this
+   * layer. No HaveIBeenPwned calls from tests; the local block list stays active.
+   */
+  @BeforeAll
+  static void offlinePreflight() {
+    PasswordPreflight.useOnlineChecker(NoOpCompromisedPasswordChecker.INSTANCE);
+  }
+
+  @AfterAll
+  static void restorePreflight() {
+    PasswordPreflight.useOnlineChecker(null);
+  }
 
   @BeforeEach
   void seed() {

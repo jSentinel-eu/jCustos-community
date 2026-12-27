@@ -16,7 +16,16 @@ Argon2id is really used (JS-SEC-134): the user directory and the
 first-admin bootstrap hash through
 `JCustosServiceResolver.credentialHashingService()`. `PasswordPreflight`
 applies to the first administrator through
-`HardeningBootstrapExtension.initialAdminPasswordPolicy(...)`.
+`HardeningBootstrapExtension.initialAdminPasswordPolicy(...)`, and since
+00.87.00 (SL061) to every account `UserDirectory.addUser` creates: the hook
+feeds `BootstrapBuilder.accountPasswordPolicy()`, the directory's policy,
+which the first-administrator bootstrap shares. A policy given to the
+directory's constructor goes on top of it and cannot remove the preflight,
+for the first administrator neither. A password that
+fails it comes back as `PasswordRejected` with the generic
+`PasswordPreflight.REJECTION_REASON`. Tests switch the online check off with
+`PasswordPreflight.useOnlineChecker(NoOpCompromisedPasswordChecker.INSTANCE)`;
+the local block list stays on.
 
 ## Step 0 — check the skill against the project (SB35)
 

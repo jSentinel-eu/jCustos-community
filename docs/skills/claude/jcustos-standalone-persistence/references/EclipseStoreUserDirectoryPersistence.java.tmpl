@@ -1,6 +1,7 @@
 package {{BASE_PACKAGE}}.security.model;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
 
 import java.util.LinkedHashMap;
@@ -31,16 +32,38 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       produce {@code InvalidClassException} the way Java
  *       serialization would.</li>
  * </ul>
+ *
+ * <p>A storage without a root gets a new, empty {@link AppUsersRoot}; a
+ * storage whose root is an {@link AppUsersRoot} is taken over. A root of any
+ * other type is refused with {@value #FOREIGN_ROOT_CODE} and left as it is
+ * (SL082, CWE-665, CWE-636): until 00.86.00 it was replaced by an empty user
+ * directory, which wiped the accounts - or another application's data - and
+ * opened the first-administrator setup again.
  */
 public final class EclipseStoreUserDirectoryPersistence
     implements UserDirectoryPersistence, HasLogger {
 
   /**
-   * Storage root. Holds the {@code byUsername} map; Eclipse-Store
-   * persists the whole graph reachable from this object.
+   * Code of the refusal to take over a storage whose root is not an
+   * {@link AppUsersRoot}; the same value as the framework storage's refusal.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String FOREIGN_ROOT_CODE = "persistence/foreign-root";
+
+  /**
+   * Storage root. Holds the {@code byUsername} map and the id high-water
+   * mark; Eclipse-Store persists the whole graph reachable from this object.
    */
   public static final class AppUsersRoot {
     public Map<String, StoredUser> byUsername = new LinkedHashMap<>();
+    /**
+     * The highest user id ever issued (SL062). A storage written before
+     * 00.87.00 has no such field; Eclipse-Store's legacy type mapping then
+     * loads {@code 0}, and the directory falls back to the highest stored id.
+     */
+    public long highestIssuedId;
   }
 
   private final EmbeddedStorageManager manager;
@@ -56,19 +79,36 @@ public final class EclipseStoreUserDirectoryPersistence
    *
    * @param manager started Eclipse-Store manager owned by the
    *                {@code JCustosStoragePair}
+   *
+   * @throws IllegalStateException with {@value #FOREIGN_ROOT_CODE} when the
+   *         storage holds a root of another type; nothing is written
    */
   public EclipseStoreUserDirectoryPersistence(EmbeddedStorageManager manager) {
     this.manager = Objects.requireNonNull(manager, "manager");
     Object existing = manager.root();
-    if (existing instanceof AppUsersRoot loaded) {
-      this.root = loaded;
-    } else {
+    if (existing == null) {
       this.root = new AppUsersRoot();
       manager.setRoot(this.root);
       manager.storeRoot();
+      logger().info("EclipseStoreUserDirectoryPersistence ready (new user storage created)");
+    } else if (existing instanceof AppUsersRoot loaded) {
+      this.root = loaded;
+      logger().info("EclipseStoreUserDirectoryPersistence ready ({} user(s) loaded)",
+          root.byUsername.size());
+    } else {
+      throw foreignRoot(existing);
     }
-    logger().info("EclipseStoreUserDirectoryPersistence ready ({} user(s) loaded)",
-        root.byUsername.size());
+  }
+
+  /**
+   * The refusal for a root that is not an {@link AppUsersRoot}. It names the
+   * type of the root, never its content.
+   */
+  static IllegalStateException foreignRoot(Object existing) {
+    return new IllegalStateException(FOREIGN_ROOT_CODE + ": the user storage holds a root"
+        + " object of type " + existing.getClass().getName() + ", not a user directory. The"
+        + " directory was written by something else - most likely it is not the directory meant"
+        + " for the application's users; choose another one. Nothing was changed.");
   }
 
   @Override
@@ -81,15 +121,41 @@ public final class EclipseStoreUserDirectoryPersistence
     if (closed.get()) {
       throw new IllegalStateException("persistence is closed");
     }
+    replaceRoot(snapshot, root.highestIssuedId, () -> manager.store(root.byUsername));
+  }
+
+  @Override
+  public long loadHighestIssuedId() {
+    return root.highestIssuedId;
+  }
+
+  /** Stores the users and the id high-water mark in one commit (SL062); the mark never goes down. */
+  @Override
+  public void save(Map<String, StoredUser> snapshot, long highestIssuedId) {
+    if (closed.get()) {
+      throw new IllegalStateException("persistence is closed");
+    }
+    replaceRoot(snapshot, highestIssuedId, () -> manager.storeAll(root.byUsername, root));
+  }
+
+  /**
+   * Puts {@code snapshot} and the raised id mark into the root and runs
+   * {@code store}. If the store fails, the root gets its previous users and
+   * mark back before the failure propagates, so {@link #load()} in this
+   * process keeps returning the last stored state (SB77).
+   */
+  private void replaceRoot(Map<String, StoredUser> snapshot, long highestIssuedId, Runnable store) {
     Map<String, StoredUser> previousUsers = new LinkedHashMap<>(root.byUsername);
+    long previousMark = root.highestIssuedId;
     root.byUsername.clear();
     root.byUsername.putAll(snapshot);
+    root.highestIssuedId = Math.max(previousMark, highestIssuedId);
     try {
-      manager.store(root.byUsername);
+      store.run();
     } catch (Throwable failure) {
-      // SB77: load() in this process keeps returning the last stored state
       root.byUsername.clear();
       root.byUsername.putAll(previousUsers);
+      root.highestIssuedId = previousMark;
       throw failure;
     }
   }

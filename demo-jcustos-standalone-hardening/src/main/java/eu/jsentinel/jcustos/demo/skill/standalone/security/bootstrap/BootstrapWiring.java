@@ -11,7 +11,6 @@ import eu.jsentinel.jcustos.bootstrap.BootstrapTokenStore;
 import eu.jsentinel.jcustos.bootstrap.FileBootstrapTokenOutput;
 import eu.jsentinel.jcustos.bootstrap.FileBootstrapTokenStore;
 import eu.jsentinel.jcustos.bootstrap.InitialAdminBootstrapService;
-import eu.jsentinel.jcustos.bootstrap.MinimumLengthPasswordPolicy;
 import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
@@ -52,7 +51,13 @@ import java.util.Objects;
  * <p>The administrator's password is hashed with the user directory's
  * own pipeline — the one the bootstrap configured — so the account it
  * creates can log in, and it must pass the password policy every
- * {@code BootstrapExtension} contributes (JS-SEC-134).
+ * {@code BootstrapExtension} contributes (JS-SEC-134). The policy is the
+ * directory's ({@code UserDirectory.passwordPolicy()}), which {@code addUser}
+ * applies to every later account as well, on top of
+ * {@code BootstrapBuilder.accountPasswordPolicy(...)}: at least twelve code
+ * points and every extension's checks, whatever policy the directory answers
+ * (SL061). A directory rule can tighten the policy of the first administrator,
+ * never loosen it.
  *
  * <p>The token file lives at {@code ./data/jcustos-standalone-persistence/bootstrap.token} —
  * deleting it together with the administrator rows no longer forces a
@@ -73,8 +78,11 @@ public final class BootstrapWiring {
   public static final Path DEFAULT_TOKEN_FILE =
       AppStoragePaths.bootstrapTokenFile();
 
-  /** Minimum length of the first administrator's password. */
-  public static final int MIN_ADMIN_PASSWORD_LENGTH = 12;
+  /**
+   * Minimum length of the first administrator's password - and, since
+   * 00.87.00, of every account password ({@link BootstrapBuilder#MIN_PASSWORD_LENGTH}, SL061).
+   */
+  public static final int MIN_ADMIN_PASSWORD_LENGTH = BootstrapBuilder.MIN_PASSWORD_LENGTH;
 
   private static volatile BootstrapWiring current;
 
@@ -125,8 +133,11 @@ public final class BootstrapWiring {
         TenantId.DEFAULT, Clock.systemUTC());
     BootstrapStartup.initializeIfRequired(
         state, tokenStore, new BootstrapTokenGenerator(), output, config);
-    PasswordPolicy policy = BootstrapBuilder.initialAdminPasswordPolicy(
-        new MinimumLengthPasswordPolicy(MIN_ADMIN_PASSWORD_LENGTH));
+    // SL061: the directory's policy - the first administrator and every later account created
+    // through addUser follow the same rule - on top of the account policy, so a directory that
+    // answers a weaker rule cannot remove the length floor or the extensions' checks; the
+    // directory's own policy already is an account policy and is not wrapped twice
+    PasswordPolicy policy = BootstrapBuilder.accountPasswordPolicy(directory.passwordPolicy());
     InitialAdminBootstrapService service = new InitialAdminBootstrapService(
         state, tokenStore, adminStore,
         directoryHashing(directory),

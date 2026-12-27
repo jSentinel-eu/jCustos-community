@@ -49,6 +49,18 @@ public final class FailingUserDirectoryPersistence implements UserDirectoryPersi
     delegate.save(snapshot);
   }
 
+  /** SL062: the id high-water mark is written with the snapshot, and fails with it. */
+  @Override
+  public synchronized void save(Map<String, StoredUser> snapshot, long highestIssuedId) {
+    failIfSwitchedOn();
+    delegate.save(snapshot, highestIssuedId);
+  }
+
+  @Override
+  public synchronized long loadHighestIssuedId() {
+    return delegate.loadHighestIssuedId();
+  }
+
   @Override
   public void close() {
     // the state outlives a directory, so a new directory on this persistence acts as a restart

@@ -14,8 +14,15 @@ import java.util.OptionalInt;
 import java.util.stream.Stream;
 
 /**
- * Password-acceptance check called before any new / changed password
- * is committed.
+ * Password-acceptance check of the user directory (SL061): it is part
+ * of {@code BootstrapBuilder.accountPasswordPolicy()}, through
+ * {@code HardeningBootstrapExtension.initialAdminPasswordPolicy(...)},
+ * so {@code UserDirectory.addUser} applies it to every account it
+ * creates, and the first-administrator bootstrap to the first
+ * administrator. A password hash stored past the directory's policy -
+ * {@code registerWithHashedPassword}, reserved to that bootstrap - is
+ * not checked here again; code that changes a password calls
+ * {@link #policy(PasswordPolicy)} itself.
  *
  * <p>One {@link CompositeCompromisedPasswordChecker} over two layers,
  * asked in this order:

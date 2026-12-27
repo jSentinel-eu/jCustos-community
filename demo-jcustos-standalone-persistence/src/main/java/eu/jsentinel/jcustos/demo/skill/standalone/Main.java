@@ -2,11 +2,9 @@ package eu.jsentinel.jcustos.demo.skill.standalone;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.AuditEvent;
-import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
-import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.bootstrap.CreateInitialAdminCommand;
 import eu.jsentinel.jcustos.bootstrap.InitialAdminCreationResult;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
@@ -18,8 +16,10 @@ import eu.jsentinel.jcustos.standalone.StandaloneLoginFlow;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.bootstrap.BootstrapWiring;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.model.Credentials;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.model.User;
+import eu.jsentinel.jcustos.demo.skill.standalone.services.AuditReader;
 import eu.jsentinel.jcustos.demo.skill.standalone.services.DocumentService;
 import eu.jsentinel.jcustos.demo.skill.standalone.services.InMemoryDocumentService;
+import eu.jsentinel.jcustos.demo.skill.standalone.services.SecurityAuditReader;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -50,16 +50,22 @@ public final class Main implements HasLogger {
   /** Login prompts per start; a lockout ends them earlier (SB80). */
   public static final int MAX_LOGIN_PROMPTS = 3;
 
+  /** The most events the {@code audit} command shows - the newest of the last hour (SL069). */
+  public static final int AUDIT_LIMIT = 50;
+
   private final BufferedReader in;
   private final PrintStream out;
   private final StandaloneLoginFlow<Credentials, User> loginFlow;
   private final DocumentService documents;
+  private final AuditReader auditReader;
 
   public Main(BufferedReader in, PrintStream out) {
     this.in = in;
     this.out = out;
     this.loginFlow = new StandaloneLoginFlow<>();
     this.documents = SecuredProxy.wrap(DocumentService.class, new InMemoryDocumentService());
+    // SL069: audit:read is checked like every document command - by the role table, audited
+    this.auditReader = SecuredProxy.wrap(AuditReader.class, new SecurityAuditReader());
   }
 
   public static void main(String[] args) throws Exception {
@@ -256,11 +262,8 @@ public final class Main implements HasLogger {
         out.println("OK");
       }
       case "audit" -> {
-        if (subject.roles().stream().noneMatch(r -> r.name().equals("ADMIN"))) {
-          out.println("DENIED");
-          return;
-        }
-        for (AuditEvent event : JCustosServiceResolver.securityAuditService().query(AuditQuery.all())) {
+        // SL069: the proxy checks audit:read; a refusal reaches the catch in loop()
+        for (AuditEvent event : auditReader.recent(AUDIT_LIMIT)) {
           out.println("  " + event.timestamp() + " " + event.getClass().getSimpleName());
         }
       }

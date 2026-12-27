@@ -1,12 +1,14 @@
 package eu.jsentinel.jcustos.demo.skill.standalone.security.model;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RoleAssigned;
 import eu.jsentinel.jcustos.audit.RoleRevoked;
 import eu.jsentinel.jcustos.audit.UserCreated;
 import eu.jsentinel.jcustos.audit.UserDeleted;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
 import eu.jsentinel.jcustos.credential.password.ConstantCostCredentialCheck;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
@@ -14,6 +16,7 @@ import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.RehashDecision;
 import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
+import eu.jsentinel.jcustos.demo.skill.standalone.security.bootstrap.BootstrapBuilder;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.roles.AuthorizationRole;
 
 import java.time.Clock;
@@ -37,6 +40,12 @@ import java.util.stream.Stream;
  * {@code install()}). A hash that the pipeline reports as outdated is
  * replaced on the next successful login.
  *
+ * <p>{@link #addUser} applies the directory's password policy -
+ * {@link BootstrapBuilder#accountPasswordPolicy()}, with the application's
+ * own rule on top where a constructor is given one - before it hashes
+ * (SL061), and never replaces an account: a user name in use or an id at or
+ * below the highest id ever issued is refused (SL062).
+ *
  * <p>The directory starts <strong>empty</strong>. The fixed-password
  * demo accounts
  * <ul>
@@ -59,18 +68,55 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
   public static final String INSECURE_SEED_ACCOUNTS_PROPERTY = "jcustos.demo.insecure-seed-accounts";
 
   private final Supplier<PasswordHashingService> hashing;
+  private final PasswordPolicy passwordPolicy;
   private final Map<String, StoredUser> byUsername = new ConcurrentHashMap<>();
   private final Map<Long, User> byId = new ConcurrentHashMap<>();
+  /** The highest id ever issued; never goes down, so no id is reused (SL062). Guarded by {@code this}. */
+  private long highestIssuedId;
 
-  /** Hashes through the pipeline the bootstrap configured. */
+  /**
+   * Hashes through the pipeline the bootstrap configured and applies
+   * {@link BootstrapBuilder#accountPasswordPolicy()}.
+   */
   public InMemoryUserDirectory() {
-    this.hashing = JCustosServiceResolver::credentialHashingService;
+    this(BootstrapBuilder.accountPasswordPolicy());
   }
 
-  /** Hashes through {@code hashingService} — for tests and explicit wiring. */
+  /**
+   * Hashes through the pipeline the bootstrap configured and applies
+   * {@code passwordPolicy} on top of the account policy to every password of
+   * {@link #addUser}: {@link BootstrapBuilder#accountPasswordPolicy(PasswordPolicy)}
+   * keeps the twelve-code-point floor and every extension's checks, so the
+   * application's rule can tighten the policy but not loosen it.
+   *
+   * @since 00.87.00
+   */
+  public InMemoryUserDirectory(PasswordPolicy passwordPolicy) {
+    this.hashing = JCustosServiceResolver::credentialHashingService;
+    this.passwordPolicy = BootstrapBuilder.accountPasswordPolicy(
+        Objects.requireNonNull(passwordPolicy, "passwordPolicy"));
+  }
+
+  /**
+   * Hashes through {@code hashingService} — for tests and explicit wiring —
+   * and applies {@link BootstrapBuilder#accountPasswordPolicy()}.
+   */
   public InMemoryUserDirectory(PasswordHashingService hashingService) {
+    this(hashingService, BootstrapBuilder.accountPasswordPolicy());
+  }
+
+  /**
+   * Hashes through {@code hashingService} and applies {@code passwordPolicy}
+   * on top of the account policy, as {@link #InMemoryUserDirectory(PasswordPolicy)}
+   * does — for tests and explicit wiring.
+   *
+   * @since 00.87.00
+   */
+  public InMemoryUserDirectory(PasswordHashingService hashingService, PasswordPolicy passwordPolicy) {
     Objects.requireNonNull(hashingService, "hashingService");
     this.hashing = () -> hashingService;
+    this.passwordPolicy = BootstrapBuilder.accountPasswordPolicy(
+        Objects.requireNonNull(passwordPolicy, "passwordPolicy"));
   }
 
   /** @return whether {@value #INSECURE_SEED_ACCOUNTS_PROPERTY} is set to {@code true} */
@@ -81,15 +127,17 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
   /**
    * Adds the fixed-password demo accounts. <strong>Development only.</strong>
    * Called by {@link UserDirectoryProvider} when
-   * {@value #INSECURE_SEED_ACCOUNTS_PROPERTY} is set.
+   * {@value #INSECURE_SEED_ACCOUNTS_PROPERTY} is set. The fixed passwords
+   * fail the password policy on purpose; they are stored past it, through a
+   * path of this class only (SL061).
    */
   public synchronized void seedInsecureDemoAccounts() {
     logger().warn("{}=true: seeding fixed-password demo accounts - local development only",
         INSECURE_SEED_ACCOUNTS_PROPERTY);
-    addUser("admin", "admin",
+    store("admin", "admin",
         new User(1L, "Administrator",
             EnumSet.of(AuthorizationRole.ADMIN, AuthorizationRole.USER)));
-    addUser("user", "user",
+    store("user", "user",
         new User(2L, "Regular User",
             EnumSet.of(AuthorizationRole.USER)));
   }
@@ -189,22 +237,85 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
 
   @Override
   public synchronized void registerWithHashedPassword(String username, String passwordHash, User user) {
-    if (byUsername.containsKey(username)) {
-      throw new IllegalStateException("user already exists: " + username);
-    }
+    Objects.requireNonNull(username, "username");
+    Objects.requireNonNull(passwordHash, "passwordHash");
+    Objects.requireNonNull(user, "user");
+    requireNewIdentity(username, user);
     byUsername.put(username, new StoredUser(user, passwordHash));
     byId.put(user.id(), user);
+    highestIssuedId = user.id();
+  }
+
+  /**
+   * Checks the identity (SL062), then the password policy (SL061), then
+   * hashes and stores. {@code password} is overwritten in every case.
+   */
+  @Override
+  public synchronized Result<User, PasswordRejected> addUser(String username, char[] password,
+                                                             User user) {
+    try {
+      Objects.requireNonNull(username, "username");
+      Objects.requireNonNull(password, "password");
+      Objects.requireNonNull(user, "user");
+      requireNewIdentity(username, user);
+      if (passwordPolicy.validate(password) instanceof PasswordPolicy.PasswordPolicyResult.Violation(
+          String reason)) {
+        return Result.failure(new PasswordRejected(reason));
+      }
+      insert(username, password, user);
+      return Result.success(user);
+    } finally {
+      if (password != null) {
+        Arrays.fill(password, '\0');
+      }
+    }
   }
 
   @Override
-  public synchronized void addUser(String username, String plaintextPassword, User user) {
-    Objects.requireNonNull(username);
-    Objects.requireNonNull(plaintextPassword);
-    Objects.requireNonNull(user);
-    String hash = hashing.get().hash(plaintextPassword.toCharArray()).encodedHash();
+  public synchronized long highestIssuedId() {
+    return highestIssuedId;
+  }
+
+  @Override
+  public PasswordPolicy passwordPolicy() {
+    return passwordPolicy;
+  }
+
+  /** The seed path: the identity check, but not the password policy. */
+  private void store(String username, String password, User user) {
+    requireNewIdentity(username, user);
+    char[] raw = password.toCharArray();
+    try {
+      insert(username, raw, user);
+    } finally {
+      Arrays.fill(raw, '\0');
+    }
+  }
+
+  /** Hashes and stores a checked account and audits it. The caller holds the lock. */
+  private void insert(String username, char[] password, User user) {
+    String hash = hashing.get().hash(password).encodedHash();
     byUsername.put(username, new StoredUser(user, hash));
     byId.put(user.id(), user);
+    highestIssuedId = user.id();
     audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
+  }
+
+  /**
+   * Refuses a user name in use and an id that is not above the highest id
+   * ever issued (SL062, as RF10 in the Vaadin demos): an account is never
+   * replaced - not its password, not its roles - and the id of a deleted
+   * account never comes back. The caller holds the lock.
+   */
+  private void requireNewIdentity(String username, User user) {
+    Objects.requireNonNull(user.id(), "user.id");
+    if (byUsername.containsKey(username)) {
+      throw new IllegalStateException("user already exists: " + username);
+    }
+    if (user.id() <= highestIssuedId) {
+      throw new IllegalStateException("user id " + user.id()
+          + " is not above the highest id ever issued (" + highestIssuedId + ")");
+    }
   }
 
   @Override

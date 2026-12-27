@@ -352,6 +352,22 @@ With a persistent store the *amount* of data grows — substring
 filtering across 100k events is slow. For production-scale audit,
 extend `AuditEventStore` with a substring-capable query method.
 
+## A foreign root refuses the start (SL082)
+
+`EclipseStoreUserDirectoryPersistence` creates a new, empty `AppUsersRoot`
+only when the storage has no root, and takes over an existing
+`AppUsersRoot`. A root of any other type - the directory of another
+application, a renamed or moved root class, a restore from another product -
+throws `IllegalStateException` with the code `persistence/foreign-root`
+(`FOREIGN_ROOT_CODE`), the class name of the root found (never its content)
+and "Nothing was changed."; the storage is not written and the start fails,
+as the framework storage does since SA36. Until 00.86.00 such a root was
+replaced by an empty user directory: every account was lost without a word,
+and the first-administrator setup was offered again. Choose another storage
+directory, never delete the foreign root to get past the refusal. Projects
+generated from an earlier version: take
+`EclipseStoreUserDirectoryPersistence.java.tmpl` again.
+
 ## Backup and restore (00.85.00)
 
 The users this skill stores live in the application half of the storage

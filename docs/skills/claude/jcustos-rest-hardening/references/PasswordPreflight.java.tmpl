@@ -14,8 +14,12 @@ import java.util.OptionalInt;
 import java.util.stream.Stream;
 
 /**
- * Password-acceptance check called before any new / changed password
- * is committed.
+ * Password-acceptance check of the REST layer: {@code UsersHandler}
+ * runs it on the password of a new account ({@code create}) and of a
+ * password change ({@code changePassword}), and the first-administrator
+ * bootstrap through {@link #policy(PasswordPolicy)}. The user directory
+ * itself does not run it (SL061): code that creates accounts or sets
+ * passwords past these paths calls {@link #isAcceptable(String)} itself.
  *
  * <p>One {@link CompositeCompromisedPasswordChecker} over two layers,
  * asked in this order:

@@ -13,8 +13,11 @@ import java.util.function.Function;
 import java.util.stream.Stream;
 
 /**
- * Password-acceptance check called before any new / changed password
- * is committed.
+ * Password-acceptance check of the Vaadin layer: the "New user" dialog
+ * of {@code AdminRolesView} runs it, and the first-administrator setup
+ * through {@link PreflightPasswordPolicy}. The user directory itself does
+ * not run it (SL061): code that creates accounts or sets passwords past
+ * these paths calls {@link #isAcceptable(String)} itself.
  *
  * <p>One {@link CompositeCompromisedPasswordChecker} over two layers,
  * asked in this order:
@@ -46,9 +49,9 @@ import java.util.stream.Stream;
  * {@code PasswordChangeService} and {@code PasswordResetService} take the
  * same composite through {@code withCompromisedPasswordCheck(...)}.
  *
- * <p>Every password the application accepts passes here: new users in
- * {@code AdminRolesView} and the first administrator, whose setup runs
- * the preflight through {@link PreflightPasswordPolicy} (JS-SEC-134).
+ * <p>The first administrator's setup runs the preflight through
+ * {@link PreflightPasswordPolicy} (JS-SEC-134), new users run it in
+ * {@code AdminRolesView}.
  *
  * <p>The range query goes to the public HIBP endpoint
  * unless {@value #HIBP_ENDPOINT_PROPERTY} names another endpoint (HTTPS,

@@ -1,6 +1,7 @@
 package eu.jsentinel.jcustos.demo.skill.vaadin.security.model;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.persistence.eclipsestore.StorageDirectoryLock;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorage;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
@@ -41,9 +42,25 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link #EclipseStoreUserDirectoryPersistence(Path) construction}
  * (SB58: without the lock a second process opened the directory and the
  * two diverged). {@link #close()} releases the lock after the shutdown.
+ *
+ * <p>A storage without a root gets a new, empty {@link AppUsersRoot}; a
+ * storage whose root is an {@link AppUsersRoot} is taken over. A root of any
+ * other type is refused with {@value #FOREIGN_ROOT_CODE} and left as it is
+ * (SL082, CWE-665, CWE-636): until 00.86.00 it was replaced by an empty user
+ * directory, which wiped the accounts - or another application's data - and
+ * opened the first-administrator setup again.
  */
 public final class EclipseStoreUserDirectoryPersistence
     implements UserDirectoryPersistence, HasLogger {
+
+  /**
+   * Code of the refusal to take over a storage whose root is not an
+   * {@link AppUsersRoot}; the same value as the framework storage's refusal.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String FOREIGN_ROOT_CODE = "persistence/foreign-root";
 
   /**
    * Storage root. Holds the {@code byUsername} map; Eclipse-Store
@@ -80,15 +97,41 @@ public final class EclipseStoreUserDirectoryPersistence
       throw startFailure;
     }
     Object existing = manager.root();
-    if (existing instanceof AppUsersRoot loaded) {
-      this.root = loaded;
-    } else {
+    if (existing == null) {
       this.root = new AppUsersRoot();
       manager.setRoot(this.root);
       manager.storeRoot();
+      logger().info("EclipseStoreUserDirectoryPersistence ready at {} (new user storage created)",
+          storageDirectory);
+    } else if (existing instanceof AppUsersRoot loaded) {
+      this.root = loaded;
+      logger().info("EclipseStoreUserDirectoryPersistence ready at {} ({} user(s) loaded)",
+          storageDirectory, root.byUsername.size());
+    } else {
+      // SL082: refuse without writing, and release storage and lock, so a second attempt
+      // fails on the root again instead of on the lock
+      IllegalStateException refused = foreignRoot(existing, storageDirectory);
+      try {
+        manager.shutdown();
+      } catch (RuntimeException shutdownFailure) {
+        refused.addSuppressed(shutdownFailure);
+      } finally {
+        directoryLock.close();
+      }
+      throw refused;
     }
-    logger().info("EclipseStoreUserDirectoryPersistence ready at {} ({} user(s) loaded)",
-        storageDirectory, root.byUsername.size());
+  }
+
+  /**
+   * The refusal for a root that is not an {@link AppUsersRoot}. It names the
+   * directory and the type of the root, never its content.
+   */
+  static IllegalStateException foreignRoot(Object existing, Path storageDirectory) {
+    return new IllegalStateException(FOREIGN_ROOT_CODE + ": the user storage at "
+        + storageDirectory + " holds a root object of type " + existing.getClass().getName()
+        + ", not a user directory. The directory was written by something else - most likely"
+        + " it is not the directory meant for the application's users; choose another one."
+        + " Nothing was changed.");
   }
 
   @Override

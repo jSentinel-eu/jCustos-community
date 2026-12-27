@@ -73,6 +73,16 @@ import java.nio.charset.StandardCharsets;
  * {@code LoginAttemptStore} - see the {@code demo-jcustos-standalone-persistence}
  * module.
  *
+ * <p>Deny-by-default (SL078, JS-SEC-085, CWE-862): {@link #installSecurity()}
+ * sets {@code .denyByDefault(true)}, as the skill demos do since SA37. A
+ * method of a secured type without a security annotation - one added to
+ * {@link LibraryService} and forgotten, say - is refused with
+ * {@link AccessDeniedException} ("Denied by default") and audited, instead
+ * of running for any caller, signed in or not. A method meant to be open
+ * carries {@code @PublicRoute}; today there is none. Until 00.86.00 the demo
+ * started without the switch, and in {@code DEVELOPMENT} mode not even the
+ * finding {@code authorization/allow-by-omission} said so.
+ *
  * <p>Run with: {@code mvn -pl demo-standalone exec:java -Dexec.mainClass=...}
  * or just from your IDE.
  */
@@ -103,6 +113,30 @@ public final class DemoApp {
   }
 
   public static void main(String[] args) throws Exception {
+    JCustosRuntime runtime = installSecurity();
+    // Startup banner goes through the framework's SLF4J pipeline so the
+    // operator can route it like every other log line. The interactive
+    // CLI prompts below stay on System.out because they're the program's
+    // user interface, not a log stream.
+    HasLogger.staticLogger().info("{}", runtime.log());
+    printDiagnostics();
+
+    BufferedReader reader = new BufferedReader(
+        new InputStreamReader(System.in, StandardCharsets.UTF_8));
+    new DemoApp(reader, System.out).run();
+  }
+
+  /**
+   * Installs the security stack - {@link #main} calls it before the CLI
+   * starts, tests call it to run the same chain. Deny-by-default is on
+   * (SL078).
+   *
+   * @return the installed runtime
+   * @throws IllegalStateException when the seed switch is set outside
+   *         {@code DEVELOPMENT} mode, or no authentication or authorisation
+   *         service is registered
+   */
+  static JCustosRuntime installSecurity() {
     // V00.72 fluent bootstrap. The AuthN/AuthZ services are discovered
     // through @JCustosAutoService and pulled here so the bootstrap can
     // wire them explicitly into JCustosServiceResolver and produce a
@@ -124,18 +158,18 @@ public final class DemoApp {
       throw new IllegalStateException(UserDirectory.INSECURE_SEED_ACCOUNTS_PROPERTY
           + " is a development switch and is refused in " + MODE + " mode");
     }
-    JCustosRuntime runtime = StandaloneSecurity.bootstrap()
+    return StandaloneSecurity.bootstrap()
         .mode(MODE)
+        // SL078: a method without a security annotation is refused, not open to every caller
+        .denyByDefault(true)
         .authentication(authn)
         .authorization(authz)
         .audit(a -> a.ringBuffer(256).logging())
         .install();
-    // Startup banner goes through the framework's SLF4J pipeline so the
-    // operator can route it like every other log line. The interactive
-    // CLI prompts below stay on System.out because they're the program's
-    // user interface, not a log stream.
-    HasLogger.staticLogger().info("{}", runtime.log());
+  }
 
+  /** Prints what the diagnostics found - missing or duplicate services, processor entries. */
+  private static void printDiagnostics() {
     // Inspect the broader diagnostics surface (DiagnosticContributor SPI).
     var report = JCustosDiagnostics.inspect();
     var processorReport = report.processorReport();
@@ -156,10 +190,6 @@ public final class DemoApp {
       processorReport.warnings().forEach(w -> System.out.println(
           "  processor-warning: " + w.code() + ": " + w.message()));
     }
-
-    BufferedReader reader = new BufferedReader(
-        new InputStreamReader(System.in, StandardCharsets.UTF_8));
-    new DemoApp(reader, System.out).run();
   }
 
   void run() throws Exception {

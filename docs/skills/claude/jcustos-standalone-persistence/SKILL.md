@@ -156,6 +156,48 @@ Projects generated from an earlier version: take
 `PersistentUserDirectory.java.tmpl` and
 `EclipseStoreUserDirectoryPersistence.java.tmpl` again.
 
+## A foreign root refuses the start (SL082)
+
+`EclipseStoreUserDirectoryPersistence` creates a new, empty `AppUsersRoot`
+only when the storage has no root, and takes over an existing
+`AppUsersRoot`. A root of any other type - the directory of another
+application, a renamed or moved root class, a restore from another product -
+throws `IllegalStateException` with the code `persistence/foreign-root`
+(`FOREIGN_ROOT_CODE`), the class name of the root found (never its content)
+and "Nothing was changed."; the storage is not written and the start fails,
+as the framework storage does since SA36. Until 00.86.00 such a root was
+replaced by an empty user directory: every account was lost without a word,
+and the first-administrator setup was offered again. Choose another storage
+directory, never delete the foreign root to get past the refusal. Projects
+generated from an earlier version: take
+`EclipseStoreUserDirectoryPersistence.java.tmpl` again.
+
+## Accounts are created, never replaced; the id mark survives a restart (SL061, SL062)
+
+`PersistentUserDirectory.addUser` follows the contract of the layer-1
+`UserDirectory`: the password passes the directory's `passwordPolicy()` -
+`BootstrapBuilder.accountPasswordPolicy()`, with the application's rule on
+top where the constructor gets one - and a name in use or an id at or below
+`highestIssuedId()` is refused. A policy given to the constructor goes
+through `BootstrapBuilder.accountPasswordPolicy(PasswordPolicy)`: it can
+tighten the rule, never loosen it. `BootstrapWiring` hands
+`BootstrapBuilder.accountPasswordPolicy(directory.passwordPolicy())` to
+`InitialAdminBootstrapService`, so the first administrator and every later
+account follow one rule, and the twelve code points and every extension's
+checks - in the hardening layer the `PasswordPreflight` - hold for the first
+administrator whatever policy the directory answers. The id high-water mark is saved with the accounts
+(`UserDirectoryPersistence.save(snapshot, highestIssuedId)`,
+`loadHighestIssuedId()`, `AppUsersRoot.highestIssuedId`); a storage written
+before 00.87.00 starts from its highest stored id.
+`AdministratorAccountStoreImpl` picks the first administrator's id above the
+mark (at least 1000). Projects generated from an earlier version: take
+`PersistentUserDirectory.java.tmpl`, `UserDirectoryPersistence.java.tmpl`,
+`InMemoryUserDirectoryPersistence.java.tmpl`,
+`EclipseStoreUserDirectoryPersistence.java.tmpl`,
+`AdministratorAccountStoreImpl.java.tmpl`, `BootstrapWiring.java.tmpl` and
+`Main.java.tmpl` again, together with the layer-1 templates of
+`jcustos-standalone`.
+
 ## Backup and restore (00.85.00)
 
 The users this skill stores live in the application half of the storage
@@ -198,7 +240,8 @@ up separately, or move the user directory onto `JCustosStorageProvider.app()`.
   a static initialiser.
 - The password must pass `MinimumLengthPasswordPolicy(12)` plus every
   `BootstrapExtension.initialAdminPasswordPolicy(...)` contribution
-  (the hardening layer adds its `PasswordPreflight`).
+  (the hardening layer adds its `PasswordPreflight`), and the directory's
+  own rule where it has one - never less.
 - Test seam: `BootstrapWiring.setInstance(BootstrapWiring.create(config,
   new InMemoryBootstrapTokenStore(), capturingOutput))` before the
   server starts, together with `JCustosStorageProvider.setPair(...)`

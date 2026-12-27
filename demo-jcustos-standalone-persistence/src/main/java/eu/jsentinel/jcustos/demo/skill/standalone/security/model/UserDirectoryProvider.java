@@ -71,7 +71,9 @@ public final class UserDirectoryProvider {
         new EclipseStoreUserDirectoryPersistence(JCustosStorageProvider.app());
     // No shutdown hook here — JCustosStorageProvider owns the
     // single shutdown hook that closes the pair.
-    // Hashes through the pipeline the bootstrap configured (JS-SEC-134).
+    // Hashes through the pipeline the bootstrap configured (JS-SEC-134) and applies
+    // BootstrapBuilder.accountPasswordPolicy() to every addUser (SL061). A storage
+    // whose root is not the user directory's refuses the start (SL082).
     return new PersistentUserDirectory(persistence);
   }
 }

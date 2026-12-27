@@ -39,11 +39,14 @@ public interface BootstrapExtension {
   }
 
   /**
-   * Adds checks to the password policy of the first administrator — the
-   * account the bootstrap-token flow of the persistence layer creates.
-   * Return {@code base} combined with further checks; the default keeps
+   * Adds checks to the password policy of every account: the first
+   * administrator, whom the bootstrap-token flow of the persistence layer
+   * creates, and every account the user directory creates through
+   * {@code addUser} (SL061; the name of the hook predates that). Return
+   * {@code base} combined with further checks; the default keeps
    * {@code base}. Applied in {@link #order()} by
-   * {@link BootstrapBuilder#initialAdminPasswordPolicy(PasswordPolicy)}.
+   * {@link BootstrapBuilder#initialAdminPasswordPolicy(PasswordPolicy)} and
+   * {@link BootstrapBuilder#accountPasswordPolicy()}.
    */
   default PasswordPolicy initialAdminPasswordPolicy(PasswordPolicy base) {
     return base;

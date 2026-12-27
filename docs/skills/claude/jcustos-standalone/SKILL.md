@@ -60,6 +60,23 @@ with "try again later", and a `LockedOut` result — also returned when
 the account was locked while the password was checked (JS-SEC-123) —
 with the remaining wait. Deny-by-default is on.
 
+Since 00.87.00 `UserDirectory.addUser` creates accounts only (SL061, SL062):
+the password has to pass the directory's `passwordPolicy()` -
+`BootstrapBuilder.accountPasswordPolicy()`, at least
+`BootstrapBuilder.MIN_PASSWORD_LENGTH` (12) code points, passed through every
+extension's `initialAdminPasswordPolicy(...)` hook - and a refusal comes back
+as `Result.failure(PasswordRejected)` with the policy's reason; nothing is
+stored and no `UserCreated` is written. A user name in use or an id at or
+below `highestIssuedId()` throws `IllegalStateException` instead of replacing
+the account; roles change through `assignRole` / `revokeRole`. The `char[]`
+overload overwrites the password, the `String` overload its temporary copy.
+A `PasswordPolicy` given to the directory's constructor goes on top of the
+account policy (`BootstrapBuilder.accountPasswordPolicy(PasswordPolicy)`): it
+can raise the bar, never lower it - the twelve code points and the
+extensions' checks always apply.
+Only the fixed-password seed accounts of the development switch are stored
+past the policy, through a path of `InMemoryUserDirectory` itself.
+
 Since 00.85.00 (SB80, CWE-307) `Main` asks up to `MAX_LOGIN_PROMPTS`
 (3) times per start; a lockout, a shed check or the end of the input
 ends the prompts at once. The login throttle of this layer is the
@@ -84,7 +101,15 @@ through `SecuredProxy.wrap(...)`, a generated `@Secured` wrapper or
 (route `<class>#<method>` - the interface for the proxy, the `@Secured`
 class for the wrapper), a refused `JCustosEnforcer.require*` or
 `PermissionGuard.require*` writes `AccessDenied` (route `<check>:<names>`),
-so the `audit` command lists denied service calls as well. A
+so the `audit` command lists denied service calls as well. Since 00.87.00
+(SL069) the `audit` command itself goes through the same check:
+`AuditReader.recent(limit)` carries `@RequiresPermission("audit:read")` and
+`Main` calls it through `SecuredProxy.wrap(AuditReader.class, new
+SecurityAuditReader())`, so the role table of the authorisation service
+decides who reads the audit, and a refusal is audited as `AccessDenied`. It
+shows the newest `Main.AUDIT_LIMIT` (50) events of the last hour, listed
+oldest first: the window bounds the query - never the whole history - and
+the reader keeps the end of it, so the event just written is always shown. Do not compare role names inline. A
 `PermissionGuard` denial names the subject that was checked, never the
 caller (RF03): checking another user records that user's id - through the
 `SubjectIdResolver` when the object is of the subject type - and a view
@@ -134,6 +159,9 @@ method that Lombok adds after the wrapper was generated fails the build with
 | `AuthorizationService.java.tmpl` | `security/services/{{SUBJECT_PREFIX}}AuthorizationService.java` |
 | `DocumentService.java.tmpl` | `services/DocumentService.java` (interface with `@RequiresPermission`) |
 | `InMemoryDocumentService.java.tmpl` | `services/InMemoryDocumentService.java` |
+| `PasswordRejected.java.tmpl` | `security/model/PasswordRejected.java` |
+| `AuditReader.java.tmpl` | `services/AuditReader.java` (interface with `@RequiresPermission("audit:read")`) |
+| `SecurityAuditReader.java.tmpl` | `services/SecurityAuditReader.java` |
 | `Main.java.tmpl` | `Main.java` |
 
 ## Slots

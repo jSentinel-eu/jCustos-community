@@ -95,10 +95,32 @@ public final class UserDirectory implements HasLogger {
         EnumSet.of(Role.MEMBER)));
   }
 
+  /**
+   * Creates a new account. An existing account is never replaced (SL062,
+   * CWE-694): a user name in use is refused, so a second {@code addUser}
+   * cannot take over the password and the roles of an account, and nothing
+   * changes. Use a dedicated operation to change an existing account. The
+   * temporary {@code char[]} of the password is overwritten after hashing.
+   *
+   * @throws IllegalStateException when the user name is in use
+   */
   public void addUser(String username, String password, User user) {
+    Objects.requireNonNull(username, "username");
     Objects.requireNonNull(password, "password");
-    String hash = hashing().hash(password.toCharArray()).encodedHash();
-    byUsername.put(username, new Stored(user, hash));
+    Objects.requireNonNull(user, "user");
+    if (byUsername.containsKey(username)) {
+      throw alreadyExists(username);
+    }
+    char[] raw = password.toCharArray();
+    try {
+      String hash = hashing().hash(raw).encodedHash();
+      // putIfAbsent: a concurrent addUser of the same name between the check and here loses too
+      if (byUsername.putIfAbsent(username, new Stored(user, hash)) != null) {
+        throw alreadyExists(username);
+      }
+    } finally {
+      Arrays.fill(raw, '\0');
+    }
   }
 
   /**
@@ -134,6 +156,10 @@ public final class UserDirectory implements HasLogger {
   Optional<String> storedPasswordHash(String username) {
     Stored stored = byUsername.get(username);
     return stored == null ? Optional.empty() : Optional.of(stored.passwordHash());
+  }
+
+  private static IllegalStateException alreadyExists(String username) {
+    return new IllegalStateException("user already exists: " + username);
   }
 
   private static PasswordHashingService hashing() {

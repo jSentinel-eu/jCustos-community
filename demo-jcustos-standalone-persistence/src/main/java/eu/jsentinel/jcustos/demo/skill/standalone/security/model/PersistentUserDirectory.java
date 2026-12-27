@@ -1,12 +1,14 @@
 package eu.jsentinel.jcustos.demo.skill.standalone.security.model;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RoleAssigned;
 import eu.jsentinel.jcustos.audit.RoleRevoked;
 import eu.jsentinel.jcustos.audit.UserCreated;
 import eu.jsentinel.jcustos.audit.UserDeleted;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
 import eu.jsentinel.jcustos.credential.password.ConstantCostCredentialCheck;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
@@ -14,6 +16,7 @@ import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.RehashDecision;
 import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
+import eu.jsentinel.jcustos.demo.skill.standalone.security.bootstrap.BootstrapBuilder;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.roles.AuthorizationRole;
 
 import java.time.Clock;
@@ -54,6 +57,14 @@ import java.util.stream.Stream;
  * A hash the pipeline reports as outdated is replaced on the next
  * successful login.
  *
+ * <p>{@link #addUser} applies the directory's password policy -
+ * {@link BootstrapBuilder#accountPasswordPolicy()}, the rule of the first
+ * administrator, with the application's own rule on top where a constructor
+ * is given one - before it hashes (SL061), and never replaces an account:
+ * a user name in use or an id at or below the highest id ever issued is
+ * refused (SL062). The id high-water mark is saved with the accounts, so a
+ * deleted account's id is not issued again after a restart either.
+ *
  * <p>Compared to the previous {@code users.ser}-based design this
  * avoids Java serialization entirely — neither {@link User}
  * nor {@link StoredUser} needs to implement
@@ -64,29 +75,75 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
 
   private final UserDirectoryPersistence persistence;
   private final Supplier<PasswordHashingService> hashing;
+  private final PasswordPolicy passwordPolicy;
   private final Map<String, StoredUser> byUsername = new ConcurrentHashMap<>();
   private final Map<Long, User> byId = new ConcurrentHashMap<>();
+  /** The highest id ever issued; never goes down, so no id is reused (SL062). Guarded by {@code this}. */
+  private long highestIssuedId;
 
-  /** Hashes through the pipeline the bootstrap configured. */
+  /**
+   * Hashes through the pipeline the bootstrap configured and applies
+   * {@link BootstrapBuilder#accountPasswordPolicy()}.
+   */
   public PersistentUserDirectory(UserDirectoryPersistence persistence) {
-    this(persistence, JCustosServiceResolver::credentialHashingService);
+    this(persistence, BootstrapBuilder.accountPasswordPolicy());
   }
 
-  /** Hashes through {@code hashingService} — for tests and explicit wiring. */
+  /**
+   * Hashes through the pipeline the bootstrap configured and applies
+   * {@code passwordPolicy} on top of the account policy to every password of
+   * {@link #addUser}: {@link BootstrapBuilder#accountPasswordPolicy(PasswordPolicy)}
+   * keeps the twelve-code-point floor and every extension's checks - in the
+   * hardening layer the {@code PasswordPreflight} - so the application's rule
+   * can tighten the policy but not loosen it, for the first administrator
+   * neither (SL061, JS-SEC-134).
+   *
+   * @since 00.87.00
+   */
+  public PersistentUserDirectory(UserDirectoryPersistence persistence,
+                                 PasswordPolicy passwordPolicy) {
+    this(persistence, JCustosServiceResolver::credentialHashingService, passwordPolicy);
+  }
+
+  /**
+   * Hashes through {@code hashingService} — for tests and explicit wiring —
+   * and applies {@link BootstrapBuilder#accountPasswordPolicy()}.
+   */
   public PersistentUserDirectory(UserDirectoryPersistence persistence,
                                  PasswordHashingService hashingService) {
-    this(persistence, constant(hashingService));
+    this(persistence, hashingService, BootstrapBuilder.accountPasswordPolicy());
+  }
+
+  /**
+   * Hashes through {@code hashingService} and applies {@code passwordPolicy}
+   * on top of the account policy, as
+   * {@link #PersistentUserDirectory(UserDirectoryPersistence, PasswordPolicy)}
+   * does — for tests and explicit wiring.
+   *
+   * @since 00.87.00
+   */
+  public PersistentUserDirectory(UserDirectoryPersistence persistence,
+                                 PasswordHashingService hashingService,
+                                 PasswordPolicy passwordPolicy) {
+    this(persistence, constant(hashingService), passwordPolicy);
   }
 
   private PersistentUserDirectory(UserDirectoryPersistence persistence,
-                                  Supplier<PasswordHashingService> hashing) {
+                                  Supplier<PasswordHashingService> hashing,
+                                  PasswordPolicy passwordPolicy) {
     this.persistence = Objects.requireNonNull(persistence, "persistence");
     this.hashing = hashing;
+    // SL061: an application rule goes on top of the account policy, never in its place
+    this.passwordPolicy = BootstrapBuilder.accountPasswordPolicy(
+        Objects.requireNonNull(passwordPolicy, "passwordPolicy"));
     Map<String, StoredUser> snapshot = persistence.load();
     snapshot.forEach((username, stored) -> {
       byUsername.put(username, stored);
       byId.put(stored.user().id(), stored.user());
+      highestIssuedId = Math.max(highestIssuedId, stored.user().id());
     });
+    // SL062: a storage written before 00.87.00 has no mark; the highest stored id stands in
+    highestIssuedId = Math.max(highestIssuedId, persistence.loadHighestIssuedId());
     logger().info("PersistentUserDirectory loaded {} user(s)", snapshot.size());
   }
 
@@ -161,7 +218,8 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     try {
       PasswordHashResult fresh = service.hash(raw);
       if (byUsername.get(username) == stored) {
-        commit(next -> next.put(username, new StoredUser(stored.user(), fresh.encodedHash())));
+        commit(next -> next.put(username, new StoredUser(stored.user(), fresh.encodedHash())),
+            highestIssuedId);
         auditRehash(username, verified, required, fresh);
       }
     } catch (RuntimeException failure) {
@@ -186,22 +244,50 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
         .anyMatch(stored -> stored.user().roles().contains(AuthorizationRole.ADMIN));
   }
 
+  /**
+   * Checks the identity (SL062), then the password policy (SL061), then
+   * hashes and saves. {@code password} is overwritten in every case.
+   */
   @Override
-  public synchronized void addUser(String username, String plaintextPassword, User user) {
-    Objects.requireNonNull(username);
-    Objects.requireNonNull(plaintextPassword);
-    Objects.requireNonNull(user);
-    String hash = hashing.get().hash(plaintextPassword.toCharArray()).encodedHash();
-    commit(next -> next.put(username, new StoredUser(user, hash)));
-    audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
+  public synchronized Result<User, PasswordRejected> addUser(String username, char[] password,
+                                                             User user) {
+    try {
+      Objects.requireNonNull(username, "username");
+      Objects.requireNonNull(password, "password");
+      Objects.requireNonNull(user, "user");
+      requireNewIdentity(username, user);
+      if (passwordPolicy.validate(password) instanceof PasswordPolicy.PasswordPolicyResult.Violation(
+          String reason)) {
+        return Result.failure(new PasswordRejected(reason));
+      }
+      String hash = hashing.get().hash(password).encodedHash();
+      commit(next -> next.put(username, new StoredUser(user, hash)), user.id());
+      audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
+      return Result.success(user);
+    } finally {
+      if (password != null) {
+        Arrays.fill(password, '\0');
+      }
+    }
   }
 
   @Override
   public synchronized void registerWithHashedPassword(String username, String passwordHash, User user) {
-    if (byUsername.containsKey(username)) {
-      throw new IllegalStateException("user already exists: " + username);
-    }
-    commit(next -> next.put(username, new StoredUser(user, passwordHash)));
+    Objects.requireNonNull(username, "username");
+    Objects.requireNonNull(passwordHash, "passwordHash");
+    Objects.requireNonNull(user, "user");
+    requireNewIdentity(username, user);
+    commit(next -> next.put(username, new StoredUser(user, passwordHash)), user.id());
+  }
+
+  @Override
+  public synchronized long highestIssuedId() {
+    return highestIssuedId;
+  }
+
+  @Override
+  public PasswordPolicy passwordPolicy() {
+    return passwordPolicy;
   }
 
   @Override
@@ -211,7 +297,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     String username = byUsername.entrySet().stream()
         .filter(e -> e.getValue().user().equals(removed))
         .map(Map.Entry::getKey).findFirst().orElse(null);
-    commit(next -> next.values().removeIf(stored -> stored.user().equals(removed)));
+    commit(next -> next.values().removeIf(stored -> stored.user().equals(removed)), highestIssuedId);
     if (username != null) {
       audit(new UserDeleted(Instant.now(Clock.systemUTC()), username, null));
     }
@@ -226,7 +312,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     EnumSet<AuthorizationRole> next = roleSetOf(current);
     next.add(role);
     User changed = new User(current.id(), current.name(), next);
-    commit(accounts -> replace(accounts, current, changed));
+    commit(accounts -> replace(accounts, current, changed), highestIssuedId);
     audit(new RoleAssigned(Instant.now(Clock.systemUTC()),
         current.id().toString(), role.name(), null));
   }
@@ -240,7 +326,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     EnumSet<AuthorizationRole> next = roleSetOf(current);
     next.remove(role);
     User changed = new User(current.id(), current.name(), next);
-    commit(accounts -> replace(accounts, current, changed));
+    commit(accounts -> replace(accounts, current, changed), highestIssuedId);
     audit(new RoleRevoked(Instant.now(Clock.systemUTC()),
         current.id().toString(), role.name(), null));
   }
@@ -271,14 +357,16 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
    * jCustos-Core's blanket
    * {@code RuntimeException → InternalError("could not persist
    * administrator")} catch doesn't swallow all diagnostic info; a
-   * {@link VirtualMachineError} propagates without a log line. The caller
-   * holds the lock.
+   * {@link VirtualMachineError} propagates without a log line. The id
+   * high-water mark is saved with the accounts and raised only after the
+   * save returned (SL062). The caller holds the lock.
    */
-  private void commit(Consumer<Map<String, StoredUser>> change) {
+  private void commit(Consumer<Map<String, StoredUser>> change, long nextHighestIssuedId) {
     Map<String, StoredUser> next = new LinkedHashMap<>(byUsername);
     change.accept(next);
+    long mark = Math.max(highestIssuedId, nextHighestIssuedId);
     try {
-      persistence.save(new LinkedHashMap<>(next));
+      persistence.save(new LinkedHashMap<>(next), mark);
     } catch (Throwable failure) {
       if (!(failure instanceof VirtualMachineError)) {
         logger().error("Failed to persist user directory; the change is not applied "
@@ -287,6 +375,24 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
       throw failure;
     }
     install(next);
+    highestIssuedId = mark;
+  }
+
+  /**
+   * Refuses a user name in use and an id that is not above the highest id
+   * ever issued (SL062, as RF10 in the Vaadin demos): an account is never
+   * replaced - not its password, not its roles - and the id of a deleted
+   * account never comes back. The caller holds the lock.
+   */
+  private void requireNewIdentity(String username, User user) {
+    Objects.requireNonNull(user.id(), "user.id");
+    if (byUsername.containsKey(username)) {
+      throw new IllegalStateException("user already exists: " + username);
+    }
+    if (user.id() <= highestIssuedId) {
+      throw new IllegalStateException("user id " + user.id()
+          + " is not above the highest id ever issued (" + highestIssuedId + ")");
+    }
   }
 
   /**
