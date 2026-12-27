@@ -65,9 +65,20 @@ final class BackendSessionTestSupport {
   private BackendSessionTestSupport() {
   }
 
-  /** Starts {@code demo-rest} with its seed accounts (admin/admin among them) on port 0. */
+  /**
+   * Starts {@code demo-rest} with its seed accounts (admin/admin among them) on port 0.
+   * <p>
+   * Since 00.87.00 (SL074) the backend's bootstrap registers its own authentication and
+   * authorisation services in the process-global resolver. In production the backend has a
+   * JVM of its own; here it shares one with the Vaadin tier, so the resolver is wiped after the
+   * start - as every {@link #resetSecurity()} between two tests does - and a view built before
+   * {@link #runDemoBootstrap()} falls back to the Vaadin tier's services instead of the
+   * backend's.
+   */
   static DemoRestServer startBackend() throws IOException {
-    return DemoRestServer.start(0, BootstrapConfiguration.disabled(), true);
+    DemoRestServer server = DemoRestServer.start(0, BootstrapConfiguration.disabled(), true);
+    resetSecurity();
+    return server;
   }
 
   /** A real client against {@code server}. */

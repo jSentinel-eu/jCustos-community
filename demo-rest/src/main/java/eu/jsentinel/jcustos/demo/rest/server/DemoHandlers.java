@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.rest.server;
 
+import eu.jsentinel.jcustos.audit.ApiKeyRevoked;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.LoginFailed;
@@ -23,6 +24,7 @@ import eu.jsentinel.jcustos.audit.LoginSucceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresAnyPermission;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
+import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPolicy;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoOwnedDocument;
@@ -59,6 +61,7 @@ import eu.jsentinel.jcustos.demo.rest.domain.DemoRole;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoRolePermissionMapping;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoUser;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoUserStore;
+import eu.jsentinel.jcustos.demo.rest.domain.DemoUserStoreError;
 import eu.jsentinel.jcustos.demo.rest.shared.DemoEndpoints;
 import eu.jsentinel.jcustos.authorization.api.operations.SecuredOperationDescriptor;
 import eu.jsentinel.jcustos.demo.rest.shared.DemoJson;
@@ -110,6 +113,18 @@ import java.util.Set;
  * Demo REST handlers. Permission-protected handlers carry
  * {@link RequiresPermission} so that {@code RestAuthorizationFilter} can
  * enforce them. Authenticated-only endpoints are handled by the router.
+ * <p>
+ * SL074 (CWE-862, since 00.87.00): the server bootstraps with deny-by-default and enumerates
+ * every public method of this class at start-up. Each handler therefore either carries a
+ * restriction or is marked {@link PublicRoute}; one without either refuses the start in mode
+ * {@code STRICT} and is answered with {@code 401}/{@code 403} when the router hands it to the
+ * authorisation filter. {@code @PublicRoute} marks two groups: the anonymous routes
+ * ({@link #login}, {@link #jwtDemo}, the password-reset and the refresh-token rotation and
+ * revocation handlers), and the authenticated-only routes ({@link #me}, {@link #operations},
+ * {@link #logout}, {@link #issueTokenPair}), which need no permission and are guarded by the
+ * router through {@code RestAuthenticationFilter.requireAuthenticated} instead (decision
+ * SL074-D1). Wire a new handler through the authorisation filter with a restriction; methods
+ * that are no handlers are not public.
  * <p>
  * {@link #login(RestRequest, RestResponse)} runs the complete login-attempt protocol
  * (JS-SEC-123, JS-SEC-124, JS-SEC-126): every attempt the {@link LoginAttemptPolicy}
@@ -164,6 +179,23 @@ public final class DemoHandlers {
    * counter, an audit event or a log line; a user name with a control character as well.
    */
   static final int MAX_FIELD_LENGTH = 256;
+
+  /**
+   * Body of the {@code 409} that refuses to delete the last administrator (SL076): {@value}.
+   *
+   * @since 00.87.00
+   */
+  static final String LAST_ADMINISTRATOR_DELETE_MESSAGE =
+      "the last administrator cannot be deleted";
+
+  /**
+   * Body of the {@code 409} that refuses to take {@code ROLE_ADMIN} from the last administrator
+   * (SL076): {@value}.
+   *
+   * @since 00.87.00
+   */
+  static final String LAST_ADMINISTRATOR_ROLE_MESSAGE =
+      "the last administrator cannot lose the ADMIN role";
 
   /** Rate-limit key prefix of {@code POST /api/password-reset/request} (SB73): {@value}. */
   static final String RESET_REQUEST_RATE_LIMIT_SCOPE = "reset:ip:";
@@ -504,12 +536,12 @@ public final class DemoHandlers {
    *
    * @since 00.85.00
    */
-  public void enableInsecureResetTokenEcho() {
+  void enableInsecureResetTokenEcho() {
     this.echoResetToken = true;
   }
 
   /** Test seam — exposes the wired store so integration tests can bump. */
-  public JCustosVersionStore securityVersionStore() {
+  JCustosVersionStore securityVersionStore() {
     return securityVersionStore;
   }
 
@@ -519,7 +551,7 @@ public final class DemoHandlers {
    * {@link DemoRestServer} to inject the singleton store after
    * constructor wiring without growing yet another overload.
    */
-  public void setOwnedDocumentStore(DemoOwnedDocumentStore store) {
+  void setOwnedDocumentStore(DemoOwnedDocumentStore store) {
     this.ownedDocumentStore = store;
   }
 
@@ -617,6 +649,7 @@ public final class DemoHandlers {
    * token stale - it is refused with {@code 401 SessionStale} on its first use and never
    * carries the old role at the new version.
    */
+  @PublicRoute
   public void login(RestRequest request, RestResponse response) {
     RestAuditCorrelation.run(request, () -> loginInScope(request, response));
   }
@@ -804,6 +837,9 @@ public final class DemoHandlers {
         .apply(AuthorizationDecision.unauthenticated(reason), response);
   }
 
+  // SL074: authenticated by the router (RestAuthenticationFilter.requireAuthenticated),
+  // no permission needed - see the class Javadoc
+  @PublicRoute
   public void me(RestRequest request, RestResponse response) {
     JCustosSubject subject = subjectResolver.resolveSubject(request).orElseThrow();
     Map<String, Object> payload = new LinkedHashMap<>();
@@ -823,6 +859,7 @@ public final class DemoHandlers {
    * issuer / subject / algorithm; on a missing validator, or a missing or
    * invalid token, it returns 401. The raw token is never echoed.
    */
+  @PublicRoute
   public void jwtDemo(RestRequest request, RestResponse response) {
     Optional<JwtValidator> validator = JCustosServiceResolver.findJwtValidator();
     Optional<String> bearer = new BearerTokenExtractor().extract(request);
@@ -844,6 +881,9 @@ public final class DemoHandlers {
     response.body(DemoJson.encode(payload));
   }
 
+  // SL074: authenticated by the router (RestAuthenticationFilter.requireAuthenticated),
+  // no permission needed - see the class Javadoc
+  @PublicRoute
   public void operations(RestRequest request, RestResponse response) {
     JCustosSubject subject = subjectResolver.resolveSubject(request).orElseThrow();
     List<Map<String, Object>> ops = registry.visibleFor(subject).stream()
@@ -853,6 +893,9 @@ public final class DemoHandlers {
     response.body(DemoJson.encode(Map.of("operations", ops)));
   }
 
+  // SL074: authenticated by the router (RestAuthenticationFilter.requireAuthenticated),
+  // no permission needed - see the class Javadoc
+  @PublicRoute
   public void logout(RestRequest request, RestResponse response) {
     Optional<String> token = DemoSubjectResolver.extractToken(request);
     Optional<DemoUser> user = token.flatMap(tokenStore::resolve);
@@ -891,6 +934,13 @@ public final class DemoHandlers {
    *       accountable account still holds {@code admin:roles}; if not, it revokes the key
    *       at once and answers {@code 409}.</li>
    * </ul>
+   * SL073 (CWE-778, since 00.87.00): a stored key is published as {@link ApiKeyIssued} -
+   * subject, issuer, scopes, expiry and the first characters of the hash, never the plain key
+   * or the full hash - right after the save and before the post-save re-check, so every
+   * revocation in the trail follows the issue of its key: a key the re-check revokes is then
+   * published as {@link ApiKeyRevoked} with reason {@code MINT_RACE}, a key a concurrent
+   * deletion or demotion revoked first with that change's reason. A failing audit sink does
+   * not change the answer.
    */
   @RequiresPermission("admin:roles")
   public void createApiKey(RestRequest request, RestResponse response) {
@@ -946,17 +996,26 @@ public final class DemoHandlers {
     // SB32: register before the key exists in the store, so no request can see it without
     // its version snapshot and its accountable accounts.
     Set<String> accountable = accountableFor(request);
+    String issuedBy = callerName(request);
     apiKeyIndex().ifPresent(index -> index.register(keyHash,
         securityVersionStore.current(
             new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of(subjectId))),
-        accountable));
+        accountable, issuedBy, expiresAt));
     apiKeyStore.save(record);
+    // SL073 (CWE-778): the issue of a long-lived credential is an event of its own. Published
+    // before the re-check: the key exists from the save on, and a concurrent deleteUser /
+    // setUserRole may revoke it before the re-check runs - its ApiKeyRevoked must not stand
+    // in the trail without the ApiKeyIssued it ends.
+    DemoApiKeyIndex.auditIssued(record, issuedBy);
     // SB32: the subject check, the version snapshot and the save above are not atomic with
     // deleteUser / setUserRole. Those first change the account and then revoke the keys they
     // find; this re-check runs after the save. Whichever comes second sees the other: either
     // the revocation finds the saved key, or the re-check finds the changed account.
     if (!accountsStillValid(subjectId, accountable)) {
-      apiKeyStore.revoke(keyHash, Instant.now(Clock.systemUTC()));
+      if (apiKeyStore.revoke(keyHash, Instant.now(Clock.systemUTC()))) {
+        // SL073: the key existed for a moment - its end is on record as well
+        DemoApiKeyIndex.auditRevoked(record, issuedBy, ApiKeyRevoked.Reason.MINT_RACE);
+      }
       HasLogger.staticLogger().info(
           "API key for {} revoked at once: its subject or issuer changed while it was minted",
           subjectId);
@@ -1044,10 +1103,63 @@ public final class DemoHandlers {
   }
 
   /**
+   * SL073 (CWE-1053, since 00.87.00) — the inventory of the API keys:
+   * {@code GET /api/admin/api-keys}. Requires {@code admin:roles}.
+   * <p>
+   * Answers {@code {"apiKeys":[{"name","subjectId","scopes","createdAt","lastUsedAt",
+   * "expiresAt","revoked","revokedAt","issuedBy","keyHash"}]}}, oldest first. The
+   * {@code keyHash} is what {@link #revokeApiKey} expects; the plain key is never part of the
+   * answer, it exists only in the answer of {@link #createApiKey}. Expired keys are purged
+   * from the store and from the index before the list is built. The list covers the keys the
+   * demo minted ({@link DemoApiKeyIndex#inventory()}, decision SL073-D1); a key whose index
+   * entry is registered but whose save has not happened yet is not listed by this call and
+   * keeps its entry (SB32).
+   */
+  @RequiresPermission("admin:roles")
+  public void listApiKeys(RestRequest request, RestResponse response) {
+    if (apiKeyStore == null || apiKeyIndex().isEmpty()) {
+      writeError(response, HttpStatus.SERVICE_UNAVAILABLE);
+      return;
+    }
+    Instant now = Instant.now(Clock.systemUTC());
+    apiKeyStore.purgeExpired(now);
+    apiKeyIndex().get().purgeExpired(now);
+    List<Map<String, Object>> keys = new ArrayList<>();
+    for (DemoApiKeyIndex.InventoryEntry entry : apiKeyIndex().get().inventory()) {
+      ApiKeyRecord key = entry.record();
+      Map<String, Object> json = new LinkedHashMap<>();
+      json.put("name", key.name());
+      json.put("subjectId", key.subjectId().value());
+      json.put("scopes", key.scopes().stream().map(PermissionName::value).sorted().toList());
+      json.put("createdAt", key.createdAt().toString());
+      json.put("lastUsedAt", key.lastUsedAt().map(Instant::toString).orElse(null));
+      json.put("expiresAt", key.expiresAt().map(Instant::toString).orElse(null));
+      json.put("revoked", key.isRevoked());
+      json.put("revokedAt", key.revokedAt().map(Instant::toString).orElse(null));
+      json.put("issuedBy", entry.issuedBy());
+      json.put("keyHash", key.keyHash());
+      keys.add(json);
+    }
+    response.status(HttpStatus.OK);
+    response.body(DemoJson.encode(Map.of("apiKeys", keys)));
+  }
+
+  /** The subject id of the caller, as the subject resolver reports it; {@code null} if none. */
+  private String callerName(RestRequest request) {
+    return subjectResolver == null ? null
+        : subjectResolver.resolveSubject(request).map(JCustosSubject::subjectId).orElse(null);
+  }
+
+  /**
    * V00.70 Phase-7b — revokes an API key. Body
    * {@code {"keyHash":"…"}}. Idempotent: revoking an
    * already-revoked key still returns 200. Requires
    * {@code admin:roles}.
+   * <p>
+   * SL073 (CWE-778, since 00.87.00): the call that revokes the key publishes
+   * {@link ApiKeyRevoked} with reason {@code MANUAL} and the calling account; a repeated call
+   * publishes nothing. The {@code keyHash} comes from the answer of {@link #createApiKey} or
+   * from {@link #listApiKeys}.
    */
   @RequiresPermission("admin:roles")
   public void revokeApiKey(RestRequest request, RestResponse response) {
@@ -1067,11 +1179,17 @@ public final class DemoHandlers {
       writeError(response, HttpStatus.BAD_REQUEST);
       return;
     }
-    if (apiKeyStore.findByHash(keyHash).isEmpty()) {
+    Optional<ApiKeyRecord> existing = apiKeyStore.findByHash(keyHash);
+    if (existing.isEmpty()) {
       writeError(response, HttpStatus.NOT_FOUND);
       return;
     }
-    apiKeyStore.revoke(keyHash, Instant.now(Clock.systemUTC()));
+    // SL073: one event per key, only when this call revoked it - a repeated call stays 200
+    // and publishes nothing
+    if (apiKeyStore.revoke(keyHash, Instant.now(Clock.systemUTC()))) {
+      DemoApiKeyIndex.auditRevoked(existing.get(), callerName(request),
+          ApiKeyRevoked.Reason.MANUAL);
+    }
     response.status(HttpStatus.OK);
     response.body(DemoJson.encode(Map.of("keyHash", keyHash, "revoked", true)));
   }
@@ -1091,6 +1209,9 @@ public final class DemoHandlers {
    * SB08: the subject has to be an account that admits a sign-in; any other subject
    * - disabled, locked, compromised - is answered with 401.
    */
+  // SL074: authenticated by the router (RestAuthenticationFilter.requireAuthenticated),
+  // no permission needed - see the class Javadoc
+  @PublicRoute
   public void issueTokenPair(RestRequest request, RestResponse response) {
     // R5 (JS-SEC-066): audited by the service, inside the request's scope
     RestAuditCorrelation.run(request, () -> issueTokenPairInScope(request, response));
@@ -1155,6 +1276,7 @@ public final class DemoHandlers {
    * Public - the refresh token is the credential - but counted against the per-address
    * limit of the token routes (SB73, since 00.85.00).
    */
+  @PublicRoute
   public void rotateTokenPair(RestRequest request, RestResponse response) {
     // R5 (JS-SEC-066): dispatched without the REST filters, audited by the service
     RestAuditCorrelation.run(request, () -> rotateTokenPairInScope(request, response));
@@ -1198,6 +1320,7 @@ public final class DemoHandlers {
    * token returns 200 with {@code revoked:false}. Public, counted against the per-address
    * limit of the token routes (SB73, since 00.85.00).
    */
+  @PublicRoute
   public void revokeTokenPair(RestRequest request, RestResponse response) {
     // R5 (JS-SEC-066): dispatched without the REST filters, audited by the service
     RestAuditCorrelation.run(request, () -> revokeTokenPairInScope(request, response));
@@ -1277,6 +1400,7 @@ public final class DemoHandlers {
    * is a {@code 400}, and the route counts against a per-address limit ({@code 429} with
    * {@code Retry-After}) in front of the service's own throttle.
    */
+  @PublicRoute
   public void requestPasswordReset(RestRequest request, RestResponse response) {
     // R5 (JS-SEC-066): dispatched without the REST filters, audited by the service
     RestAuditCorrelation.run(request, () -> requestPasswordResetInScope(request, response));
@@ -1334,6 +1458,7 @@ public final class DemoHandlers {
    * Counted against its own per-address limit (SB73, since 00.85.00), so a throttled
    * request route does not keep the holder of a link from redeeming it.
    */
+  @PublicRoute
   public void consumePasswordReset(RestRequest request, RestResponse response) {
     // R5 (JS-SEC-066): dispatched without the REST filters, audited by the service
     RestAuditCorrelation.run(request, () -> consumePasswordResetInScope(request, response));
@@ -1496,6 +1621,11 @@ public final class DemoHandlers {
    * {@code 401 SessionStale} from then on - and revokes the API keys held by the user, its
    * refresh tokens and password-reset links; when the new role lacks {@code admin:roles},
    * also every key the user is accountable for as its issuer.
+   * <p>
+   * The last administrator cannot lose {@code ROLE_ADMIN} (SL076, sibling of JS-SEC-132,
+   * CWE-269): the store refuses atomically, the answer is {@code 409} with
+   * {@value #LAST_ADMINISTRATOR_ROLE_MESSAGE}, and neither the version is bumped nor anything
+   * revoked. An unknown user is answered {@code 404}.
    */
   @RequiresPermission("admin:roles")
   public void setUserRole(RestRequest request, RestResponse response) {
@@ -1527,20 +1657,22 @@ public final class DemoHandlers {
       return;
     }
 
-    boolean changed = userStore.setRole(username, role);
-    Optional<DemoUser> updated = userStore.listAll().stream()
-        .filter(u -> u.username().equals(username))
-        .findFirst();
-    if (updated.isEmpty()) {
-      writeError(response, HttpStatus.NOT_FOUND);
+    Result<DemoUserStore.RoleChange, DemoUserStoreError> outcome =
+        userStore.setRole(username, role);
+    if (outcome.isFailure()) {
+      // SL076: refused before anything is bumped or revoked
+      refuseAccountChange(response, outcome.fold(ignored -> null, error -> error),
+          LAST_ADMINISTRATOR_ROLE_MESSAGE);
       return;
     }
+    DemoUserStore.RoleChange change = outcome.fold(c -> c, ignored -> null);
+    boolean changed = change.changed();
     if (changed) {
       bumpJCustosVersion(username);
       revokeCredentialArtifacts(username, !permissionsOf(role).contains(
-          DemoPermission.ADMIN_ROLES.permissionName()));
+          DemoPermission.ADMIN_ROLES.permissionName()), callerName(request));
     }
-    Map<String, Object> payload = new LinkedHashMap<>(userToJson(updated.get()));
+    Map<String, Object> payload = new LinkedHashMap<>(userToJson(change.user()));
     payload.put("changed", changed);
     response.status(HttpStatus.OK);
     response.body(DemoJson.encode(payload));
@@ -1567,13 +1699,19 @@ public final class DemoHandlers {
    * @param username         the account whose rights were withdrawn
    * @param issuerRightsLost {@code true} when the account was deleted or lost
    *                         {@code admin:roles}
+   * @param actor            the administrator whose request withdrew the rights; may be
+   *                         {@code null}
    */
-  private void revokeCredentialArtifacts(String username, boolean issuerRightsLost) {
+  private void revokeCredentialArtifacts(String username, boolean issuerRightsLost,
+                                         String actor) {
     Instant now = Instant.now(Clock.systemUTC());
     SubjectId subject = SubjectId.of(username);
-    int keys = apiKeyStore == null ? 0 : DemoApiKeyIndex.revokeHeldBy(apiKeyStore, subject, now);
+    // SL073: every key revoked here is published as ApiKeyRevoked, with its reason and actor
+    int keys = apiKeyStore == null ? 0 : DemoApiKeyIndex.revokeHeldBy(apiKeyStore, subject, now,
+        actor, ApiKeyRevoked.Reason.SUBJECT_REMOVED);
     if (issuerRightsLost) {
-      keys += apiKeyIndex().map(index -> index.revokeAccountableTo(username, now)).orElse(0);
+      keys += apiKeyIndex().map(index -> index.revokeAccountableTo(username, now, actor,
+          ApiKeyRevoked.Reason.ISSUER_RIGHTS_LOST)).orElse(0);
     }
     int refreshTokens = tokenService == null ? 0 : tokenService.revokeAll(subject);
     int resetLinks = passwordResetService == null ? 0 : passwordResetService.revokeAll(subject);
@@ -1587,6 +1725,22 @@ public final class DemoHandlers {
         ? new DemoRolePermissionMapping()
         : subjectResolver.mapping();
     return mapping.permissionsFor(role.roleName());
+  }
+
+  /**
+   * SL076: {@code 404} for an unknown account, {@code 409} with a neutral message for the last
+   * administrator. The message is plain text, as every other refusal of the demo
+   * ({@link #writeError}); the finding suggested a JSON body {@code {"error":"..."}}, which the
+   * demo would only adopt together with its other error bodies.
+   */
+  private static void refuseAccountChange(RestResponse response, DemoUserStoreError error,
+                                          String lastAdministratorMessage) {
+    if (error == DemoUserStoreError.LAST_ADMINISTRATOR) {
+      response.status(HttpStatus.CONFLICT);
+      response.body(lastAdministratorMessage);
+    } else {
+      writeError(response, HttpStatus.NOT_FOUND);
+    }
   }
 
   private static Map<String, Object> userToJson(DemoUser user) {
@@ -1670,7 +1824,8 @@ public final class DemoHandlers {
 
   /**
    * Removes the user identified by {@code /api/admin/users/{username}}.
-   * Returns {@code 204} on success, {@code 404} if unknown.
+   * Returns {@code 204} on success, {@code 404} if unknown, {@code 409} for the last
+   * administrator.
    * Emits {@link eu.jsentinel.jcustos.audit.UserDeleted}.
    * <p>
    * The deletion ends the user's access on both ways in (SB32, CWE-613, CWE-269): it bumps
@@ -1678,6 +1833,11 @@ public final class DemoHandlers {
    * accountable for as its issuer, its refresh tokens and password-reset links, and removes
    * the documents the user owned, so that a later account of the same name inherits neither
    * keys nor documents.
+   * <p>
+   * The last administrator cannot be deleted (SL076, sibling of JS-SEC-132, CWE-269): nothing
+   * could administer the demo afterwards, and the bootstrap token of a running instance is
+   * spent. The store refuses atomically, the answer is {@code 409} with
+   * {@value #LAST_ADMINISTRATOR_DELETE_MESSAGE}, and nothing is bumped, revoked or removed.
    */
   @RequiresPermission("admin:roles")
   public void deleteUser(RestRequest request, RestResponse response) {
@@ -1688,12 +1848,15 @@ public final class DemoHandlers {
       return;
     }
     String username = path.substring(prefix.length());
-    if (!userStore.deleteUser(username)) {
-      writeError(response, HttpStatus.NOT_FOUND);
+    Result<DemoUser, DemoUserStoreError> removed = userStore.deleteUser(username);
+    if (removed.isFailure()) {
+      // SL076: refused before anything is bumped, revoked or removed
+      refuseAccountChange(response, removed.fold(ignored -> null, error -> error),
+          LAST_ADMINISTRATOR_DELETE_MESSAGE);
       return;
     }
     bumpJCustosVersion(username);
-    revokeCredentialArtifacts(username, true);
+    revokeCredentialArtifacts(username, true, callerName(request));
     if (ownedDocumentStore != null) {
       ownedDocumentStore.removeByOwner(username);
     }
@@ -1909,6 +2072,21 @@ public final class DemoHandlers {
         map.put("subjectId", e.subjectId());
         map.put("keyHash", e.keyHash());
         map.put("reason", e.reason());
+      }
+      case eu.jsentinel.jcustos.audit.ApiKeyIssued e -> {
+        map.put("subjectId", e.subjectId());
+        map.put("keyName", e.keyName());
+        map.put("keyHashPrefix", e.keyHashPrefix());
+        map.put("scopes", e.scopes());
+        map.put("expiresAt", e.expiresAt() == null ? null : e.expiresAt().toString());
+        map.put("issuedBy", e.issuedBy());
+      }
+      case eu.jsentinel.jcustos.audit.ApiKeyRevoked e -> {
+        map.put("subjectId", e.subjectId());
+        map.put("keyName", e.keyName());
+        map.put("keyHashPrefix", e.keyHashPrefix());
+        map.put("reason", e.reason().name());
+        map.put("revokedBy", e.revokedBy());
       }
       case eu.jsentinel.jcustos.audit.TokenRotated e -> {
         map.put("subjectId", e.subjectId());

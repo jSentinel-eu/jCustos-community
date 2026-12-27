@@ -107,6 +107,7 @@ public final class DemoHttpRouter implements HttpHandler {
   private final RestAuthenticationFilter authenticationFilter;
   private final RestJCustosVersionFilter versionFilter;
   private final DemoRequestDeadline deadline;
+  private final List<AdditionalRoute> additionalRoutes;
 
   private final Method listDocumentsMethod;
   private final Method createDocumentMethod;
@@ -114,6 +115,7 @@ public final class DemoHttpRouter implements HttpHandler {
   private final Method inspectDocumentsMethod;
   private final Method createApiKeyMethod;
   private final Method revokeApiKeyMethod;
+  private final Method listApiKeysMethod;
   private final Method inspectOwnedDocumentMethod;
   private final Method adminStatusMethod;
   private final Method auditEventsMethod;
@@ -152,7 +154,25 @@ public final class DemoHttpRouter implements HttpHandler {
       DemoSubjectResolver subjectResolver,
       RestJCustosVersionFilter versionFilter,
       DemoRequestDeadline deadline) {
+    this(handlers, bootstrapHandlers, subjectResolver, versionFilter, deadline, List.of());
+  }
+
+  /**
+   * @param deadline         the time budget of every blocking step on the connection (SB74)
+   * @param additionalRoutes permission-protected routes served next to the demo's own
+   *                         (SL074) - tests wire a handler through them that the start-up
+   *                         check did not enumerate, to show that deny-by-default refuses it
+   *                         at request time as well
+   */
+  DemoHttpRouter(
+      DemoHandlers handlers,
+      DemoBootstrapHandlers bootstrapHandlers,
+      DemoSubjectResolver subjectResolver,
+      RestJCustosVersionFilter versionFilter,
+      DemoRequestDeadline deadline,
+      List<AdditionalRoute> additionalRoutes) {
     this.deadline = Objects.requireNonNull(deadline, "deadline");
+    this.additionalRoutes = List.copyOf(additionalRoutes);
     this.handlers = handlers;
     this.bootstrapHandlers = bootstrapHandlers;
     this.subjectResolver = subjectResolver;
@@ -170,6 +190,7 @@ public final class DemoHttpRouter implements HttpHandler {
       this.inspectDocumentsMethod = DemoHandlers.class.getDeclaredMethod("inspectDocuments", sig);
       this.createApiKeyMethod = DemoHandlers.class.getDeclaredMethod("createApiKey", sig);
       this.revokeApiKeyMethod = DemoHandlers.class.getDeclaredMethod("revokeApiKey", sig);
+      this.listApiKeysMethod = DemoHandlers.class.getDeclaredMethod("listApiKeys", sig);
       this.inspectOwnedDocumentMethod = DemoHandlers.class.getDeclaredMethod("inspectOwnedDocument", sig);
       this.adminStatusMethod = DemoHandlers.class.getDeclaredMethod("adminStatus", sig);
       this.auditEventsMethod = DemoHandlers.class.getDeclaredMethod("auditEvents", sig);
@@ -396,10 +417,45 @@ public final class DemoHttpRouter implements HttpHandler {
     if (DemoEndpoints.ADMIN_API_KEYS_REVOKE.equals(path) && "POST".equals(method)) {
       return authorized(method, path, handlers::revokeApiKey, revokeApiKeyMethod);
     }
-    if (DemoEndpoints.ADMIN_API_KEYS.equals(path) && "POST".equals(method)) {
-      return authorized(method, path, handlers::createApiKey, createApiKeyMethod);
+    // SL073: GET lists the keys (inventory), POST mints one
+    if (DemoEndpoints.ADMIN_API_KEYS.equals(path)) {
+      return switch (method) {
+        case "GET" -> authorized(method, path, handlers::listApiKeys, listApiKeysMethod);
+        case "POST" -> authorized(method, path, handlers::createApiKey, createApiKeyMethod);
+        default -> refusedAfterVersionCheck(path, DemoHttpRouter::notAllowed);
+      };
+    }
+    // SL074: after the demo's own routes, so none of them can be shadowed
+    for (AdditionalRoute additional : additionalRoutes) {
+      if (additional.method().equals(method) && additional.path().equals(path)) {
+        return authorized(method, path, additional.handler(), additional.target(),
+            additional.handlerClass());
+      }
     }
     return refusedAfterVersionCheck(path, DemoHttpRouter::notFound);
+  }
+
+  /**
+   * A route served through {@link #authorized} next to the demo's own (SL074): the
+   * authorisation filter decides with the restriction of {@code target} as it runs on
+   * {@code handlerClass} - for an unannotated method under deny-by-default, {@code 401}
+   * without and {@code 403} with a signed-in subject.
+   *
+   * @param method       the HTTP method; non-null
+   * @param path         the path below {@link DemoEndpoints#API_PREFIX}; non-null
+   * @param handler      what answers an accepted request; non-null
+   * @param target       the handler method the filter reads the restriction from; non-null
+   * @param handlerClass the class whose instance serves the request; non-null
+   */
+  record AdditionalRoute(String method, String path, RestHandler handler, Method target,
+                         Class<?> handlerClass) {
+    AdditionalRoute {
+      Objects.requireNonNull(method, "method");
+      Objects.requireNonNull(path, "path");
+      Objects.requireNonNull(handler, "handler");
+      Objects.requireNonNull(target, "target");
+      Objects.requireNonNull(handlerClass, "handlerClass");
+    }
   }
 
   /** A public route: no version filter, the body is read when the method carries one. */
@@ -414,8 +470,17 @@ public final class DemoHttpRouter implements HttpHandler {
 
   /** A permission-protected route: version filter, then the authorisation filter. */
   private Route authorized(String method, String path, RestHandler handler, Method target) {
+    return authorized(method, path, handler, target, HANDLER_CLASS);
+  }
+
+  /**
+   * A permission-protected route of {@code handlerClass}: version filter, then the
+   * authorisation filter (JS-SEC-114, SL074).
+   */
+  private Route authorized(String method, String path, RestHandler handler, Method target,
+                           Class<?> handlerClass) {
     return servedAfterVersionCheck(method, path, (request, response) ->
-        filter.authorizeAndHandle(request, response, accepted(handler), target, HANDLER_CLASS));
+        filter.authorizeAndHandle(request, response, accepted(handler), target, handlerClass));
   }
 
   /**

@@ -391,7 +391,8 @@ mvn -pl :demo-rest exec:java
 mvn -pl :demo-rest exec:java \
     -Dexec.mainClass=eu.jsentinel.jcustos.demo.rest.cli.DemoRestCli
 # Use `init-admin` to create the first admin via the bootstrap token.
-# Then `login admin <new-password>` and play with `operations` / `call …`.
+# Then `login admin` (the password is asked for without echo) and play with
+# `operations` / `call …`.
 ```
 
 The server listens on the loopback interface only and starts without

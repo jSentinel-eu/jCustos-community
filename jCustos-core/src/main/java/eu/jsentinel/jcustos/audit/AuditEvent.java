@@ -35,8 +35,8 @@ import java.time.Instant;
  * One case for the group or one case per record keeps the {@code switch}
  * exhaustive. 00.87.00 adds {@link BootstrapStateReset} (ER38) and
  * {@link CompromisedPasswordCheckFailed} (SL034), {@link LogoutIncomplete} (SL057),
- * {@link BootstrapSetupRejected} (SL001) and {@link BootstrapTokenDiscarded} (SL002), which
- * need a case of their own.
+ * {@link BootstrapSetupRejected} (SL001), {@link BootstrapTokenDiscarded} (SL002),
+ * {@link ApiKeyIssued} and {@link ApiKeyRevoked} (SL073), which need a case of their own.
  *
  * @see AuditSink
  */
@@ -56,7 +56,7 @@ public sealed interface AuditEvent
             CompromisedPasswordCheckFailed,
             EmailVerificationRequested, EmailVerified,
             EmailVerificationRejected,
-            ApiKeyUsed, ApiKeyDenied, TokenRotated,
+            ApiKeyUsed, ApiKeyDenied, ApiKeyIssued, ApiKeyRevoked, TokenRotated,
             RateLimitExceeded,
             CredentialVerificationSucceeded,
             CredentialVerificationFailed,

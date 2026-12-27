@@ -17,12 +17,14 @@
 package eu.jsentinel.jcustos.demo.rest.domain;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.RoleAssigned;
 import eu.jsentinel.jcustos.audit.RoleRevoked;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.UserCreated;
 import eu.jsentinel.jcustos.audit.UserDeleted;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.credential.password.ConstantCostCredentialCheck;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
@@ -275,21 +277,40 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
   }
 
   /**
-   * Removes the user identified by {@code username}. No-op if unknown.
-   * Emits a {@link UserDeleted} audit event when a real deletion occurs.
+   * Removes the user identified by {@code username} and emits a {@link UserDeleted} audit
+   * event.
+   * <p>
+   * SL076 (sibling of JS-SEC-132, CWE-269): the last account holding {@link DemoRole#ROLE_ADMIN}
+   * is never removed. The check and the removal run under the store's monitor, so two parallel
+   * deletions of the last two administrators cannot both succeed.
    *
-   * @return {@code true} if a user was removed
+   * @param username the account to remove; non-null
+   * @return the removed user, {@link DemoUserStoreError#UNKNOWN_USER} when no such account
+   *         exists, or {@link DemoUserStoreError#LAST_ADMINISTRATOR} - nothing changed and no
+   *         event was emitted
+   * @since 00.87.00 (until 00.86.00 a {@code boolean} and without the administrator check)
    */
-  public synchronized boolean deleteUser(String username) {
+  @ExperimentalJCustosApi
+  public synchronized Result<DemoUser, DemoUserStoreError> deleteUser(String username) {
     Objects.requireNonNull(username, "username");
-    DemoUser removed = users.remove(username);
-    accounts.remove(username);
-    if (removed == null) {
-      return false;
+    DemoUser existing = users.get(username);
+    if (existing == null) {
+      return Result.failure(DemoUserStoreError.UNKNOWN_USER);
     }
+    if (isLastAdministrator(existing)) {
+      return Result.failure(DemoUserStoreError.LAST_ADMINISTRATOR);
+    }
+    users.remove(username);
+    accounts.remove(username);
     audit(new UserDeleted(
         Instant.now(Clock.systemUTC()), username, null));
-    return true;
+    return Result.success(existing);
+  }
+
+  /** Caller holds the monitor. */
+  private boolean isLastAdministrator(DemoUser user) {
+    return user.role() == DemoRole.ROLE_ADMIN
+        && users.values().stream().filter(u -> u.role() == DemoRole.ROLE_ADMIN).count() <= 1;
   }
 
   /**
@@ -319,20 +340,50 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
   }
 
   /**
-   * Replaces the role of the user identified by {@code username}. No-op
-   * if the user is unknown or already has the role. On a real change
-   * publishes both a {@link RoleRevoked} (for the previous role) and a
-   * {@link RoleAssigned} (for the new role) audit event; audit failures
-   * are swallowed so the mutation always succeeds.
+   * Outcome of {@link #setRole(String, DemoRole)}.
    *
-   * @return {@code true} if a change was applied
+   * @param user    the account as it is after the call
+   * @param changed {@code true} when the role was replaced, {@code false} when the account
+   *                already held it
+   * @since 00.87.00
    */
-  public synchronized boolean setRole(String username, DemoRole newRole) {
+  @ExperimentalJCustosApi
+  public record RoleChange(DemoUser user, boolean changed) {
+    public RoleChange {
+      Objects.requireNonNull(user, "user");
+    }
+  }
+
+  /**
+   * Replaces the role of the user identified by {@code username}. No change when the user
+   * already has the role. On a real change publishes both a {@link RoleRevoked} (for the
+   * previous role) and a {@link RoleAssigned} (for the new role) audit event; audit failures
+   * are swallowed so the mutation always succeeds.
+   * <p>
+   * SL076 (sibling of JS-SEC-132, CWE-269): the last account holding {@link DemoRole#ROLE_ADMIN}
+   * never loses the role. The check and the change run under the store's monitor.
+   *
+   * @param username the account; non-null
+   * @param newRole  the role to set; non-null
+   * @return the account and whether it changed, {@link DemoUserStoreError#UNKNOWN_USER} when no
+   *         such account exists, or {@link DemoUserStoreError#LAST_ADMINISTRATOR} - nothing
+   *         changed and no event was emitted
+   * @since 00.87.00 (until 00.86.00 a {@code boolean} and without the administrator check)
+   */
+  @ExperimentalJCustosApi
+  public synchronized Result<RoleChange, DemoUserStoreError> setRole(
+      String username, DemoRole newRole) {
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(newRole, "newRole");
     DemoUser current = users.get(username);
-    if (current == null || current.role() == newRole) {
-      return false;
+    if (current == null) {
+      return Result.failure(DemoUserStoreError.UNKNOWN_USER);
+    }
+    if (current.role() == newRole) {
+      return Result.success(new RoleChange(current, false));
+    }
+    if (isLastAdministrator(current)) {
+      return Result.failure(DemoUserStoreError.LAST_ADMINISTRATOR);
     }
     DemoUser updated = new DemoUser(
         current.username(), current.displayName(), current.passwordHash(), newRole);
@@ -343,7 +394,7 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     audit(new RoleAssigned(
         Instant.now(Clock.systemUTC()),
         username, newRole.name(), null));
-    return true;
+    return Result.success(new RoleChange(updated, true));
   }
 
   /**

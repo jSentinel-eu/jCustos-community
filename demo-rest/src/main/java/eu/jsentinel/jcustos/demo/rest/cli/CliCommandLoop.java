@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.rest.cli;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.demo.rest.shared.DemoJson;
 
 import java.io.BufferedReader;
@@ -36,6 +37,15 @@ import java.util.Map;
  * allowed operations always comes from the server.
  */
 public final class CliCommandLoop {
+
+  /**
+   * Usage line of {@code login}; the password is never part of the command (SL075).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String LOGIN_USAGE =
+      "Usage: login <username> (the password is asked for on the next prompt)";
 
   private final BufferedReader reader;
   private final PrintStream out;
@@ -135,7 +145,7 @@ public final class CliCommandLoop {
 
   private void printHelp() {
     out.println("Commands:");
-    out.println("  login <username> <password>");
+    out.println("  login <username>        the password is asked for without echo");
     out.println("  me");
     out.println("  operations");
     out.println("  call <operation-id> [argument]");
@@ -145,12 +155,26 @@ public final class CliCommandLoop {
     out.println("  exit");
   }
 
+  /**
+   * {@code login <username>}, then the password on a prompt of its own (SL075, CWE-549): read
+   * through {@link Console#readPassword} without echo, or - without a console - from the next
+   * line after the "(input will be visible)" warning on the prompt stream. The password never
+   * travels on the command line, so it does not appear in the echo of the command, and it may
+   * contain spaces. The former form {@code login <username> <password>} is refused without a
+   * request; a script passes the password on the line after the command instead.
+   */
   private void login(String[] parts) throws IOException, InterruptedException {
-    if (parts.length != 3) {
-      out.println("Usage: login <username> <password>");
+    if (parts.length != 2) {
+      out.println(LOGIN_USAGE);
       return;
     }
-    HttpResponse<String> response = client.login(parts[1], parts[2]);
+    char[] password = readPassword("Password");
+    HttpResponse<String> response;
+    try {
+      response = client.login(parts[1], new String(password));
+    } finally {
+      Arrays.fill(password, '\0');
+    }
     if (response.statusCode() != 200) {
       out.println(response.statusCode() + " " + response.body());
       return;
@@ -235,7 +259,7 @@ public final class CliCommandLoop {
 
   private boolean requireLogin() {
     if (!session.isLoggedIn()) {
-      out.println("Not logged in. Use 'login <username> <password>'.");
+      out.println("Not logged in. Use 'login <username>'.");
       return true;
     }
     return false;

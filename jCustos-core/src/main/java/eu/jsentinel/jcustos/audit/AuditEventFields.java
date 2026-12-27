@@ -209,6 +209,19 @@ final class AuditEventFields {
           .put("reason", e.reason())
           // SL011: present for a bundle only - a single refusal keeps the line of 00.86.00
           .put(REFUSALS, e.refusals());
+      case ApiKeyIssued e -> f.put(SUBJECT, e.subjectId())
+          .put("tenant", e.tenant())
+          .put("keyName", e.keyName())
+          .put("keyHashPrefix", e.keyHashPrefix())
+          .put("scopes", e.scopes())
+          .put("expiresAt", e.expiresAt())
+          .put("by", e.issuedBy());
+      case ApiKeyRevoked e -> f.put(SUBJECT, e.subjectId())
+          .put("tenant", e.tenant())
+          .put("keyName", e.keyName())
+          .put("keyHashPrefix", e.keyHashPrefix())
+          .put("reason", e.reason())
+          .put("by", e.revokedBy());
       case TokenRotated e -> f.put(SUBJECT, e.subjectId())
           .put("oldHash", e.oldHash())
           .put("newHash", e.newHash());

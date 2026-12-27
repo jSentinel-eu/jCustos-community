@@ -20,6 +20,8 @@ import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.AccessGranted;
 import eu.jsentinel.jcustos.audit.ActionDenied;
 import eu.jsentinel.jcustos.audit.ApiKeyDenied;
+import eu.jsentinel.jcustos.audit.ApiKeyIssued;
+import eu.jsentinel.jcustos.audit.ApiKeyRevoked;
 import eu.jsentinel.jcustos.audit.ApiKeyUsed;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
@@ -214,6 +216,8 @@ public class AuditView extends Composite<VerticalLayout> {
       case eu.jsentinel.jcustos.audit.EmailVerificationRejected e -> e.subjectId();
       case ApiKeyUsed e -> e.subjectId();
       case ApiKeyDenied e -> nullToDash(e.subjectId());
+      case ApiKeyIssued e -> e.subjectId();
+      case ApiKeyRevoked e -> e.subjectId();
       case TokenRotated e -> e.subjectId();
       case RateLimitExceeded e -> nullToDash(e.subjectId());
       case eu.jsentinel.jcustos.audit.CredentialVerificationSucceeded e -> e.username();
@@ -291,6 +295,16 @@ public class AuditView extends Composite<VerticalLayout> {
           + " keyHash=" + e.keyHash();
       case ApiKeyDenied e -> "keyHash=" + e.keyHash()
           + " reason=" + e.reason();
+      // SL073: issue and revocation of a key carry the hash prefix only
+      case ApiKeyIssued e -> "key=" + e.keyName()
+          + " keyHashPrefix=" + e.keyHashPrefix()
+          + " scopes=" + e.scopes()
+          + " expiresAt=" + e.expiresAt()
+          + " by=" + nullToDash(e.issuedBy());
+      case ApiKeyRevoked e -> "key=" + nullToDash(e.keyName())
+          + " keyHashPrefix=" + e.keyHashPrefix()
+          + " reason=" + e.reason()
+          + " by=" + nullToDash(e.revokedBy());
       case TokenRotated e -> "oldHash=" + e.oldHash()
           + " newHash=" + e.newHash();
       case RateLimitExceeded e -> "scope=" + e.scope()

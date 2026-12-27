@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.rest.server;
 
+import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.bootstrap.BootstrapStateService;
 import eu.jsentinel.jcustos.bootstrap.BootstrapStatus;
 import eu.jsentinel.jcustos.bootstrap.CreateInitialAdminCommand;
@@ -44,6 +45,9 @@ import java.util.Objects;
  * and never put it in error messages. The security decision lives in
  * {@link InitialAdminBootstrapService}; the handlers translate the result
  * to an HTTP status via {@link BootstrapRestStatusMapper}.
+ * <p>
+ * Both handlers are reachable without a subject and carry {@link PublicRoute}, so the start-up
+ * check of deny-by-default recognises them as public on purpose (SL074).
  */
 public final class DemoBootstrapHandlers {
 
@@ -79,6 +83,7 @@ public final class DemoBootstrapHandlers {
         bootstrapAttemptPolicy, "bootstrapAttemptPolicy");
   }
 
+  @PublicRoute
   public void status(RestRequest request, RestResponse response) {
     BootstrapStatus snapshot = BootstrapStatus.from(stateService);
     Map<String, Object> payload = new LinkedHashMap<>();
@@ -88,6 +93,7 @@ public final class DemoBootstrapHandlers {
     response.body(DemoJson.encode(payload));
   }
 
+  @PublicRoute
   public void createInitialAdmin(RestRequest request, RestResponse response) {
     // JS-SEC-061 (CWE-348): resolved through the registered ClientAddressResolver.
     String clientAddress = RestClientAddress.resolve(request).orElse(null);

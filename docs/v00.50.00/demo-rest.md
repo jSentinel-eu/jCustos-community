@@ -95,7 +95,7 @@ instance, never for one others can reach:
 Without the switch the first administrator must be created via the
 bootstrap token — see [`docs/bootstrap.md`](bootstrap.md) and the CLI
 command `init-admin`. The example sessions below assume the switch (and,
-for `login admin admin`, bootstrap mode `DISABLED`).
+for `login admin` with the password `admin`, bootstrap mode `DISABLED`).
 
 ## Demo permissions and role mapping
 
@@ -140,15 +140,23 @@ not be moved into `jSentinel-core`, `jSentinel-vaadin`, or `jSentinel-rest`.
 | GET    | `/api/owned-documents/{id}` | `@RequiresPolicy("document.owner-or-admin")` |
 | GET    | `/api/admin/status`     | `@RequiresPermission("admin:access")`    |
 | GET, POST | `/api/admin/users`   | `@RequiresPermission("admin:roles")`     |
-| PUT, DELETE | `/api/admin/users/{username}` | `@RequiresPermission("admin:roles")` |
+| PUT, DELETE | `/api/admin/users/{username}` | `@RequiresPermission("admin:roles")`; `409` for the last administrator (since 00.87.00) |
 | GET    | `/api/audit`            | `@RequiresPermission("audit:read")`      |
-| POST   | `/api/admin/api-keys`   | `@RequiresPermission("admin:roles")`     |
+| GET, POST | `/api/admin/api-keys` | `@RequiresPermission("admin:roles")`; GET lists the keys without their plain value (since 00.87.00) |
 | POST   | `/api/admin/api-keys/revoke` | `@RequiresPermission("admin:roles")` |
 | POST   | `/api/password-reset/request` | anonymous, rate-limited per address and throttled per account |
 | POST   | `/api/password-reset/consume` | reset token in the body, rate-limited per address |
 | POST   | `/api/auth/token/issue` | authenticated; issues for the signed-in subject only |
 | POST   | `/api/auth/token/refresh` | refresh token in the body, rate-limited per address |
 | POST   | `/api/auth/token/revoke` | refresh token in the body, rate-limited per address |
+
+Since 00.87.00 (SL074) the server bootstraps in `STRICT` mode with deny-by-default and
+enumerates `DemoHandlers` and `DemoBootstrapHandlers`: a public handler method without a
+restriction or `@PublicRoute` refuses the start. The anonymous routes above and the routes
+marked "authenticated" carry `@PublicRoute`; the router checks the sign-in of the latter.
+`-Djcustos.demo.rest.bootstrap-mode=DEVELOPMENT` restores the lenient start for a throw-away
+local instance. Issuing and revoking an API key are audited as `ApiKeyIssued` and
+`ApiKeyRevoked` (SL073), with the first eight characters of the key hash only.
 
 ### Public routes and their bounds (SB73, NB03, since 00.85.00)
 
@@ -288,7 +296,7 @@ mvn -pl :demo-rest exec:java \
 ## CLI commands
 
 ```text
-login <username> <password>
+login <username>        the password is asked for without echo
 me
 operations
 call <operation-id> [argument]
@@ -304,6 +312,14 @@ username, the new password (twice), and optional displayName/email. The
 CLI calls the same `/api/bootstrap/admin` endpoint as the Vaadin `/setup`
 view.
 
+`login` takes the user name only and then asks for the password on a
+prompt of its own, masked when a TTY is available (SL075, 00.87.00). The
+password is therefore never part of the echoed command line, and it may
+contain spaces. Without a TTY - piped input, a script - the CLI warns
+"(input will be visible)" on standard error and reads the password from
+the next input line. The former form `login <username> <password>` is
+refused with a usage line and sends no request.
+
 ---
 
 ## Example sessions
@@ -311,7 +327,8 @@ view.
 ### Viewer
 
 ```text
-> login viewer viewer
+> login viewer
+Password: 
 Login successful. Current user: Viewer User
 
 > operations
@@ -337,7 +354,8 @@ Forbidden
 ### Editor
 
 ```text
-> login editor editor
+> login editor
+Password: 
 Login successful. Current user: Editor User
 
 > operations
@@ -353,7 +371,8 @@ Available operations:
 ### Admin
 
 ```text
-> login admin admin
+> login admin
+Password: 
 Login successful. Current user: Admin User
 
 > operations

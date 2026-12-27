@@ -49,8 +49,9 @@ import java.util.function.LongSupplier;
  * <ul>
  *   <li><strong>Privileged events are kept apart.</strong> Administrative changes -
  *       {@link RoleAssigned}, {@link RoleRevoked}, {@link UserCreated},
- *       {@link UserDeleted}, {@link BootstrapAdminCreated}, {@link BootstrapStateReset}
- *       and {@link CredentialStatusChanged} ({@link #isPrivileged(AuditEvent)}) - go into
+ *       {@link UserDeleted}, {@link BootstrapAdminCreated}, {@link BootstrapStateReset},
+ *       {@link CredentialStatusChanged} and, since SL073, {@link ApiKeyIssued} and
+ *       {@link ApiKeyRevoked} ({@link #isPrivileged(AuditEvent)}) - go into
  *       a second buffer of {@link #privilegedCapacity()} slots, so request-driven noise
  *       cannot push them out. {@link #query(AuditQuery)} merges both buffers in the
  *       order the events arrived, oldest first, as before. {@link SessionInvalidated}
@@ -163,8 +164,9 @@ public final class RingBufferAuditSink implements AuditSink, HasLogger {
    *
    * @param event the event; non-null
    * @return {@code true} for {@link RoleAssigned}, {@link RoleRevoked}, {@link UserCreated},
-   *     {@link UserDeleted}, {@link BootstrapAdminCreated}, {@link BootstrapStateReset} and
-   *     {@link CredentialStatusChanged}
+   *     {@link UserDeleted}, {@link BootstrapAdminCreated}, {@link BootstrapStateReset},
+   *     {@link CredentialStatusChanged}, {@link ApiKeyIssued} and {@link ApiKeyRevoked}
+   *     (SL073)
    * @since 00.87.00
    */
   @ExperimentalJCustosApi
@@ -173,7 +175,8 @@ public final class RingBufferAuditSink implements AuditSink, HasLogger {
     return event instanceof RoleAssigned || event instanceof RoleRevoked
         || event instanceof UserCreated || event instanceof UserDeleted
         || event instanceof BootstrapAdminCreated || event instanceof BootstrapStateReset
-        || event instanceof CredentialStatusChanged;
+        || event instanceof CredentialStatusChanged
+        || event instanceof ApiKeyIssued || event instanceof ApiKeyRevoked;
   }
 
   /** Returns the configured maximum number of retained ordinary events. */

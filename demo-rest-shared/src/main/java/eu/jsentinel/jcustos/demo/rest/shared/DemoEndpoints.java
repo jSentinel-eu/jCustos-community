@@ -69,7 +69,9 @@ public final class DemoEndpoints {
    * {"name":"…","subjectId":"…","scopes":["document:read", …]} returns
    * {"plainKey":"…","keyHash":"…"} once. Requires {@code admin:roles}.
    * Plain key is shown only here; clients pass it via the
-   * {@code X-Api-Key} header on subsequent requests.
+   * {@code X-Api-Key} header on subsequent requests. Since 00.87.00 (SL073) GET lists the
+   * keys - name, subject, scopes, creation, last use, expiry, revocation, issuer and
+   * {@code keyHash}, never the plain key - for {@code admin:roles} as well.
    */
   public static final String ADMIN_API_KEYS = "/api/admin/api-keys";
   /**

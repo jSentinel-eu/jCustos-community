@@ -29,6 +29,7 @@ import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
 import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
@@ -36,7 +37,9 @@ import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
 import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.propagation.rest.ThreadLocalTokenCredentialStore;
 import eu.jsentinel.jcustos.dx.rest.bootstrap.RestSecurity;
+import eu.jsentinel.jcustos.dx.rest.handlers.ClassScanningRestHandlerDiscovery;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
 import eu.jsentinel.jcustos.ratelimiting.InMemoryRateLimitPolicy;
@@ -87,8 +90,11 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Clock;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.ExecutorService;
@@ -190,6 +196,17 @@ import java.util.concurrent.TimeUnit;
  *       256 characters ({@link DemoHandlers}).</li>
  * </ul>
  * {@link #stop()} ends the handler threads and the deadline timer with the server.
+ * <p>
+ * SL074 (CWE-862, CWE-1188), since 00.87.00: the bootstrap runs in {@code STRICT} mode
+ * ({@link #DEFAULT_BOOTSTRAP_MODE}; {@value #BOOTSTRAP_MODE_PROPERTY} chooses another) with
+ * deny-by-default switched on, its own {@code AuthenticationService} and
+ * {@code AuthorizationService}, and enumerates {@link #HANDLER_CLASSES}. A public handler
+ * method that carries neither a restriction nor {@code @PublicRoute} is an ERROR finding and
+ * refuses the start, and a request to it would be refused as well. Until 00.86.00 the demo
+ * started in {@code DEVELOPMENT} mode without a handler list, so the check never ran - the
+ * example that copied scaffolds follow is now the strict one. The routes anybody may call
+ * and the routes the router authenticates without a permission carry {@code @PublicRoute}
+ * (decision SL074-D1).
  */
 public final class DemoRestServer {
 
@@ -212,6 +229,33 @@ public final class DemoRestServer {
    */
   public static final String INSECURE_RESET_TOKEN_ECHO_PROPERTY =
       "jcustos.demo.insecure-reset-token-echo";
+
+  /**
+   * System property choosing the bootstrap mode (SL074): {@value}. Unset, the demo starts in
+   * {@link #DEFAULT_BOOTSTRAP_MODE} ({@code STRICT}) and refuses to start on any ERROR finding.
+   * A value names a {@link JCustosBootstrapMode} constant, case-insensitively; an unknown value
+   * refuses the start. {@code DEVELOPMENT} is for a throw-away local instance only - the start
+   * then logs a warning.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String BOOTSTRAP_MODE_PROPERTY = "jcustos.demo.rest.bootstrap-mode";
+
+  /**
+   * Bootstrap mode without {@value #BOOTSTRAP_MODE_PROPERTY} (SL074): {@code STRICT}. Until
+   * 00.86.00 the demo was fixed to {@code DEVELOPMENT}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final JCustosBootstrapMode DEFAULT_BOOTSTRAP_MODE = JCustosBootstrapMode.STRICT;
+
+  /**
+   * The classes whose public methods serve the demo's requests, as the start-up check of
+   * deny-by-default enumerates them (SL074, CWE-862).
+   */
+  static final List<Class<?>> HANDLER_CLASSES = List.of(DemoHandlers.class, DemoBootstrapHandlers.class);
 
   /**
    * Requests a minute that one client address may send to each public route group - the
@@ -250,6 +294,7 @@ public final class DemoRestServer {
   private final TokenService tokenService;
   private final PasswordResetService passwordResetService;
   private final DemoNotificationOutbox notificationOutbox;
+  private final JCustosRuntime runtime;
   private final ScheduledExecutorService housekeeping;
   private final ExecutorService requestThreads;
   private final ScheduledExecutorService deadlineTimer;
@@ -260,7 +305,7 @@ public final class DemoRestServer {
                          CredentialLifecycleService accountLifecycle,
                          ApiKeyStore apiKeyStore, JCustosVersionStore versionStore,
                          TokenService tokenService, PasswordResetService passwordResetService,
-                         DemoNotificationOutbox notificationOutbox) {
+                         DemoNotificationOutbox notificationOutbox, JCustosRuntime runtime) {
     this.httpServer = httpServer;
     this.requestThreads = requestThreads;
     this.deadlineTimer = deadlineTimer;
@@ -273,6 +318,7 @@ public final class DemoRestServer {
     this.tokenService = tokenService;
     this.passwordResetService = passwordResetService;
     this.notificationOutbox = notificationOutbox;
+    this.runtime = runtime;
     // SB73 (CWE-770): expired records leave the stores on a timer, not only at their bound
     this.housekeeping = Executors.newSingleThreadScheduledExecutor(runnable -> {
       Thread thread = new Thread(runnable, "demo-rest-purge");
@@ -285,7 +331,8 @@ public final class DemoRestServer {
   }
 
   /**
-   * Removes the expired refresh tokens and password-reset links (SB73). Runs every
+   * Removes the expired refresh tokens, password-reset links and - since SL073 - API keys
+   * (SB73). Runs every
    * {@link #PURGE_INTERVAL}; a failure is logged and the next run tries again.
    *
    * @return the number of records removed
@@ -302,6 +349,18 @@ public final class DemoRestServer {
       purged += passwordResetService.purgeExpired();
     } catch (RuntimeException failure) {
       HasLogger.staticLogger().warn("Purge of expired password-reset links failed: {}",
+          failure.getClass().getName());
+    }
+    // SL073: expired API keys leave the store and, by the expiry recorded with them, the
+    // index behind the inventory as well; an entry whose key is still being minted stays
+    try {
+      Instant now = Instant.now(Clock.systemUTC());
+      purged += apiKeyStore.purgeExpired(now);
+      if (subjectResolver instanceof DemoSubjectResolver demo) {
+        demo.apiKeyIndex().ifPresent(index -> index.purgeExpired(now));
+      }
+    } catch (RuntimeException failure) {
+      HasLogger.staticLogger().warn("Purge of expired API keys failed: {}",
           failure.getClass().getName());
     }
     return purged;
@@ -404,6 +463,47 @@ public final class DemoRestServer {
                               LoginAttemptPolicy bootstrapAttemptPolicy,
                               boolean insecureSeedAccounts,
                               Duration requestDeadline) throws IOException {
+    return start(port, bootstrapConfig, loginAttemptPolicy, bootstrapAttemptPolicy,
+        insecureSeedAccounts, requestDeadline, List.of());
+  }
+
+  /**
+   * Full wiring with further handler classes for the start-up check of deny-by-default
+   * (SL074) - tests pass a class with an unprotected handler.
+   *
+   * @param additionalHandlerClasses classes enumerated next to {@link #HANDLER_CLASSES}
+   */
+  static DemoRestServer start(int port,
+                              BootstrapConfiguration bootstrapConfig,
+                              LoginAttemptPolicy loginAttemptPolicy,
+                              LoginAttemptPolicy bootstrapAttemptPolicy,
+                              boolean insecureSeedAccounts,
+                              Duration requestDeadline,
+                              List<Class<?>> additionalHandlerClasses) throws IOException {
+    return start(port, bootstrapConfig, loginAttemptPolicy, bootstrapAttemptPolicy,
+        insecureSeedAccounts, requestDeadline, additionalHandlerClasses, List.of());
+  }
+
+  /**
+   * Full wiring with further routes for the request-time check of deny-by-default (SL074) -
+   * tests route a handler the start-up check did not enumerate and expect {@code 401} /
+   * {@code 403} for it.
+   *
+   * @param additionalHandlerClasses classes enumerated next to {@link #HANDLER_CLASSES}
+   * @param additionalRoutes         routes served after the demo's own, through the
+   *                                 authorisation filter
+   */
+  static DemoRestServer start(int port,
+                              BootstrapConfiguration bootstrapConfig,
+                              LoginAttemptPolicy loginAttemptPolicy,
+                              LoginAttemptPolicy bootstrapAttemptPolicy,
+                              boolean insecureSeedAccounts,
+                              Duration requestDeadline,
+                              List<Class<?>> additionalHandlerClasses,
+                              List<DemoHttpRouter.AdditionalRoute> additionalRoutes)
+      throws IOException {
+    // SL074: decided first - an unknown mode refuses the start before anything is wired
+    JCustosBootstrapMode mode = bootstrapMode(System.getProperty(BOOTSTRAP_MODE_PROPERTY));
     boolean bootstrapMode = bootstrapConfig.mode() != BootstrapMode.DISABLED;
     if (!bootstrapMode && !insecureSeedAccounts) {
       // JS-SEC-137 (CWE-798): DISABLED used to create admin/admin silently.
@@ -567,9 +667,20 @@ public final class DemoRestServer {
       }
     });
 
+    // SL074 (CWE-1188, CWE-862): STRICT by default, so an ERROR finding refuses the start;
+    // services of record for authentication and authorisation, deny-by-default and the
+    // enumeration of every handler class - a handler without a restriction or @PublicRoute
+    // is an ERROR at start-up and refused with 401/403 at request time.
+    List<Class<?>> handlerClasses = new ArrayList<>(HANDLER_CLASSES);
+    handlerClasses.addAll(additionalHandlerClasses);
     JCustosRuntime runtime =
         RestSecurity.bootstrap()
-            .mode(JCustosBootstrapMode.DEVELOPMENT)
+            .mode(mode)
+            .denyByDefault(true)
+            .discoverHandlers(new ClassScanningRestHandlerDiscovery(
+                handlerClasses.toArray(Class<?>[]::new)))
+            .authentication(new DemoAuthenticationService(users))
+            .authorization(new DemoAuthorizationService(mapping))
             .subjectResolver(resolver)
             .credentials(c -> c.hashing(hashingService))
             .sessions(s -> s
@@ -577,6 +688,10 @@ public final class DemoRestServer {
                 .subjectIdResolver(DEMO_SUBJECT_IDS)
                 .storeBacked(sessionStore))
             .logout(logoutService)
+            // SL074 (ER50): the REST adapter's store, named explicitly - a classpath that also
+            // carries another adapter (the Vaadin REST client embeds this server in its tests)
+            // would otherwise leave the store unset, an ERROR in STRICT
+            .propagation(p -> p.credentialStore(new ThreadLocalTokenCredentialStore()))
             .policies(p -> p
                 .registry(policyRegistry)
                 .resourceRegistry(resourceRegistry)
@@ -610,7 +725,7 @@ public final class DemoRestServer {
     ScheduledExecutorService deadlineTimer = deadlineTimer();
     DemoHttpRouter router = new DemoHttpRouter(
         handlers, bootstrapHandlers, resolver, versionFilter,
-        DemoRequestDeadline.of(deadlineTimer, requestDeadline));
+        DemoRequestDeadline.of(deadlineTimer, requestDeadline), additionalRoutes);
     // JS-SEC-137 (CWE-319, CWE-1188): plain HTTP, so loopback only.
     HttpServer server = HttpServer.create(
         new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0);
@@ -622,7 +737,34 @@ public final class DemoRestServer {
     return new DemoRestServer(server, requestThreads, deadlineTimer,
         server.getAddress().getPort(), resolver, sessionStore,
         accountLifecycle, apiKeyStore, versionStore, tokenService, passwordResetService,
-        notificationOutbox);
+        notificationOutbox, runtime);
+  }
+
+  /**
+   * The bootstrap mode for a value of {@value #BOOTSTRAP_MODE_PROPERTY} (SL074).
+   *
+   * @param configured the property value; {@code null} or blank selects
+   *                   {@link #DEFAULT_BOOTSTRAP_MODE}
+   * @return the mode
+   * @throws IllegalStateException when the value names no {@link JCustosBootstrapMode}
+   */
+  static JCustosBootstrapMode bootstrapMode(String configured) {
+    if (configured == null || configured.isBlank()) {
+      return DEFAULT_BOOTSTRAP_MODE;
+    }
+    JCustosBootstrapMode mode;
+    try {
+      mode = JCustosBootstrapMode.valueOf(configured.trim().toUpperCase(Locale.ROOT));
+    } catch (IllegalArgumentException unknown) {
+      throw new IllegalStateException("-D" + BOOTSTRAP_MODE_PROPERTY + " names no bootstrap "
+          + "mode; use one of " + Arrays.toString(JCustosBootstrapMode.values()) + ".");
+    }
+    if (mode == JCustosBootstrapMode.DEVELOPMENT) {
+      HasLogger.staticLogger().warn("Development switch -D{}=DEVELOPMENT is on: ERROR findings "
+          + "of the bootstrap no longer refuse the start. Never use it outside a throw-away "
+          + "local instance.", BOOTSTRAP_MODE_PROPERTY);
+    }
+    return mode;
   }
 
   /** SB74: one daemon thread that fires the step deadlines; a finished step's task is removed. */
@@ -730,6 +872,13 @@ public final class DemoRestServer {
         // no output
       };
     };
+  }
+
+  /**
+   * @return the runtime the bootstrap installed, with its findings (SL074)
+   */
+  JCustosRuntime runtime() {
+    return runtime;
   }
 
   public int port() {
