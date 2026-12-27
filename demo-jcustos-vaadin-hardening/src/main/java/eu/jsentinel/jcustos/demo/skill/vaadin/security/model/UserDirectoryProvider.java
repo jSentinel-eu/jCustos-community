@@ -10,7 +10,10 @@ import java.util.Objects;
  * under {@code ./data/jcustos-vaadin-persistence/users}, then injects it into a
  * {@link PersistentUserDirectory}. The Eclipse-Store-backed
  * persistence runs in its own {@code EmbeddedStorageManager}
- * independent of the framework storage.
+ * independent of the framework storage. Its directory is owner-only and
+ * may not be a symbolic link, wherever {@link #USERS_STORAGE_DIR} points
+ * (SL085): the persistence checks and restricts it itself instead of
+ * relying on the {@code 0700} framework directory above it.
  *
  * <p>Lazy via the
  * <a href="https://en.wikipedia.org/wiki/Initialization-on-demand_holder_idiom">

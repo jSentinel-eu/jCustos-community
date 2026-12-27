@@ -1,5 +1,8 @@
 package {{BASE_PACKAGE}}.security.bootstrap;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.bootstrap.MinimumLengthPasswordPolicy;
+import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
 import eu.jsentinel.jcustos.dx.vaadin.bootstrap.VaadinJCustosBootstrap;
 
 import java.util.ArrayList;
@@ -21,8 +24,21 @@ import java.util.ServiceLoader;
  * <p>Defaults are registered by {@link JCustosBootstrapInitListener}'s
  * static initialiser before the first {@link #apply(VaadinJCustosBootstrap)}
  * call.
+ *
+ * <p>It also composes the password policy of every account the user directory
+ * creates ({@link #accountPasswordPolicy()}, SL066).
  */
 public final class BootstrapBuilder {
+
+  /**
+   * Minimum length, in code points, of every account password (SL066, CWE-521): the accounts
+   * the role administration creates and - in the persistence layer - the first
+   * administrator's. The same floor as the REST and standalone skill demos.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final int MIN_PASSWORD_LENGTH = 12;
 
   private BootstrapBuilder() {
   }
@@ -39,12 +55,37 @@ public final class BootstrapBuilder {
    * @return the same builder, for chaining {@code .install()}
    */
   public static VaadinJCustosBootstrap apply(VaadinJCustosBootstrap builder) {
-    List<BootstrapExtension> extensions = new ArrayList<>();
-    ServiceLoader.load(BootstrapExtension.class).forEach(extensions::add);
-    extensions.sort(Comparator.comparingInt(BootstrapExtension::order));
+    List<BootstrapExtension> extensions = extensions();
     return builder
         .audit(a -> extensions.forEach(e -> e.contributeAudit(a)))
         .sessions(s -> extensions.forEach(e -> e.contributeSessions(s)))
         .credentials(c -> extensions.forEach(e -> e.contributeCredentials(c)));
+  }
+
+  /**
+   * The password policy of every account the user directory creates (SL066, CWE-521): at
+   * least {@link #MIN_PASSWORD_LENGTH} code points, passed through every extension's
+   * {@link BootstrapExtension#accountPasswordPolicy(PasswordPolicy)} - in the hardening layer
+   * that adds the {@code PasswordPreflight}. {@code UserDirectory.createUser} applies it before
+   * it hashes anything, so no caller - the "New user" dialog or any other - can create an
+   * account past it.
+   *
+   * @return the composed policy
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static PasswordPolicy accountPasswordPolicy() {
+    PasswordPolicy policy = new MinimumLengthPasswordPolicy(MIN_PASSWORD_LENGTH);
+    for (BootstrapExtension extension : extensions()) {
+      policy = extension.accountPasswordPolicy(policy);
+    }
+    return policy;
+  }
+
+  private static List<BootstrapExtension> extensions() {
+    List<BootstrapExtension> extensions = new ArrayList<>();
+    ServiceLoader.load(BootstrapExtension.class).forEach(extensions::add);
+    extensions.sort(Comparator.comparingInt(BootstrapExtension::order));
+    return extensions;
   }
 }

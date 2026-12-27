@@ -148,7 +148,9 @@ class FirstAdministratorBrowserlessTest extends BrowserlessTest {
   @Test
   @DisplayName("a first-administrator password on the local blocklist is refused")
   void blocklistedPasswordIsRefused() {
-    submitSetup("password123");
+    // twelve characters: since 00.87.00 (SL066) the floor is 12, and "password123" would be
+    // refused by length before the block list is asked
+    submitSetup("password1234");
 
     assertNotification(PreflightPasswordPolicy.REJECTED);
     assertFalse(BootstrapWiring.instance().stateService().hasAdministrator());

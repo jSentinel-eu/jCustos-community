@@ -59,9 +59,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @DisplayName("SL072 — secret-bearing records of demo-vaadin-rest-client override toString")
 class SecretBearingRecordToStringGuardTest {
 
-  /** Component names (lower case) that hold a plaintext secret, in every package. */
+  /**
+   * Component names (lower case) that hold a secret, in every package; since SL070 also
+   * {@code passwordhash}, which a log line hands to an offline attack.
+   */
   private static final Set<String> SECRET_NAMES = Set.of(
-      "token", "tokenplain", "plaintoken", "secret", "password",
+      "token", "tokenplain", "plaintoken", "secret", "password", "passwordhash",
       "refreshtoken", "accesstoken", "bootstraptoken", "idtoken", "idtokenhint",
       "accesstokenforathash", "privatekey", "clientsecret", "pkceverifier", "codeverifier",
       "proofcompact");

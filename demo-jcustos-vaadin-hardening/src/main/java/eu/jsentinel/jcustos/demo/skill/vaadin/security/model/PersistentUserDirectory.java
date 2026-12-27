@@ -8,6 +8,7 @@ import eu.jsentinel.jcustos.audit.RoleRevoked;
 import eu.jsentinel.jcustos.audit.UserCreated;
 import eu.jsentinel.jcustos.audit.UserDeleted;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
 import eu.jsentinel.jcustos.credential.password.ConstantCostCredentialCheck;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
@@ -15,6 +16,7 @@ import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.RehashDecision;
 import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
+import eu.jsentinel.jcustos.demo.skill.vaadin.security.bootstrap.BootstrapBuilder;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.roles.AuthorizationRole;
 
 import java.time.Clock;
@@ -82,11 +84,22 @@ import java.util.stream.Stream;
  * administrator would make the first-administrator setup required again. The checks run under
  * the directory's lock, so two administrators who remove each other at the same moment cannot
  * both succeed, and a refused change saves and audits nothing.
+ *
+ * <p>Every account {@link #createUser} creates passes the account password policy
+ * ({@link BootstrapBuilder#accountPasswordPolicy()}, SL066, CWE-521) before anything is hashed:
+ * at least {@link BootstrapBuilder#MIN_PASSWORD_LENGTH} code points and, in the hardening layer,
+ * the {@code PasswordPreflight}. A refused password is answered with
+ * {@link UserDirectoryError#PASSWORD_POLICY_VIOLATION}; nothing is hashed, stored or audited.
+ * Until 00.86.00 any password that was not empty was taken, a single character included.
+ * The policy runs before the directory's lock is taken - the breach check may wait for the
+ * network. {@link #addUser} stays the internal path of fixed start accounts and applies no
+ * policy.
  */
 public final class PersistentUserDirectory implements UserDirectory, HasLogger {
 
   private final UserDirectoryPersistence persistence;
   private final PasswordHashingService hashing;
+  private final PasswordPolicy passwordPolicy;
   private final Map<String, StoredUser> byUsername = new ConcurrentHashMap<>();
   private final Map<Long, User> byId = new ConcurrentHashMap<>();
   /** The highest id ever issued; never goes down, so no id is reused (RF10). Guarded by {@code this}. */
@@ -96,6 +109,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
                                  PasswordHashingService hashing) {
     this.persistence = Objects.requireNonNull(persistence, "persistence");
     this.hashing = Objects.requireNonNull(hashing, "hashing");
+    this.passwordPolicy = BootstrapBuilder.accountPasswordPolicy();
     Map<String, StoredUser> snapshot = persistence.load();
     snapshot.forEach((username, stored) -> {
       byUsername.put(username, stored);
@@ -253,14 +267,24 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   }
 
   @Override
-  public synchronized Result<User, UserDirectoryError> createUser(String username,
-                                                                 String plaintextPassword,
-                                                                 String name,
-                                                                 Set<AuthorizationRole> roles) {
+  public Result<User, UserDirectoryError> createUser(String username, String plaintextPassword,
+                                                     String name, Set<AuthorizationRole> roles) {
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(plaintextPassword, "plaintextPassword");
     Objects.requireNonNull(name, "name");
     Objects.requireNonNull(roles, "roles");
+    // SL066: the policy first, outside the lock - the breach check may wait for the network
+    if (!passesPasswordPolicy(plaintextPassword)) {
+      return Result.failure(UserDirectoryError.PASSWORD_POLICY_VIOLATION);
+    }
+    return createAccount(username, plaintextPassword, name, roles);
+  }
+
+  /** Issues the id and stores the account under the lock (RF10, SB38-B). */
+  private synchronized Result<User, UserDirectoryError> createAccount(String username,
+                                                                      String plaintextPassword,
+                                                                      String name,
+                                                                      Set<AuthorizationRole> roles) {
     if (byUsername.containsKey(username)) {
       return Result.failure(UserDirectoryError.USERNAME_TAKEN);
     }
@@ -362,6 +386,21 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   @Override
   public PasswordHashingService hashingService() {
     return hashing;
+  }
+
+  @Override
+  public PasswordPolicy passwordPolicy() {
+    return passwordPolicy;
+  }
+
+  /** SL066: whether {@code plaintextPassword} passes the policy; the copy is overwritten. */
+  private boolean passesPasswordPolicy(String plaintextPassword) {
+    char[] raw = plaintextPassword.toCharArray();
+    try {
+      return passwordPolicy.validate(raw).valid();
+    } finally {
+      Arrays.fill(raw, '\0');
+    }
   }
 
   // ── Internal ───────────────────────────────────────────────────

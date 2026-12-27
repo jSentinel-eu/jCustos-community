@@ -59,9 +59,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @DisplayName("SL072 — secret-bearing records of demo-vaadin override toString")
 class SecretBearingRecordToStringGuardTest {
 
-  /** Component names (lower case) that hold a plaintext secret, in every package. */
+  /**
+   * Component names (lower case) that hold a secret, in every package; since SL070 also
+   * {@code passwordhash}, which a log line hands to an offline attack.
+   */
   private static final Set<String> SECRET_NAMES = Set.of(
-      "token", "tokenplain", "plaintoken", "secret", "password",
+      "token", "tokenplain", "plaintoken", "secret", "password", "passwordhash",
       "refreshtoken", "accesstoken", "bootstraptoken", "idtoken", "idtokenhint",
       "accesstokenforathash", "privatekey", "clientsecret", "pkceverifier", "codeverifier",
       "proofcompact");
@@ -128,9 +131,13 @@ class SecretBearingRecordToStringGuardTest {
     assertTrue(offenders.isEmpty(),
         "records with a secret-bearing component must override toString() and mask it "
             + "(JS-SEC-127, CWE-532): " + offenders);
-    // Self-check of the naming rule: the known secret-bearing record is recognised.
-    assertTrue(guarded.contains(Credentials.class.getName()),
-        "the naming rule no longer recognises Credentials: " + guarded);
+    // Self-check of the naming rule: the known secret-bearing records are recognised - since
+    // SL070 also the stored account with its password hash.
+    for (String known : List.of(Credentials.class.getName(),
+        InMemoryDemoUserDirectory.class.getName() + "$StoredUser")) {
+      assertTrue(guarded.contains(known),
+          "the naming rule no longer recognises " + known + ": " + guarded);
+    }
   }
 
   private static List<String> secretComponents(Class<?> record) {

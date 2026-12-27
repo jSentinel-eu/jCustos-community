@@ -1,5 +1,7 @@
 package {{BASE_PACKAGE}}.security.bootstrap;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
 import eu.jsentinel.jcustos.dx.bootstrap.AuditBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.CredentialBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
@@ -22,7 +24,9 @@ import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
  * configure the same sub-aspect without overwriting each other.
  *
  * <p>All three hooks have an empty default — a layer overrides only
- * the sub-aspects it cares about.
+ * the sub-aspects it cares about. The same holds for
+ * {@link #accountPasswordPolicy(PasswordPolicy)}, which returns the policy
+ * it is given.
  */
 public interface BootstrapExtension {
 
@@ -43,6 +47,21 @@ public interface BootstrapExtension {
 
   /** Adds credential / hashing configuration. */
   default void contributeCredentials(CredentialBootstrap c) {
+  }
+
+  /**
+   * Extends the password policy of the accounts the user directory creates (SL066).
+   * {@link BootstrapBuilder#accountPasswordPolicy()} starts from the minimum length and passes
+   * the policy through every extension in {@link #order()}. An extension adds its checks on
+   * top of {@code base} - it must not drop {@code base}, or the floor would be gone.
+   *
+   * @param base the policy so far; never {@code null}
+   * @return the policy with this layer's checks; by default {@code base} unchanged
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default PasswordPolicy accountPasswordPolicy(PasswordPolicy base) {
+    return base;
   }
 
   /**

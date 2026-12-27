@@ -30,5 +30,14 @@ public enum UserDirectoryError {
    *
    * @since 00.85.00
    */
-  LAST_ADMINISTRATOR
+  LAST_ADMINISTRATOR,
+
+  /**
+   * The password does not pass the directory's password policy
+   * ({@link UserDirectory#passwordPolicy()}, SL066): it is too short or, in
+   * the hardening layer, on a known-bad list. Nothing is hashed or stored.
+   *
+   * @since 00.87.00
+   */
+  PASSWORD_POLICY_VIOLATION
 }

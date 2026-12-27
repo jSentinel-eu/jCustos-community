@@ -2,7 +2,9 @@ package {{BASE_PACKAGE}}.security.bootstrap;
 
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
+import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
 import eu.jsentinel.jcustos.credential.password.bouncycastle.BouncyCastleHashingServices;
+import {{BASE_PACKAGE}}.security.services.PreflightPasswordPolicy;
 import eu.jsentinel.jcustos.dx.bootstrap.CredentialBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
@@ -28,6 +30,10 @@ import java.util.Optional;
  *       {@code serviceInit(...)} then installs the bridge that ends the open
  *       session of a user at once when {@code VersionBumper} bumps the version -
  *       over {@code @Push}, without waiting for the user's next click.</li>
+ *   <li>Since 00.87.00 the {@code PasswordPreflight} for every account the user
+ *       directory creates ({@link #accountPasswordPolicy(PasswordPolicy)}, SL066), on top of
+ *       the minimum length; the first administrator is screened through
+ *       {@link PreflightPasswordPolicy} as before.</li>
  * </ul>
  *
  * <p>Registered via
@@ -54,6 +60,18 @@ public final class HardeningBootstrapExtension implements BootstrapExtension {
     // makes VersionBumper's increments observable; a store that is observable already is kept
     versionStore.map(HardeningBootstrapExtension::observable).ifPresent(s::securityVersion);
     resolver.ifPresent(s::subjectIdResolver);
+  }
+
+  /**
+   * Every account the user directory creates passes
+   * {@link PreflightPasswordPolicy#forAccounts(PasswordPolicy)} on top of {@code base}: the
+   * block list and the breach check with {@code CheckFailurePolicy.WARN}, as the REST layer's
+   * accounts (decision SL095-D1, option a). Until 00.87.00 only the "New user" dialog ran the
+   * preflight, and without a minimum length (SL066).
+   */
+  @Override
+  public PasswordPolicy accountPasswordPolicy(PasswordPolicy base) {
+    return PreflightPasswordPolicy.forAccounts(base);
   }
 
   @Override

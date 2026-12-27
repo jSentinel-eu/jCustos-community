@@ -2045,6 +2045,33 @@ deploy.
 | `SessionStoreProvider` of the three REST demos and both templates; `RestServer` (persistence, hardening) | The store is wrapped in a `SweepingSessionStore` over the session policy the resolver holds. The start marks the `ACTIVE` records of an earlier run `EXPIRED` (`TokenStore.expireOrphanedRecords()`); a session store shared by several nodes needs a node-aware clean-up instead. |
 | Tests | `AccountPasswordAndSessionBoundsTest` (new, `demo-jcustos-rest`, the real `TokenStore` and session store, time through `useClock` with real clocks): three tokens, 13 hours later a fourth login - `all()` holds only the new one, the old references are gone from both maps and their records `EXPIRED`; an idle session is not listed by `GET /api/sessions` and its record is `EXPIRED`; the eleventh session of an account ends the first (`REVOKED`); `MAX_SESSIONS` live sessions refuse the next with `CAPACITY_EXCEEDED`; an orphaned `ACTIVE` record is marked `EXPIRED`, a live one stays; `revokeAllOf` marks the records `REVOKED`; in 20,000 rounds of a logout of an account's only session running at the same moment as a new login of that account on two threads, the new session is listed by `sessionsOf` and ended by `revokeAllOf` (before the fix the new token dropped out of the index within a few hundred rounds, or the login failed with a `NullPointerException`). `PersistenceReferenceStartupTest` (`demo-jcustos-rest-persistence`): after a restart over the same Eclipse-Store storage no record of the earlier run is `ACTIVE`. |
 
+### Every account the Vaadin role administration creates passes a password policy (SL066, decision SL066-D1)
+
+| Area | Change |
+|---|---|
+| `UserDirectory.createUser` of `demo-jcustos-vaadin`, `-vaadin-persistence`, `-vaadin-hardening` (`InMemoryUserDirectory`, `PersistentUserDirectory`) and the templates `UserDirectory.java.tmpl`, `InMemoryUserDirectory.java.tmpl` (`jcustos-vaadin`), `PersistentUserDirectory.java.tmpl` (`jcustos-vaadin-persistence`), CWE-521, behaviour change | The directory validates the password with its `passwordPolicy()` (new, experimental) before anything is hashed and answers `UserDirectoryError.PASSWORD_POLICY_VIOLATION` (new) when it is refused; nothing is stored, no id is issued and nothing is audited. The check runs before the directory's lock is taken, as the breach check may wait for the network, and the `char[]` copy it sees is overwritten afterwards. `addUser` stays the internal path of fixed start accounts and applies no policy. Until 00.86.00 the "New user" dialog took any password that was not empty: `x9` became a user account and `a1` an administrator account. |
+| `BootstrapBuilder`, `BootstrapExtension` (the three Vaadin demos, `jcustos-vaadin` templates) | `BootstrapBuilder.MIN_PASSWORD_LENGTH` (12 code points, new constant, experimental) and `BootstrapBuilder.accountPasswordPolicy()` (new, experimental): `MinimumLengthPasswordPolicy(12)` passed through every extension's `BootstrapExtension.accountPasswordPolicy(PasswordPolicy)` (new default hook, experimental), as in the REST and standalone skills (SL061, SL091). |
+| `HardeningBootstrapExtension`, `PreflightPasswordPolicy`, `PasswordPreflight` (`demo-jcustos-vaadin-hardening`, `jcustos-vaadin-hardening` templates) | The extension contributes `PreflightPasswordPolicy.forAccounts(base)` (new, experimental): the length rule first, then the block list and the HIBP range query through `PasswordPreflight.screenAccount(char[])` (new, experimental) with `CheckFailurePolicy.WARN` (decision SL095-D1); a listed password is refused with `PreflightPasswordPolicy.REJECTED`. `AdminRolesView` no longer calls `PasswordPreflight.isAcceptable` itself. |
+| First administrator (`BootstrapWiring` of the persistence and hardening demos, `PreflightPasswordPolicy.MIN_LENGTH`), behaviour change | `DEFAULT_MIN_PASSWORD_LENGTH` and `PreflightPasswordPolicy.MIN_LENGTH` are `BootstrapBuilder.MIN_PASSWORD_LENGTH` (12; 8 before), so the set-up and the role administration follow one length rule (decision SL066-D1, option b). |
+| `AdminRolesView` (both variants, both templates) | The password field shows "At least 12 characters." as helper text; a refusal names the minimum length when the password is too short, otherwise one general text that never names the list that matched (CWE-209). `reportRefusal` covers the new error. |
+| Skills | `jcustos-vaadin/SKILL.md`, `jcustos-vaadin-persistence/SKILL.md` and `jcustos-vaadin-hardening/SKILL.md` describe the account policy, the hook and the new floor. |
+| Tests | `AccountPasswordPolicyBrowserlessTest` (new in the three demos), in the real `AdminRolesView` after a real login: `x9` as `USER` and `a1` as `ADMIN` are refused with a notice and no account is created; a password of twelve characters or more creates an account that logs in; the dialog shows the minimum length; the directory itself refuses `x9` with `PASSWORD_POLICY_VIOLATION` and issues no id; six emoji (twelve `char`s) and eleven characters are refused, twelve accepted. In the hardening demo against a loopback range API (`LoopbackHibp`, new test helper): a listed password of 25 characters is refused with `REJECTED`, `password1234` from the local list is refused, a short password never reaches the range API, and with the range API unreachable `a1` is still refused while a strong password is accepted. `FirstAdministratorBrowserlessTest` checks the block list with `password1234`, which passes the new length rule. `SkillTemplateParityTest` renders the changed templates to the demo sources. |
+
+### `StoredUser` and the REST `Credentials` mask their secrets in `toString()` (SL070, with SL072)
+
+| Area | Change |
+|---|---|
+| `Credentials` of `demo-jcustos-rest`, `-rest-persistence`, `-rest-hardening` and `jcustos-rest/references/Credentials.java.tmpl`, CWE-532 | `toString()` prints `password=***`; the user name stays. |
+| `StoredUser` (top level in the six persistence and hardening demos of the Vaadin, REST and standalone skills, and the three `StoredUser.java.tmpl`), the private `StoredUser` of `InMemoryUserDirectory` (`demo-jcustos-vaadin`, `-rest`, `-standalone` and their templates), `InMemoryDemoUserDirectory.StoredUser` (`demo-vaadin`), `UserDirectory.Stored` (`demo-standalone`), CWE-532, CWE-312 | `toString()` prints `passwordHash=***`. Until 00.86.00 the generated record `toString()` wrote the password hash - salt and derived bytes included - into any log line or exception message that formatted the record; SL072 had covered the Vaadin `Credentials` only. |
+| Tests | `SecretBearingRecordToStringGuardTest` (new in `demo-jcustos-vaadin`, `-vaadin-persistence`, `-vaadin-hardening`, `-vaadin-rest-client`, `-rest`, `-rest-persistence`, `-rest-hardening`, `-standalone`, `-standalone-persistence`, `-standalone-hardening` and `demo-standalone`): no record of the module with a secret component (`password`, `passwordHash`, `token`, `secret` …) uses the generated `toString()`, and each such record, built with a synthetic secret, does not print it. The guards of `demo-vaadin` and `demo-vaadin-rest-client` also recognise `passwordHash`. |
+
+### The user store of the Vaadin hardening demo is owner-only (SL085, decision SL085-D1)
+
+| Area | Change |
+|---|---|
+| `EclipseStoreUserDirectoryPersistence` (`demo-jcustos-vaadin-hardening`), CWE-276, CWE-59, behaviour change | The storage directory goes through `StorageTreeHardening.requireOwnerOnlyDirectory` (mode `0700`, no symbolic link, no foreign owner), the storage starts with `StorageTreeHardening.startOwnerOnly` (files `0600`), and `close()` restricts the files again. An existing store with wider modes is restricted when it is opened. A refusal is an `IllegalStateException` starting with `EclipseStoreUserDirectoryPersistence.STORAGE_PERMISSIONS_CODE` (new, experimental, `persistence/storage-permissions`). The path stays where it was (decision SL085-D1, option b: no data migration). Until 00.86.00 user names, password hashes and roles were written with the process's default modes and through a symbolic link. |
+| Tests | `EclipseStoreUserDirectoryPersistencePermissionsTest` (new, POSIX only): a new store under a `0755` parent is owner-only before and after a real login; a store with modes `0755`/`0644` becomes owner-only when opened; a symbolic link as the storage directory is refused and its target stays empty; the code matches the library's. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -2214,6 +2241,8 @@ maintainer's confirmation:
 | SL086-D2 (`97e61eb1`) | How is acceptance 2 of SL086 (a `NoopLoginAttemptPolicy` registered in the resolver before `installSecurity()` refuses the start) tested, given that the reference sets its own throttle explicitly? | (a) Two tests: the resolver registration is replaced by the reference's store-backed throttle, and the reference chain with a `Noop` added later is refused in `STRICT` (recommended, proposed) |
 | SL095-D1 (`eb70ca4e`) | How does the hardening preflight treat a failed breach check? | (a) `WARN` for accounts and password changes, `BLOCK` for the first administrator - in the standalone layer for every account through SL061 (recommended, proposed) |
 | SL108-D1 (`3b92e01d`) | Where does the echo-free secret input of the standalone CLIs live? | (a) A library class `SecretPrompt` in `jCustos-dx-standalone` (recommended, proposed) |
+| SL066-D1 (`3c168db1`) | Which minimum length applies to accounts the role administration of the Vaadin skill demos creates? | (b) 12 code points for every account and the first administrator, as in REST and standalone (recommended, proposed) |
+| SL085-D1 (`6817a607`) | How is the user store of the Vaadin hardening demo restricted to its owner? | (b) Hardened in place with `StorageTreeHardening`, no move to `JCustosStoragePair` and no data migration (recommended, proposed) |
 
 ## Upgrading
 
@@ -3728,3 +3757,19 @@ deploying, check:
   sessions - the eleventh login ends the oldest - and `GET /api/sessions` lists only live
   sessions. Copies take over `TokenStore`, `SessionStoreProvider`, `AuthHandler` and, in the
   persistence layer, the call of `expireOrphanedRecords()` in `RestServer.start`.
+- **The Vaadin role administration refuses passwords below twelve code points (SL066), breaking
+  for code copied from the skill.** `UserDirectory.createUser` answers
+  `UserDirectoryError.PASSWORD_POLICY_VIOLATION`; a `switch` over `UserDirectoryError` of your own
+  needs a branch for it, and a directory of your own implements `passwordPolicy()` and applies it
+  in `createUser`. The first administrator of the persistence and hardening layers needs twelve
+  characters as well (8 before). Existing accounts keep their password. Copies take over
+  `BootstrapBuilder`, `BootstrapExtension`, `UserDirectory`, `UserDirectoryError`, the directory,
+  `AdminRolesView` and, in the hardening layer, `HardeningBootstrapExtension`,
+  `PreflightPasswordPolicy` and `PasswordPreflight`; an extension that overrides
+  `accountPasswordPolicy(base)` must keep `base`.
+- **`StoredUser` and `Credentials` print `***` for their secrets (SL070).** Code that parsed the
+  record text gets the mask; copies take over the `toString()` overrides.
+- **The user store of the Vaadin hardening demo is owner-only (SL085), behaviour change.** A
+  storage directory that is a symbolic link or belongs to another user is refused at the start
+  with `persistence/storage-permissions`; point `USERS_STORAGE_DIR` at the real directory.
+  Existing files are restricted to `0700`/`0600` on the next start.

@@ -27,6 +27,7 @@ import {{BASE_PACKAGE}}.security.model.UserDirectoryProvider;
 import {{BASE_PACKAGE}}.security.model.{{SUBJECT_TYPE}};
 import {{BASE_PACKAGE}}.security.roles.AuthorizationRole;
 import {{BASE_PACKAGE}}.security.services.PasswordPreflight;
+import {{BASE_PACKAGE}}.security.services.PreflightPasswordPolicy;
 import {{BASE_PACKAGE}}.security.services.VersionBumper;
 import {{BASE_PACKAGE}}.views.HomeButton;
 import {{BASE_PACKAGE}}.views.MainLayout;
@@ -35,12 +36,16 @@ import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 
 /**
  * Hardening-skill replacement: same UI, but every mutation now calls
  * {@link VersionBumper#bump(Object)} so the affected user's open
  * sessions reroute to login on the next navigation, and new passwords
- * pass through {@link PasswordPreflight}. New accounts get their id from
+ * pass through {@link PasswordPreflight} - as part of the directory's
+ * account policy, which {@code UserDirectory.createUser} applies together
+ * with the minimum length (SL066). Until 00.86.00 the dialog called the
+ * preflight itself and applied no minimum length. New accounts get their id from
  * the directory ({@code UserDirectory.createUser}), never the id of a
  * deleted account (RF10), so a session the version bump missed cannot
  * pick up the roles of an account created later. A change the directory
@@ -195,6 +200,9 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     username.setRequiredIndicatorVisible(true);
     PasswordField password = new PasswordField("Password");
     password.setRequiredIndicatorVisible(true);
+    // SL066: a hint only - the directory's policy decides
+    UserDirectoryProvider.directory().passwordPolicy().minLength().ifPresent(min ->
+        password.setHelperText("At least " + min + " characters."));
     TextField displayName = new TextField("Display name");
     displayName.setPlaceholder("(defaults to username)");
     ComboBox<AuthorizationRole> role = new ComboBox<>("Initial role");
@@ -214,21 +222,19 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("Username, password and initial role are required.");
         return;
       }
-      // V00.71 password-preflight: local blocklist + (optional) HIBP.
-      // Generic rejection message — never name the dictionary (CWE-209).
-      if (!PasswordPreflight.isAcceptable(p)) {
-        warn("Password rejected: this password is on a known-bad list. Choose another.");
-        return;
-      }
       String display = displayName.getValue() == null || displayName.getValue().isBlank()
           ? u : displayName.getValue();
       try {
         // RF10: the directory issues the id - never one a deleted account held
-        Optional<UserDirectoryError> refused = UserDirectoryProvider.directory()
+        // SL066: the directory applies its password policy before it hashes anything
+        UserDirectory directory = UserDirectoryProvider.directory();
+        Optional<UserDirectoryError> refused = directory
             .createUser(u, p, display, EnumSet.of(AuthorizationRole.USER, r))
             .fold(created -> Optional.empty(), Optional::of);
         if (refused.isPresent()) {
-          warn("Could not create user: the username is already taken.");
+          warn(refused.get() == UserDirectoryError.PASSWORD_POLICY_VIOLATION
+              ? passwordRefusal(directory, p)
+              : "Could not create user: the username is already taken.");
           return;
         }
         success("Created user " + u + ".");
@@ -262,8 +268,23 @@ public class AdminRolesView extends Composite<VerticalLayout> {
           + " role - grant it to another account first.";
       case UNKNOWN_USER -> user.name() + " no longer exists.";
       case USERNAME_TAKEN -> "The username is already taken.";
+      case PASSWORD_POLICY_VIOLATION -> "The password does not pass the password policy.";
     });
     refresh();
+  }
+
+  /**
+   * SL066: why the directory's password policy refused {@code password}. A password shorter
+   * than the policy's minimum length is told the length; any other refusal gets one general
+   * text that never names the list that matched (CWE-209). The text is derived from the
+   * policy's length hint, so the policy - and the breach check - runs only once.
+   */
+  private static String passwordRefusal(UserDirectory directory, String password) {
+    OptionalInt min = directory.passwordPolicy().minLength();
+    if (min.isPresent() && password.codePointCount(0, password.length()) < min.getAsInt()) {
+      return "Password must be at least " + min.getAsInt() + " characters long.";
+    }
+    return PreflightPasswordPolicy.REJECTED;
   }
 
   private void refresh() {

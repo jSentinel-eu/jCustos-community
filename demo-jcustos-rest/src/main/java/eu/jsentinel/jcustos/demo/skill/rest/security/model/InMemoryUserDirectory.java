@@ -532,7 +532,15 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     }
   }
 
+  /**
+   * One account as the directory keeps it. {@link #toString()} masks the hash (SL070,
+   * CWE-532): the generated form would print it into any log line that formats the record.
+   */
   private record StoredUser(User user, String passwordHash) {
+    @Override
+    public String toString() {
+      return "StoredUser[user=" + user + ", passwordHash=***]";
+    }
   }
 
   /** An account and the credential version read with it (SB38-C). */

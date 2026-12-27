@@ -505,6 +505,14 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     return stored == null ? Optional.empty() : Optional.of(stored.passwordHash);
   }
 
+  /**
+   * One account as the directory keeps it. {@link #toString()} masks the hash (SL070,
+   * CWE-532): the generated form would print it into any log line that formats the record.
+   */
   private record StoredUser(MyUser user, String passwordHash) {
+    @Override
+    public String toString() {
+      return "StoredUser[user=" + user + ", passwordHash=***]";
+    }
   }
 }

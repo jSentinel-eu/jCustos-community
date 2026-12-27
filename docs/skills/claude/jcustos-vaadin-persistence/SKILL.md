@@ -152,7 +152,13 @@ verifies with (JS-SEC-134). Hashing it with any other service writes an
 envelope the directory cannot verify, and the administrator cannot log
 in. The password must pass the `PasswordPolicy` a layer registers in
 `META-INF/services/eu.jsentinel.jcustos.bootstrap.PasswordPolicy` (the
-hardening layer registers its preflight), otherwise 8 characters.
+hardening layer registers its preflight), otherwise
+`BootstrapWiring.DEFAULT_MIN_PASSWORD_LENGTH` characters - since 00.87.00
+`BootstrapBuilder.MIN_PASSWORD_LENGTH` (12; 8 before, SL066). Every later
+account passes the account policy of `PersistentUserDirectory.createUser`
+(`BootstrapBuilder.accountPasswordPolicy()`) with the same minimum length,
+so the first administrator and the accounts the role administration
+creates follow one length rule.
 `BootstrapWiring` reads mode, token file and validity through
 `BootstrapConfigurationLoader` (`security.bootstrap.mode`,
 `security.bootstrap.token.file`, `security.bootstrap.token.ttl`).

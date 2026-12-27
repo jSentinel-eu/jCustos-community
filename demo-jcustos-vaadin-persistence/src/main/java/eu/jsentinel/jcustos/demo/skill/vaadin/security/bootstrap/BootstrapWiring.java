@@ -56,7 +56,10 @@ import java.util.ServiceLoader;
  * must pass the {@link PasswordPolicy} a layer registers through
  * {@code META-INF/services/eu.jsentinel.jcustos.bootstrap.PasswordPolicy}
  * (the hardening layer registers its preflight), otherwise
- * {@link #DEFAULT_MIN_PASSWORD_LENGTH} characters.
+ * {@link #DEFAULT_MIN_PASSWORD_LENGTH} characters. Every later account
+ * passes the user directory's account policy
+ * ({@link BootstrapBuilder#accountPasswordPolicy()}, SL066) with the same
+ * minimum length.
  *
  * <p>Mode, token file and token validity can be overridden with the
  * {@link BootstrapConfigurationLoader} properties
@@ -76,8 +79,13 @@ public final class BootstrapWiring {
   public static final BootstrapMode DEFAULT_MODE = BootstrapMode.PERSISTENT_FILE;
   public static final Path DEFAULT_TOKEN_FILE = Path.of("./data/jcustos-vaadin-persistence/bootstrap.token");
 
-  /** Minimum password length when no layer registers a {@link PasswordPolicy}. */
-  public static final int DEFAULT_MIN_PASSWORD_LENGTH = 8;
+  /**
+   * Minimum password length when no layer registers a {@link PasswordPolicy}: the floor of
+   * every account, {@link BootstrapBuilder#MIN_PASSWORD_LENGTH} (12 since 00.87.00, SL066; 8
+   * before), so the first administrator and the accounts the role administration creates
+   * follow the same length rule.
+   */
+  public static final int DEFAULT_MIN_PASSWORD_LENGTH = BootstrapBuilder.MIN_PASSWORD_LENGTH;
 
   private static volatile BootstrapWiring current;
 

@@ -1,5 +1,7 @@
 package eu.jsentinel.jcustos.demo.skill.vaadin.security.services;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
 import eu.jsentinel.jcustos.credential.compromised.CheckFailurePolicy;
 import eu.jsentinel.jcustos.credential.compromised.CompositeCompromisedPasswordChecker;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordChecker;
@@ -13,11 +15,16 @@ import java.util.function.Function;
 import java.util.stream.Stream;
 
 /**
- * Password-acceptance check of the Vaadin layer: the "New user" dialog
- * of {@code AdminRolesView} runs it, and the first-administrator setup
- * through {@link PreflightPasswordPolicy}. The user directory itself does
- * not run it (SL061): code that creates accounts or sets passwords past
- * these paths calls {@link #isAcceptable(String)} itself.
+ * Password-acceptance check of the Vaadin layer. It runs for every account
+ * the user directory creates - {@code UserDirectory.createUser}, which the
+ * "New user" dialog of {@code AdminRolesView} calls, applies the account
+ * policy {@link PreflightPasswordPolicy#forAccounts(PasswordPolicy)} with the
+ * minimum length of {@code BootstrapBuilder.MIN_PASSWORD_LENGTH} (SL066) -
+ * and for the first-administrator setup through {@link PreflightPasswordPolicy}.
+ * The minimum length lies in those policies, not here. Code that sets a
+ * password past both paths ({@code UserDirectory.addUser},
+ * {@code registerWithHashedPassword}) has to apply the policy itself
+ * (SL061).
  *
  * <p>One {@link CompositeCompromisedPasswordChecker} over two layers,
  * asked in this order:
@@ -38,8 +45,8 @@ import java.util.stream.Stream;
  * decided per path (SL095, CWE-636, CWE-778, since 00.87.00):
  *
  * <ul>
- *   <li>{@link #isAcceptable(String)} builds the composite with
- *       {@link CheckFailurePolicy#WARN}: the password counts as not listed,
+ *   <li>{@link #screenAccount(char[])} and {@link #isAcceptable(String)} build the composite
+ *       with {@link CheckFailurePolicy#WARN}: the password counts as not listed,
  *       so a corporate firewall blocking the HIBP API does not block
  *       legitimate password changes, and every failed query is logged at
  *       WARN as {@code credential/compromised-check-failed}.</li>
@@ -50,7 +57,9 @@ import java.util.stream.Stream;
  * </ul>
  *
  * <p>Until 00.87.00 both used {@link CheckFailurePolicy#ALLOW}. {@code ALLOW}
- * is a choice that needs a reason.
+ * is a choice that needs a reason. A deployment that must not create an
+ * account while the breach check is unavailable builds the account policy
+ * on {@link CheckFailurePolicy#BLOCK} as well.
  *
  * <p>The demo list is inline and only illustrates the layer; besides the
  * common short passwords it carries typical weak passwords of twelve and
@@ -62,8 +71,10 @@ import java.util.stream.Stream;
  * same composite through {@code withCompromisedPasswordCheck(...)}.
  *
  * <p>The first administrator's setup runs the preflight through
- * {@link PreflightPasswordPolicy} (JS-SEC-134), new users run it in
- * {@code AdminRolesView}.
+ * {@link PreflightPasswordPolicy} (JS-SEC-134), new users through the
+ * directory's account policy (SL066). Until 00.87.00 {@code AdminRolesView}
+ * called {@link #isAcceptable(String)} itself, and a password of two
+ * characters passed whenever the breach check did not answer.
  *
  * <p>The range query goes to the public HIBP endpoint
  * unless {@value #HIBP_ENDPOINT_PROPERTY} names another endpoint (HTTPS,
@@ -116,6 +127,22 @@ public final class PasswordPreflight {
     }
     return !(checker(CheckFailurePolicy.WARN).check(SecretValue.ofString(candidate))
         instanceof CompromisedPasswordResult.Pwned);
+  }
+
+  /**
+   * The verdict on the password of an account the user directory creates (SL066): the local
+   * list, then HIBP with {@link CheckFailurePolicy#WARN}, so a query that failed is logged and
+   * the password counts as not listed.
+   *
+   * @param candidate the password; not kept, the caller overwrites it
+   * @return {@code Clean} or {@code Pwned}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static CompromisedPasswordResult screenAccount(char[] candidate) {
+    try (SecretValue secret = SecretValue.ofChars(candidate)) {
+      return checker(CheckFailurePolicy.WARN).check(secret);
+    }
   }
 
   /**

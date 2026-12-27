@@ -60,6 +60,17 @@ persistence layer's `BootstrapWiring` applies it to the setup, so
 `password` or `12345678` are refused for the most privileged account,
 not only in the role administration.
 
+**Every later account passes the preflight in the directory.** Since
+00.87.00 (SL066, CWE-521) `HardeningBootstrapExtension.accountPasswordPolicy(base)`
+returns `PreflightPasswordPolicy.forAccounts(base)`: the minimum length of
+`BootstrapBuilder.MIN_PASSWORD_LENGTH` (12), then the block list and the
+HIBP range query with `CheckFailurePolicy.WARN`. `UserDirectory.createUser`
+applies it, so the "New user" dialog no longer calls
+`PasswordPreflight.isAcceptable(...)` itself. Until 00.86.00 it did, without
+any minimum length: a password of two characters passed whenever the
+breach check did not answer. `PreflightPasswordPolicy.MIN_LENGTH` follows
+`BootstrapBuilder.MIN_PASSWORD_LENGTH` (12; 8 before).
+
 ## Step 0 — check the skill against the project (SB35)
 
 Do this before anything else, and stop when it fails:
@@ -118,8 +129,8 @@ inherited from the previous skill output.
 | `security/bootstrap/HardeningBootstrapExtension.java` (NEW) | implements `BootstrapExtension` SPI from layer 1; `contributeCredentials(c)` calls `c.hashing(BouncyCastleHashingServices.modern())`; `contributeSessions(s)` wires `securityVersion` - the SPI-registered store wrapped in an `ObservableJCustosVersionStore` (R8) - and `subjectIdResolver` via `JCustosServiceResolver.find...`. Picked up by `BootstrapBuilder.apply(...)` at runtime — **no overwrite of the layer-1 listener.** The layer-1 listener's `VaadinJCustosStarter.serviceInit(...)` then installs `JCustosVersionEnforcerListener` and `VaadinJCustosVersionChangeBridge` |
 | `security/services/SubjectIdResolverImpl.java` | **NEW** — implements `SubjectIdResolver<{{SUBJECT_TYPE}}>`; returns `SubjectId.of(user.id().toString())` |
 | `security/services/VersionBumper.java` | **NEW** — `VersionBumper.bump(user)` increments the per-subject version on role change, through the registered (observable) store |
-| `security/services/PasswordPreflight.java` | **NEW** — local blocklist + (optional) HIBP check; called from the role-add dialog and, through `PreflightPasswordPolicy`, from the first-administrator setup. local list and HIBP combined by `CompositeCompromisedPasswordChecker`, local first. `-Djcustos.demo.hibpEndpoint=<url>` points the range query at a mirror (HTTPS, or HTTP on loopback with `-Djcustos.dev=true`) |
-| `security/services/PreflightPasswordPolicy.java` | **NEW** — `PasswordPolicy` for the first-administrator setup: minimum length + `PasswordPreflight` |
+| `security/services/PasswordPreflight.java` | **NEW** — local blocklist + (optional) HIBP check; applied to every new account through the directory's account policy (`PreflightPasswordPolicy.forAccounts`, `screenAccount`) and, through `PreflightPasswordPolicy`, to the first-administrator setup. local list and HIBP combined by `CompositeCompromisedPasswordChecker`, local first. `-Djcustos.demo.hibpEndpoint=<url>` points the range query at a mirror (HTTPS, or HTTP on loopback with `-Djcustos.dev=true`) |
+| `security/services/PreflightPasswordPolicy.java` | **NEW** — `PasswordPolicy` for the first-administrator setup: minimum length + `PasswordPreflight`; `forAccounts(base)` is the account policy of the user directory (SL066) |
 | `META-INF/services/eu.jsentinel.jcustos.bootstrap.PasswordPolicy` | **NEW** — points at `PreflightPasswordPolicy` |
 | `views/admin/AdminRolesView.java` | `assignRole / revokeRole / deleteUser` now call `VersionBumper.bump(user)` after the mutation |
 | `META-INF/services/eu.jsentinel.jcustos.session.JCustosVersionStore` | **NEW** — `eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore` |
@@ -359,8 +370,9 @@ proxy. The template uses `Duration.ofSeconds(5)` as the request
 timeout — failure to reach HIBP returns `CheckFailed`. Since 00.87.00
 (SL095) the template decides it per path:
 
-- `PasswordPreflight.isAcceptable(...)` (the "New user" dialog, password
-  changes) builds the `CompositeCompromisedPasswordChecker` with
+- `PasswordPreflight.screenAccount(...)` (every account the directory
+  creates, through `PreflightPasswordPolicy.forAccounts`) and
+  `isAcceptable(...)` (password changes) build the `CompositeCompromisedPasswordChecker` with
   `CheckFailurePolicy.WARN` - the recommended default: the password counts
   as not listed, so a network outage does not block legitimate password
   changes, and every failed query is logged at WARN as

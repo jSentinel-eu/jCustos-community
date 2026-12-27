@@ -3,12 +3,9 @@ package eu.jsentinel.jcustos.demo.skill.vaadin.security.model;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.persistence.eclipsestore.StorageDirectoryLock;
-import org.eclipse.store.storage.embedded.types.EmbeddedStorage;
+import eu.jsentinel.jcustos.persistence.eclipsestore.StorageTreeHardening;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -34,6 +31,20 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       not produce {@code InvalidClassException} the way Java
  *       serialization would.</li>
  * </ul>
+ *
+ * <p>The store holds the user names, password hashes and roles, and decides who is an
+ * administrator, so it is owner-only like the framework storage (SL085, CWE-276, CWE-732,
+ * CWE-59): the constructor checks the directory with
+ * {@link StorageTreeHardening#requireOwnerOnlyDirectory} - a missing one is created
+ * {@code 0700}, an existing one of the process user is restricted, a symbolic link, a
+ * directory of another user and a directory whose content cannot be trusted are refused with
+ * {@value #STORAGE_PERMISSIONS_CODE} - and starts Eclipse Store on the real path that check
+ * returned, with {@link StorageTreeHardening#startOwnerOnly}, so every channel, data and
+ * dictionary file is owner-only from its first byte. {@link #close()} restricts the files once
+ * more after the shutdown. Until 00.86.00 the store was created with
+ * {@code Files.createDirectories} and a bare {@code EmbeddedStorage.start}: under a umask of
+ * {@code 022} the hashes were readable for every local account as soon as the directory was not
+ * below the {@code 0700} framework storage, and a link at the path was followed.
  *
  * <p>One writer per directory: the constructor takes the jCustos
  * directory lock ({@link StorageDirectoryLock}, file {@code .jcustos.lock})
@@ -63,6 +74,19 @@ public final class EclipseStoreUserDirectoryPersistence
   public static final String FOREIGN_ROOT_CODE = "persistence/foreign-root";
 
   /**
+   * Code of a refused or reported permission problem of the user storage directory (SL085);
+   * the same value as the framework storage's.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String STORAGE_PERMISSIONS_CODE = "persistence/storage-permissions";
+
+  /** What the store holds, for the messages of the permission checks. */
+  private static final String STORE_DESCRIPTION =
+      "the user store holds user names, password hashes and roles";
+
+  /**
    * Storage root. Holds the {@code byUsername} map; Eclipse-Store
    * persists the whole graph reachable from this object.
    */
@@ -78,20 +102,33 @@ public final class EclipseStoreUserDirectoryPersistence
 
   private final EmbeddedStorageManager manager;
   private final StorageDirectoryLock directoryLock;
+  /** The real directory the permission check returned; the storage runs there. */
+  private final Path directory;
   private final AppUsersRoot root;
   private final AtomicBoolean closed = new AtomicBoolean(false);
 
+  /**
+   * Opens the user storage at {@code storageDirectory}.
+   *
+   * @param storageDirectory the storage directory; created owner-only when missing
+   * @throws IllegalStateException {@value #STORAGE_PERMISSIONS_CODE} when the directory is a
+   *                               symbolic link, belongs to another user, cannot be made
+   *                               owner-only or holds content that cannot be trusted (SL085);
+   *                               {@code persistence/storage-in-use} when another instance holds
+   *                               it (SB58); {@value #FOREIGN_ROOT_CODE} when its root is not a
+   *                               user directory (SL082)
+   */
   public EclipseStoreUserDirectoryPersistence(Path storageDirectory) {
     Objects.requireNonNull(storageDirectory, "storageDirectory");
-    try {
-      Files.createDirectories(storageDirectory);
-    } catch (IOException notCreated) {
-      throw new UncheckedIOException(notCreated);
-    }
+    // SL085 (CWE-276, CWE-732, CWE-59): owner-only, no link, and the storage starts on the
+    // real directory the check returned - the lock's precondition (StorageDirectoryLock.acquire)
+    this.directory = StorageTreeHardening.requireOwnerOnlyDirectory(storageDirectory,
+        STORAGE_PERMISSIONS_CODE, STORE_DESCRIPTION);
     // SB58: one process per directory - the lock is taken before Eclipse Store starts
-    this.directoryLock = StorageDirectoryLock.acquire(storageDirectory);
+    this.directoryLock = StorageDirectoryLock.acquire(directory);
     try {
-      this.manager = EmbeddedStorage.start(storageDirectory);
+      // SL085: every file Eclipse Store writes is owner-only before its first byte
+      this.manager = StorageTreeHardening.startOwnerOnly(directory, STORAGE_PERMISSIONS_CODE);
     } catch (RuntimeException | Error startFailure) {
       directoryLock.close();
       throw startFailure;
@@ -102,15 +139,15 @@ public final class EclipseStoreUserDirectoryPersistence
       manager.setRoot(this.root);
       manager.storeRoot();
       logger().info("EclipseStoreUserDirectoryPersistence ready at {} (new user storage created)",
-          storageDirectory);
+          directory);
     } else if (existing instanceof AppUsersRoot loaded) {
       this.root = loaded;
       logger().info("EclipseStoreUserDirectoryPersistence ready at {} ({} user(s) loaded)",
-          storageDirectory, root.byUsername.size());
+          directory, root.byUsername.size());
     } else {
       // SL082: refuse without writing, and release storage and lock, so a second attempt
       // fails on the root again instead of on the lock
-      IllegalStateException refused = foreignRoot(existing, storageDirectory);
+      IllegalStateException refused = foreignRoot(existing, directory);
       try {
         manager.shutdown();
       } catch (RuntimeException shutdownFailure) {
@@ -183,6 +220,11 @@ public final class EclipseStoreUserDirectoryPersistence
     }
   }
 
+  /**
+   * Shuts the storage down, restricts its files to their owner once more (SL085 - the fallback
+   * for a file Eclipse Store created past the owner-only writer; a file that cannot be
+   * restricted is reported, and the next open refuses it) and releases the directory lock.
+   */
   @Override
   public void close() {
     if (closed.compareAndSet(false, true)) {
@@ -192,7 +234,11 @@ public final class EclipseStoreUserDirectoryPersistence
         logger().warn("EclipseStoreUserDirectoryPersistence shutdown failed: {}",
             failure.toString());
       } finally {
-        directoryLock.close();
+        try {
+          StorageTreeHardening.restrictStorageFiles(directory, STORAGE_PERMISSIONS_CODE);
+        } finally {
+          directoryLock.close();
+        }
       }
     }
   }

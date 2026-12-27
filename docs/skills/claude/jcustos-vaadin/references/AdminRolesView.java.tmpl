@@ -39,6 +39,7 @@ import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 
 /**
  * User + role admin. Restricted by
@@ -63,6 +64,12 @@ import java.util.Optional;
  * store is not applied (SB77); a deletion that fails that way still ends
  * the user's sessions, because the administrator meant to remove the
  * account.
+ *
+ * <p>A new account's password has to pass the directory's password policy
+ * ({@link UserDirectory#passwordPolicy()}, SL066, CWE-521): the directory
+ * applies it in {@link UserDirectory#createUser}, and the dialog shows the
+ * minimum length next to the field and the reason of a refusal. Until
+ * 00.86.00 any password that was not empty was taken.
  *
  * <p>New accounts get their id from the directory
  * ({@link UserDirectory#createUser}): one above every id it has ever
@@ -211,6 +218,9 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     username.setRequiredIndicatorVisible(true);
     PasswordField password = new PasswordField("Password");
     password.setRequiredIndicatorVisible(true);
+    // SL066: a hint only - the directory's policy decides
+    UserDirectoryProvider.directory().passwordPolicy().minLength().ifPresent(min ->
+        password.setHelperText("At least " + min + " characters."));
     TextField displayName = new TextField("Display name");
     displayName.setPlaceholder("(defaults to username)");
     ComboBox<AuthorizationRole> role = new ComboBox<>("Initial role");
@@ -234,11 +244,15 @@ public class AdminRolesView extends Composite<VerticalLayout> {
           ? u : displayName.getValue();
       try {
         // RF10: the directory issues the id - never one a deleted account held
-        Optional<UserDirectoryError> refused = UserDirectoryProvider.directory()
+        // SL066: the directory applies its password policy before it hashes anything
+        UserDirectory directory = UserDirectoryProvider.directory();
+        Optional<UserDirectoryError> refused = directory
             .createUser(u, p, display, EnumSet.of(AuthorizationRole.USER, r))
             .fold(created -> Optional.empty(), Optional::of);
         if (refused.isPresent()) {
-          warn("Could not create user: the username is already taken.");
+          warn(refused.get() == UserDirectoryError.PASSWORD_POLICY_VIOLATION
+              ? passwordRefusal(directory, p)
+              : "Could not create user: the username is already taken.");
           return;
         }
         success("Created user " + u + ".");
@@ -335,8 +349,23 @@ public class AdminRolesView extends Composite<VerticalLayout> {
           + " role - grant it to another account first.";
       case UNKNOWN_USER -> user.name() + " no longer exists.";
       case USERNAME_TAKEN -> "The username is already taken.";
+      case PASSWORD_POLICY_VIOLATION -> "The password does not pass the password policy.";
     });
     refresh();
+  }
+
+  /**
+   * SL066: why the directory's password policy refused {@code password}. A password shorter
+   * than the policy's minimum length is told the length; any other refusal gets one general
+   * text that never names the list that matched (CWE-209). The text is derived from the
+   * policy's length hint, so the policy - and the breach check - runs only once.
+   */
+  private static String passwordRefusal(UserDirectory directory, String password) {
+    OptionalInt min = directory.passwordPolicy().minLength();
+    if (min.isPresent() && password.codePointCount(0, password.length()) < min.getAsInt()) {
+      return "Password must be at least " + min.getAsInt() + " characters long.";
+    }
+    return "Password rejected by the password policy. Choose another.";
   }
 
   private void refresh() {

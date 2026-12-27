@@ -167,5 +167,14 @@ public final class UserDirectory implements HasLogger {
     return JCustosServiceResolver.credentialHashingService();
   }
 
-  private record Stored(User user, String passwordHash) { }
+  /**
+   * One account as the directory keeps it. {@link #toString()} masks the hash (SL070,
+   * CWE-532): the generated form would print it into any log line that formats the record.
+   */
+  private record Stored(User user, String passwordHash) {
+    @Override
+    public String toString() {
+      return "Stored[user=" + user + ", passwordHash=***]";
+    }
+  }
 }

@@ -761,6 +761,33 @@ the new `UserDirectoryError.java.tmpl`, `InMemoryUserDirectory.java.tmpl`
 and `AdminRolesView.java.tmpl` again; a directory of your own adds
 `createUser` and `highestIssuedId`.
 
+### Every new account passes the password policy
+
+Since 00.87.00 (SL066, CWE-521) `UserDirectory.createUser` applies the
+directory's `passwordPolicy()` before it hashes anything: by default
+`BootstrapBuilder.accountPasswordPolicy()`, at least
+`BootstrapBuilder.MIN_PASSWORD_LENGTH` (12) code points, passed through
+every extension's `BootstrapExtension.accountPasswordPolicy(base)` hook -
+the hardening layer adds its `PasswordPreflight` there. A refused password
+yields `UserDirectoryError.PASSWORD_POLICY_VIOLATION` (new); nothing is
+hashed, stored or audited. Until 00.86.00 the "New user" dialog took any
+password that was not empty, a single character included, while the first
+administrator had a policy. `AdminRolesView` shows the minimum length as
+helper text and the reason of a refusal - the length, or one general text
+that never names a list (CWE-209). `addUser` stays the internal path of
+fixed start accounts (the development seed) and applies no policy; never
+hand it a password a person chose.
+
+An extension adds its checks on top of `base` and must not drop it, or the
+floor is gone. Projects generated from an earlier version take
+`BootstrapBuilder.java.tmpl`, `BootstrapExtension.java.tmpl`,
+`UserDirectory.java.tmpl`, `UserDirectoryError.java.tmpl`,
+`InMemoryUserDirectory.java.tmpl` and `AdminRolesView.java.tmpl` again; a
+`switch` over `UserDirectoryError` of your own needs a branch for
+`PASSWORD_POLICY_VIOLATION`, and a directory of your own implements
+`passwordPolicy()` and applies it in `createUser`. Existing accounts with
+shorter passwords stay valid.
+
 ### The last administrator stays
 
 Since 00.85.00 (SB38-B, CWE-754) the directory itself refuses to delete
