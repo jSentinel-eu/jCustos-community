@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.dx.runtime;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.dx.runtime.internal.JsonEncoder;
 
 import java.time.Instant;
@@ -40,11 +41,25 @@ import java.util.Objects;
  *          {@link #toMap()}, {@link #toJson()}, {@link #healthCheck()})
  *          marked {@link ExperimentalJCustosApi}. The record components
  *          stay byte-compatible.
+ *          00.87.00 (SL123) — adds the status-only view {@link #toStatusMap()} /
+ *          {@link #toStatusJson()} for public probes. The full report of
+ *          {@link #log()}, {@link #toMap()}, {@link #toJson()} and
+ *          {@link #healthCheck()} names the security services and the weaknesses
+ *          of the installation; it is meant for operators and must only be served
+ *          behind a permission check.
  */
 public record JCustosRuntime(
     List<RegisteredJCustosService> services,
     List<JCustosBootstrapWarning> warnings,
     JCustosBootstrapMode mode) {
+
+  /**
+   * SL123: the one key of {@link #toStatusMap()} - the overall {@link Health} classification.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String STATUS_KEY = "status";
 
   public JCustosRuntime {
     Objects.requireNonNull(services, "services");
@@ -60,6 +75,10 @@ public record JCustosRuntime(
    * (SPI/impl class names, warning codes); never includes credentials,
    * tokens, pepper key material or anything user-supplied beyond the
    * stable {@code source} strings.
+   * <p>
+   * The text does name every security service with its implementation class and every
+   * bootstrap finding, which includes the protections that are switched off (SL123,
+   * CWE-497). It belongs in the application log, not in a response to a client.
    *
    * @return non-null multiline string ending with a final newline
    */
@@ -90,8 +109,9 @@ public record JCustosRuntime(
   }
 
   /**
-   * One-line aggregated status suitable for a CLI banner, {@code /health}
-   * preview, or boot banner. Format:
+   * One-line aggregated status suitable for a CLI banner or boot banner. It carries counts
+   * only, no class names and no finding codes; for the body of a public probe use
+   * {@link #toStatusJson()}, whose format is stable. Format:
    * <pre>{@code <status> | <N> services | <E> errors | <W> warnings | <I> INFO}</pre>
    * where {@code <status>} is {@code OK} when no {@link Severity#ERROR}
    * warnings exist and {@code FAIL} otherwise.
@@ -124,6 +144,14 @@ public record JCustosRuntime(
    * <p>
    * Pure function of this record's contents — repeated calls return equal
    * maps.
+   * <p>
+   * <strong>For operators only (SL123, CWE-497, CWE-200).</strong> The map names the
+   * implementation class and registration source of every security service and the
+   * severity, code, message and suggested fix of every bootstrap finding - among them the
+   * protections that are switched off, such as {@code bruteforce/noop-policy}. Serve it only
+   * behind a permission check (for example a handler with
+   * {@code @RequiresPermission("ops:health")}); a public probe of a load balancer gets
+   * {@link #toStatusMap()}.
    *
    * @return non-null unmodifiable map preserving deterministic key order
    * @since 00.74.10
@@ -146,9 +174,14 @@ public record JCustosRuntime(
    * Compact JSON serialisation of {@link #toMap()}.
    * <p>
    * The encoder is an internal RFC 8259 implementation; no Jackson or Gson
-   * dependency is pulled in. Use this when wiring a minimal
-   * {@code /health} endpoint and your project does not already carry a
-   * JSON library on the runtime classpath.
+   * dependency is pulled in.
+   * <p>
+   * <strong>For operators only (SL123, CWE-497, CWE-200).</strong> The JSON is the full
+   * bootstrap report of {@link #toMap()} and tells an anonymous caller which protections of
+   * this installation are weak or absent. Write it from a diagnostics endpoint behind a
+   * permission check (for example {@code /health/details} with
+   * {@code @RequiresPermission(...)}); the public {@code /health} probe writes
+   * {@link #toStatusJson()}.
    *
    * @return non-null JSON string
    * @since 00.74.10
@@ -158,9 +191,44 @@ public record JCustosRuntime(
   }
 
   /**
-   * Structured health classification — the canonical {@code /health}
-   * endpoint return type. Pure function of {@link #warnings()} plus a
-   * single wall-clock stamp on {@link HealthStatus#inspectedAt()}.
+   * SL123 (CWE-497, CWE-200): the status-only view for a public probe - a load balancer, a
+   * container orchestrator, an uptime monitor. One key, {@link #STATUS_KEY}, with the name of
+   * the overall {@link Health} classification of {@link #healthCheck()}: {@code HEALTHY},
+   * {@code DEGRADED} or {@code FAILED}. No class name, no finding code, message or suggested
+   * fix, no service count and no mode, so the answer says nothing about the security
+   * configuration of the installation.
+   *
+   * @return non-null unmodifiable map with the single key {@link #STATUS_KEY}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Map<String, Object> toStatusMap() {
+    return Map.of(STATUS_KEY, healthCheck().overall().name());
+  }
+
+  /**
+   * SL123: compact JSON serialisation of {@link #toStatusMap()}, for example
+   * <code>{"status":"HEALTHY"}</code> - the body of a public {@code /health} probe, which may
+   * carry {@code @PublicRoute}. The full report stays with {@link #toJson()} behind a
+   * permission check.
+   *
+   * @return non-null JSON string
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public String toStatusJson() {
+    return JsonEncoder.encode(toStatusMap());
+  }
+
+  /**
+   * Structured health classification of the bootstrap. Pure function of
+   * {@link #warnings()} plus a single wall-clock stamp on
+   * {@link HealthStatus#inspectedAt()}.
+   * <p>
+   * The {@link HealthStatus#findings() findings} carry the code and message of every
+   * bootstrap finding (SL123, CWE-497): the status is fit for deciding the HTTP status of a
+   * probe, but the findings themselves are for operators only, behind a permission check. The
+   * body of a public probe is {@link #toStatusJson()}.
    * <p>
    * Severity → overall classification:
    * <ul>

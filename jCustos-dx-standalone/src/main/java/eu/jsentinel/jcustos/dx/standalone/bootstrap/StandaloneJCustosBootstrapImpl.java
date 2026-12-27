@@ -105,13 +105,53 @@ final class StandaloneJCustosBootstrapImpl
     return this;
   }
 
+  /**
+   * Installs the configuration. SL119 (00.87.00, CWE-665, CWE-636): the body runs through
+   * {@link #installAtomically}, as the REST bootstrap's has since ER46, so a refused start - the
+   * {@code STRICT} gate, an extension that refuses the start, or any other
+   * {@link RuntimeException} - puts every process-wide holder back: the services and flags of
+   * the resolver, the subject store, and the thread-propagation and interactive-login holders
+   * of this adapter ({@link #captureAdapterState()}). Until 00.87.00 such a start left
+   * authentication, authorisation, deny-by-default, login throttling and audit of the refused
+   * configuration in force behind the exception.
+   */
   @Override
   public JCustosRuntime install() {
     if (installed) {
       throw new IllegalStateException("install() may only be called once on the same builder");
     }
     installed = true;
+    return installAtomically(this::installOnce);
+  }
 
+  /**
+   * SL119: the standalone holders {@code install()} publishes into - the thread-propagation
+   * strategy and the interactive-login configuration - captured so a refused start can put
+   * them back. A holder is only touched when this install changed it.
+   */
+  @Override
+  protected Runnable captureAdapterState() {
+    ThreadPropagationStrategy propagation =
+        StandaloneThreadPropagationContext.strategy().orElse(null);
+    InteractiveLoginConfiguration login =
+        StandaloneInteractiveLoginContext.configuration().orElse(null);
+    return () -> {
+      if (StandaloneThreadPropagationContext.strategy().orElse(null) != propagation) {
+        StandaloneThreadPropagationContext.reset();
+        if (propagation != null) {
+          StandaloneThreadPropagationContext.publish(propagation);
+        }
+      }
+      if (StandaloneInteractiveLoginContext.configuration().orElse(null) != login) {
+        StandaloneInteractiveLoginContext.reset();
+        if (login != null) {
+          StandaloneInteractiveLoginContext.publish(login);
+        }
+      }
+    };
+  }
+
+  private JCustosRuntime installOnce() {
     List<RegisteredJCustosService> services = new ArrayList<>();
     List<JCustosBootstrapWarning> warnings = new ArrayList<>();
 

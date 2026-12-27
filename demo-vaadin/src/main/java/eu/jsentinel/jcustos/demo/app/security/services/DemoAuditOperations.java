@@ -47,6 +47,14 @@ import java.util.List;
 public class DemoAuditOperations {
 
   /**
+   * {@code protected} (SL118): this class runs every method without a check, so only the
+   * generated {@code DemoAuditOperationsSecured}, whose constructor is public, is meant to be
+   * instantiated.
+   */
+  protected DemoAuditOperations() {
+  }
+
+  /**
    * Read-only event listing — gated on {@code audit:read}, the
    * same permission that fronts {@code /audit} navigation.
    */

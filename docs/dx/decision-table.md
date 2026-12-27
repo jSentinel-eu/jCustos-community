@@ -11,7 +11,8 @@
 | Real audit / session / policy / role / credential config | V00.73 sub-builders `.audit(...)` / `.sessions(...)` / `.policies(...)` / `.roles(...)` / `.credentials(...)` |
 | Production setup | Adapter facade + `productionDefaults()` profile + `JCustosDiagnostics.inspect()` for sanity |
 | Catch unknown `@SecureRoute(policy = ...)` at boot | `.discoverSecureRoutes(true)` + `mode(STRICT)` |
-| Programmatic health / monitoring / `/health` endpoint | `runtime.healthCheck()` + `runtime.toJson()` (V00.74.10) |
+| Public `/health` probe (load balancer, orchestrator) | `@PublicRoute` handler, status code from `runtime.healthCheck()`, body `runtime.toStatusJson()` - the status only (00.87.00, SL123) |
+| Operator diagnostics / monitoring / `/health/details` | `runtime.toJson()` (V00.74.10) behind `@RequiresPermission(...)` - the report names the services and the switched-off protections |
 | CLI boot banner | `runtime.summary()` (V00.74.10) |
 | App + framework persistence in one parent dir | `JCustosStorageFactory.openAt(parent)` returns a `JCustosStoragePair` with linked-lifecycle two-phase close (V00.74.20) |
 | Vaadin: route without a security annotation | `.denyByDefault(true)`; public views (home, login, setup, step-up) get `@PublicRoute` and live outside restricted layouts (00.84.00) |

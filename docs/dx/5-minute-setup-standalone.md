@@ -132,7 +132,12 @@ Since 00.84.00 the wrapper enforces every restriction annotation and
 deny-by-default, and a restriction on a method it cannot override
 (`final`, `static`, `private`, `protected`, package-private) is the
 compile error `processing/unenforceable-security-annotation`
-(JS-SEC-156).
+(JS-SEC-156). The source class itself runs every method without a check:
+declare its constructors `protected` and instantiate only the wrapper,
+whose constructors stay public. Since 00.87.00 (SL118) a public
+constructor of a `@Secured` class is the warning
+`processing/source-class-instantiable` (an error with
+`-Ajcustos.secured.strictConstruction=true`).
 V00.73 completes the wrapper-index pipeline: `jCustos-processor` now
 writes `META-INF/jcustos/generated-wrappers.idx` after each
 compile (the V00.72 reader path was already in place). One line per
@@ -193,6 +198,16 @@ or `AuthorizationService` registered through `META-INF/services` (as
 `.sessions(...)` on Standalone records INFO only and never blocks the
 bootstrap.
 
+A refused start leaves nothing behind (00.87.00, SL119). When `install()`
+throws, the bootstrap puts back the services and flags of
+`JCustosServiceResolver` it found - deny-by-default, login throttling,
+audit, logout - together with the standalone propagation strategy and the
+interactive-login configuration. A second, refused `STRICT` start in the
+same process therefore leaves the first installation in force.
+`.audit(a -> a.securityAuditService(NoopJCustosAuditService.INSTANCE))`
+is reported as `audit/noop-service` (SL121, an ERROR in PRODUCTION and
+STRICT).
+
 ## Programmatic health (V00.74.10)
 
 For CLI boot banners and machine-readable status, use the V00.74.10
@@ -215,6 +230,13 @@ if (health.hasErrors()) {
 `toJson()` encoder is internal — no Jackson, Gson or `org.json`
 dependency lands on the standalone classpath. All four methods are
 marked `@ExperimentalJCustosApi` until V00.76.
+
+The report of `toJson()` names the security services and every bootstrap
+finding, including the protections that are switched off (SL123,
+CWE-497); write it to the operator's console or log, as above, not into
+output that other users see. Where a status has to leave the process - a
+status file, a status port for a supervisor - use `runtime.toStatusJson()`
+(`{"status":"HEALTHY"}`, since 00.87.00).
 
 ## Persistence pair (V00.74.20)
 

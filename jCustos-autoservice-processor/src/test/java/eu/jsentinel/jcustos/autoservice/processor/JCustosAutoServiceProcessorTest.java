@@ -365,4 +365,76 @@ class JCustosAutoServiceProcessorTest {
     assertNotNull(content);
     assertTrue(content.contains("com.example.Impl"), content);
   }
+
+  /**
+   * The real {@code @Secured} lives in {@code jCustos-core}, which this processor does not
+   * depend on; the processor compares by qualified name, so a source-retained annotation of
+   * the same name stands in for it in the in-memory compilation.
+   */
+  private static Map<String, String> securedOrderServiceSources(boolean secured) {
+    Map<String, String> sources = new LinkedHashMap<>();
+    sources.put("eu.jsentinel.jcustos.authorization.annotations.Secured", """
+        package eu.jsentinel.jcustos.authorization.annotations;
+        import java.lang.annotation.*;
+        @Retention(RetentionPolicy.SOURCE)
+        @Target(ElementType.TYPE)
+        public @interface Secured {}
+        """);
+    sources.put("com.example.OrderApi", """
+        package com.example;
+        public interface OrderApi { String purge(); }
+        """);
+    sources.put("com.example.OrderService", """
+        package com.example;
+        import eu.jsentinel.jcustos.autoservice.api.JCustosAutoService;
+        import eu.jsentinel.jcustos.authorization.annotations.Secured;
+        %s@JCustosAutoService(OrderApi.class)
+        public class OrderService implements OrderApi {
+          public String purge() { return "PURGED"; }
+        }
+        """.formatted(secured ? "@Secured " : ""));
+    return sources;
+  }
+
+  @Test
+  void securedSourceClass_failsCompilationAndWritesNoServiceFile() throws IOException {
+    // SL118 (CWE-862): a @Secured class registered for ServiceLoader would be loaded without
+    // its generated guard. The build must fail, and no services entry may be written.
+    InMemoryCompiler.Result r = InMemoryCompiler.compile(securedOrderServiceSources(true));
+
+    assertFalse(r.success,
+        "compilation must fail for a @Secured @JCustosAutoService class: " + diagSummary(r));
+    assertTrue(r.diagnostics.stream()
+            .anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR
+                && d.getMessage(null).contains(
+                    JCustosAutoServiceProcessor.RULE_SECURED_SOURCE_REGISTERED)
+                && d.getMessage(null).contains("OrderServiceSecured")),
+        "expected autoservice/secured-source-registered ERROR naming the wrapper: "
+            + diagSummary(r));
+    assertFalse(r.generatedResources.containsKey("META-INF/services/com.example.OrderApi"),
+        "no services file may name the unguarded class; got " + r.generatedResources.keySet());
+  }
+
+  @Test
+  void securedRuleCode_isTheDocumentedOne() {
+    assertEquals("autoservice/secured-source-registered",
+        JCustosAutoServiceProcessor.RULE_SECURED_SOURCE_REGISTERED);
+    assertEquals("eu.jsentinel.jcustos.authorization.annotations.Secured",
+        JCustosAutoServiceProcessor.SECURED_ANNOTATION_FQN);
+  }
+
+  @Test
+  void unsecuredClass_isStillRegisteredWithoutDiagnostic() throws IOException {
+    // SL118 counter-check: the same class without @Secured is registered as before.
+    InMemoryCompiler.Result r = InMemoryCompiler.compile(securedOrderServiceSources(false));
+
+    assertTrue(r.success, diagSummary(r));
+    assertFalse(r.diagnostics.stream()
+            .anyMatch(d -> d.getMessage(null).contains(
+                JCustosAutoServiceProcessor.RULE_SECURED_SOURCE_REGISTERED)),
+        diagSummary(r));
+    String content = r.resourceAsString("META-INF/services/com.example.OrderApi");
+    assertNotNull(content);
+    assertTrue(content.contains("com.example.OrderService"), content);
+  }
 }

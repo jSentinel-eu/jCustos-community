@@ -80,8 +80,14 @@ public enum FindingCode {
   MISSING_AUTHENTICATION_SERVICE("missing-authentication-service", GateClass.FATAL),
   /** No {@code AuthorizationService} at all. */
   MISSING_AUTHORIZATION_SERVICE("missing-authorization-service", GateClass.FATAL),
-  /** JS-SEC-085: deny-by-default is off. */
-  AUTHORIZATION_ALLOW_BY_OMISSION("authorization/allow-by-omission", GateClass.PRODUCTION_RISK),
+  /**
+   * JS-SEC-085: deny-by-default is off. SL120 (00.87.00): reported in every mode, WARNING
+   * without {@code .mode(...)} (was no finding outside STRICT and PRODUCTION).
+   */
+  AUTHORIZATION_ALLOW_BY_OMISSION("authorization/allow-by-omission",
+      GateClass.SECURE_DEFAULT_OFF),
+  /** SL120 (00.87.00): {@code .mode(...)} was never called; the mode is the default one. */
+  BOOTSTRAP_MODE_DEFAULTED("bootstrap/mode-defaulted", GateClass.ADVISORY),
 
   // ---- propagation ---------------------------------------------------------------------------
 
@@ -162,6 +168,11 @@ public enum FindingCode {
 
   /** JS-SEC-080: no audit service anywhere; security events are discarded. */
   AUDIT_NOOP_FALLBACK("audit/noop-fallback", GateClass.UNSAFE),
+  /**
+   * SL121 (00.87.00): the audit service passed to {@code .audit(a -> a.securityAuditService(...))}
+   * is a {@code NoopJCustosAuditService}; security events are discarded.
+   */
+  AUDIT_NOOP_SERVICE("audit/noop-service", GateClass.BROKEN),
   /** {@code .audit(...)} without a selection method. */
   AUDIT_MISSING_SERVICE("audit/missing-service", GateClass.FATAL),
   /** A direct service combined with a composition. */
@@ -194,6 +205,12 @@ public enum FindingCode {
   SESSIONS_MISSING_STORE("sessions/missing-store", GateClass.FATAL),
   /** JS-SEC-065: store-backed sessions without a lifetime; the secure default applies. */
   SESSIONS_NO_TIMEOUT_POLICY("sessions/no-timeout-policy", GateClass.NOTE),
+  /**
+   * SL121 (00.87.00): the effective session policy is a {@code NoopSessionPolicy} - passed to
+   * {@code .sessions(s -> s.policy(...))}, set on the resolver or registered through
+   * {@code META-INF/services}; sessions never expire.
+   */
+  SESSIONS_NOOP_POLICY("sessions/noop-policy", GateClass.BROKEN),
   /** SB28: a custom policy that inherits the default {@code evaluate(SessionMetadata)}. */
   SESSIONS_POLICY_WITHOUT_EVALUATE("sessions/policy-without-evaluate", GateClass.BROKEN),
   /** A security version store without a subject id resolver. */

@@ -78,7 +78,9 @@ class FindingCodeGateTableTest {
     row(FindingCode.AMBIGUOUS_AUTHORIZATION_SERVICE, "ambiguous-authorization-service", "EEEE");
     row(FindingCode.MISSING_AUTHENTICATION_SERVICE, "missing-authentication-service", "EEEE");
     row(FindingCode.MISSING_AUTHORIZATION_SERVICE, "missing-authorization-service", "EEEE");
-    row(FindingCode.AUTHORIZATION_ALLOW_BY_OMISSION, "authorization/allow-by-omission", "--WE");
+    // SL120: reported in every mode, WARNING without .mode(...)
+    row(FindingCode.AUTHORIZATION_ALLOW_BY_OMISSION, "authorization/allow-by-omission", "WIWE");
+    row(FindingCode.BOOTSTRAP_MODE_DEFAULTED, "bootstrap/mode-defaulted", "WWWW");
     row(FindingCode.PROPAGATION_CREDENTIAL_STORE_AMBIGUOUS,
         "propagation/credential-store-ambiguous", "WWWE");
     row(FindingCode.JWT_EXPECTATIONS_IGNORED_WITH_VALIDATOR,
@@ -88,28 +90,30 @@ class FindingCodeGateTableTest {
     row(FindingCode.JWT_CUSTOM_PROFILE_NEEDS_ALLOW_LIST, "jwt/custom-profile-needs-allow-list",
         "EEEE");
     row(FindingCode.JWT_NO_ALGORITHM_ALLOW_LIST, "jwt/no-algorithm-allow-list", "EEEE");
-    row(FindingCode.JWKS_URI_NOT_HTTPS, "jwks/uri-not-https", "EEEE", "IIEE");
+    row(FindingCode.JWKS_URI_NOT_HTTPS, "jwks/uri-not-https", "EEEE", "EIEE");
     row(FindingCode.JWT_ISSUER_MISSING, "jwt/issuer-missing", "IIII");
     row(FindingCode.CLAIMS_AUDIENCE_EMPTY, "claims/audience-empty", "IIII");
     row(FindingCode.JWT_FACTORY_MISSING, "jwt/factory-missing", "EEEE");
     row(FindingCode.OAUTH2_RECORDED_NOT_WIRED, "dx/oauth2-recorded-not-wired", "WWWE");
     row(FindingCode.OAUTH2_MISSING_CLIENT_ID, "oauth2/missing-client-id", "EEEE");
     row(FindingCode.OAUTH2_MISSING_TOKEN_ENDPOINT, "oauth2/missing-token-endpoint", "EEEE");
-    row(FindingCode.OAUTH2_ENDPOINT_NOT_HTTPS, "oauth2/endpoint-not-https", "EEEE", "IIEE");
+    row(FindingCode.OAUTH2_ENDPOINT_NOT_HTTPS, "oauth2/endpoint-not-https", "EEEE", "EIEE");
     row(FindingCode.OAUTH2_REDIRECT_URI_NOT_HTTPS, "oauth2/redirect-uri-not-https", "EEEE");
     row(FindingCode.OAUTH2_SCOPE_EMPTY, "oauth2/scope-empty", "IIII");
     row(FindingCode.OAUTH2_PUBLIC_CLIENT_WITHOUT_PKCE, "oauth2/public-client-without-pkce",
-        "IIEE");
+        "EIEE");
     row(FindingCode.OIDC_RECORDED_NOT_WIRED, "dx/oidc-recorded-not-wired", "WWWE");
     row(FindingCode.OIDC_MISSING_ISSUER, "oidc/missing-issuer", "EEEE");
     row(FindingCode.OIDC_MISSING_CLIENT_ID, "oidc/missing-client-id", "EEEE");
-    row(FindingCode.OIDC_ISSUER_NOT_HTTPS, "oidc/issuer-not-https", "EEEE", "IIEE");
+    row(FindingCode.OIDC_ISSUER_NOT_HTTPS, "oidc/issuer-not-https", "EEEE", "EIEE");
     row(FindingCode.OIDC_SCOPE_WITHOUT_OPENID, "oidc/scope-without-openid", "EEEE");
     row(FindingCode.OIDC_REDIRECT_URI_NOT_HTTPS, "oidc/redirect-uri-not-https", "EEEE");
     row(FindingCode.OIDC_LOGOUT_WITHOUT_POST_LOGOUT_REDIRECT_URI,
         "oidc/logout-without-post-logout-redirect-uri", "EEEE");
-    row(FindingCode.OIDC_NONCE_DISABLED, "oidc/nonce-disabled", "IIEE");
+    row(FindingCode.OIDC_NONCE_DISABLED, "oidc/nonce-disabled", "EIEE");
     row(FindingCode.AUDIT_NOOP_FALLBACK, "audit/noop-fallback", "WWWE");
+    // SL121
+    row(FindingCode.AUDIT_NOOP_SERVICE, "audit/noop-service", "WWEE");
     row(FindingCode.AUDIT_MISSING_SERVICE, "audit/missing-service", "EEEE");
     row(FindingCode.AUDIT_CONFLICTING_DIRECT_SERVICE, "audit/conflicting-direct-service", "EEEE");
     row(FindingCode.AUDIT_STORE_BACKED_WITHOUT_STORE, "audit/store-backed-without-store", "EEEE");
@@ -123,6 +127,8 @@ class FindingCodeGateTableTest {
     row(FindingCode.SESSIONS_INVALID_TIMEOUT, "sessions/invalid-timeout", "EEEE");
     row(FindingCode.SESSIONS_MISSING_STORE, "sessions/missing-store", "EEEE");
     row(FindingCode.SESSIONS_NO_TIMEOUT_POLICY, "sessions/no-timeout-policy", "IIII");
+    // SL121
+    row(FindingCode.SESSIONS_NOOP_POLICY, "sessions/noop-policy", "WWEE");
     row(FindingCode.SESSIONS_POLICY_WITHOUT_EVALUATE, "sessions/policy-without-evaluate", "WWEE");
     row(FindingCode.SECURITY_VERSION_WITHOUT_SUBJECT_ID_RESOLVER,
         "security-version-without-subject-id-resolver", "EEEE");

@@ -107,11 +107,17 @@ class StarterProfileDefaultsTest {
   void strict_setsDenyByDefault() {
     startService(SignInView.class, HomeView.class);
 
-    List<String> withProfile = findings(b -> b, VaadinJCustosStarter.strictDefaults());
+    JCustosBootstrapException refused = assertThrows(JCustosBootstrapException.class,
+        () -> bootstrap(VaadinJCustosStarter.strictDefaults()).install(),
+        "this minimal setup (no audit, no logout) does not pass STRICT");
+    List<String> withProfile = refused.warnings().stream()
+        .map(JCustosBootstrapWarning::code).toList();
 
     assertFalse(withProfile.contains(ALLOW_BY_OMISSION), withProfile.toString());
-    assertTrue(JCustosServiceResolver.isDenyByDefault());
-    assertEquals(Optional.of("r8-profile/sign-in"), JCustosServiceResolver.findLoginRouteName());
+    // SL119: the refused start puts back what it found, so the profile's deny-by-default and
+    // login route are visible only through the findings, not in the resolver
+    assertFalse(JCustosServiceResolver.isDenyByDefault());
+    assertTrue(JCustosServiceResolver.findLoginRouteName().isEmpty());
   }
 
   @Test

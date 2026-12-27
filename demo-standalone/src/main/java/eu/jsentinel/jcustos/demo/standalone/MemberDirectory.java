@@ -64,8 +64,12 @@ public class MemberDirectory {
 
   private final Map<String, String> members = new ConcurrentHashMap<>();
 
-  /** Creates an empty member directory. */
-  public MemberDirectory() {
+  /**
+   * Creates an empty member directory. {@code protected} (SL118): this class runs every
+   * method without a check, so only the generated {@code MemberDirectorySecured}, whose
+   * constructor is public, is meant to be instantiated.
+   */
+  protected MemberDirectory() {
   }
 
   /**

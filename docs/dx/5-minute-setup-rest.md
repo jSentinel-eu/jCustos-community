@@ -175,6 +175,27 @@ request instant as the last activity. That enforces the absolute lifetime
 before; the idle timeout still needs `resolveSessionMetadata`, because no
 adapter advances the record's `lastActivityAt`.
 
+## Choose a mode (00.87.00, SL120)
+
+Call `.mode(...)` on every bootstrap. Without it the bootstrap runs as
+`COMMUNITY_DEFAULTS` and says so: `bootstrap/mode-defaulted` is a WARNING
+in the report (and in the log), so `healthCheck()` is `DEGRADED` until a
+mode is chosen. `COMMUNITY_DEFAULTS` is not a development mode any more:
+
+| Finding | COMMUNITY_DEFAULTS | DEVELOPMENT | PRODUCTION | STRICT |
+|---|---|---|---|---|
+| `bootstrap/mode-defaulted` (no `.mode(...)`) | WARNING | - | - | - |
+| `authorization/allow-by-omission` (no `.denyByDefault(true)`) | WARNING | INFO | WARNING | ERROR |
+| development-only relaxations behind `-Djcustos.dev=true` (`jwks/uri-not-https`, `oauth2/endpoint-not-https`, `oidc/issuer-not-https` to loopback, PKCE or nonce switched off) | ERROR | INFO | ERROR | ERROR |
+| plain-http security-key origin to a non-loopback host (`webauthn/insecure-origin`) | ERROR | WARNING | ERROR | ERROR |
+
+Until 00.86.00 an application without `.mode(...)` got the development
+severities: allow-by-omission was not reported at all, and the
+development switch turned those relaxations into INFO. A local setup
+that relies on them now calls `.mode(JCustosBootstrapMode.DEVELOPMENT)`
+explicitly; everything else calls `.mode(JCustosBootstrapMode.PRODUCTION)`
+and `.denyByDefault(true)`.
+
 ## STRICT mode
 
 `mode(STRICT)` breaks on the three V00.72-to-V00.73 promotions
@@ -186,7 +207,12 @@ sub-builder validation code (`audit/missing-service`,
 Since 00.84.00 it also refuses to boot without `.denyByDefault(true)`
 (`authorization/allow-by-omission`), without an audit service
 (`audit/noop-fallback`) and without a `LogoutService`
-(`logout/missing-service`). Since 00.85.00 it also refuses an audit trail
+(`logout/missing-service`). Since 00.87.00 (SL121) it also refuses the
+explicit no-ops: `.audit(a -> a.securityAuditService(NoopJCustosAuditService.INSTANCE))`
+(`audit/noop-service`) and a `NoopSessionPolicy` in force - from
+`.sessions(s -> s.policy(...))`, the resolver or `META-INF/services`
+(`sessions/noop-policy`); both are an ERROR in PRODUCTION and a WARNING
+in DEVELOPMENT. Since 00.85.00 it also refuses an audit trail
 that writes nothing: `.audit(a -> a.logging())` while INFO is disabled for
 the logger `eu.jsentinel.jcustos.audit` and no `.storeBacked(...)` is set
 (`audit/logging-sink-disabled`, a WARNING in the other modes). Keep INFO on
@@ -208,31 +234,62 @@ application created before `install()`, and what an extension publishes on its
 own. The values are visible while `install()` runs, so do not accept requests
 before it has returned.
 
-## Programmatic health (V00.74.10)
+## Programmatic health (V00.74.10, split in 00.87.00)
 
-For a minimal `/health` REST handler, use the V00.74.10 tooling methods
-on the `runtime` returned by `install()` — no JSON library on the
-classpath required, the encoder is internal:
+Health needs two endpoints. The full bootstrap report of `runtime.toJson()`
+names the implementation class of every security service and every
+bootstrap finding - including the protections that are switched off, such
+as `bruteforce/noop-policy` ("login throttling is explicitly disabled") or
+`authorization/allow-by-omission`. Served to anyone, it tells an attacker
+where the installation is weak (SL123, CWE-497). So the public probe of a
+load balancer writes only the status, and the report sits behind a
+permission check. No JSON library is needed on the classpath; the encoder
+is internal:
 
 ```java
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.dependencies.core.net.MediaType;
 
+/** GET /health - for the load balancer; {"status":"HEALTHY"} and nothing else. */
+@PublicRoute
 public final class HealthHandler implements RestHandler {
   private final JCustosRuntime runtime;
   public HealthHandler(JCustosRuntime runtime) {
     this.runtime = runtime;
   }
   @Override public void handle(RestRequest req, RestResponse resp) {
-    var health = runtime.healthCheck();
-    resp.setStatusCode(health.hasErrors()
+    resp.status(runtime.healthCheck().hasErrors()
         ? HttpStatus.SERVICE_UNAVAILABLE
         : HttpStatus.OK);
-    resp.setContentType(MediaType.APPLICATION_JSON);
-    resp.write(runtime.toJson());
+    resp.header("Content-Type", MediaType.APPLICATION_JSON.withCharsetUtf8());
+    resp.body(runtime.toStatusJson());
+  }
+}
+
+/** GET /health/details - for operators only. */
+@RequiresPermission("ops:health")
+public final class HealthDetailsHandler implements RestHandler {
+  private final JCustosRuntime runtime;
+  public HealthDetailsHandler(JCustosRuntime runtime) {
+    this.runtime = runtime;
+  }
+  @Override public void handle(RestRequest req, RestResponse resp) {
+    resp.status(HttpStatus.OK);
+    resp.header("Content-Type", MediaType.APPLICATION_JSON.withCharsetUtf8());
+    resp.body(runtime.toJson());
   }
 }
 ```
+
+Route both through the `RestAuthorizationFilter`, for example
+`filter.authorizeAndHandle(req, resp, details, HealthDetailsHandler.class)`.
+The annotation protects the details handler with and without
+`.denyByDefault(true)`: an anonymous caller gets 401, a caller without
+`ops:health` 403. `toStatusJson()` (and `toStatusMap()`, since 00.87.00)
+carries the single key `status` with `HEALTHY`, `DEGRADED` or `FAILED` -
+no class name, no finding code or message, no service count and no mode.
+`toMap()`, `toJson()`, `log()` and the `findings()` of `healthCheck()` are
+for operators only.
 
 The status is a snapshot of the bootstrap: `healthCheck()` classifies the
 findings collected at `install()` and checks nothing again on later
@@ -244,8 +301,10 @@ only after the next start; the enterprise monitoring module's
 `runtime.summary()` is the single-line companion for boot banners;
 `runtime.toMap()` returns the same data as `toJson()` but as an
 unmodifiable, insertion-ordered `Map<String, Object>` so you can route
-through any serialiser already on your classpath. All four methods
-are marked `@ExperimentalJCustosApi` until V00.76.
+through any serialiser already on your classpath - behind the same
+permission check. All four methods are marked `@ExperimentalJCustosApi`
+until V00.76; `toStatusMap()` and `toStatusJson()` are experimental since
+00.87.00.
 
 ## Persistence pair (V00.74.20)
 

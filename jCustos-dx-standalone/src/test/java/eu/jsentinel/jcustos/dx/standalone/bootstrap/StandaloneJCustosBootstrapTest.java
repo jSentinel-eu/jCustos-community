@@ -127,6 +127,10 @@ class StandaloneJCustosBootstrapTest {
   void warningsEmptyOnHappyPath() {
     try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDirectory)) {
       JCustosRuntime runtime = StandaloneSecurity.bootstrap()
+          // SL120: without .mode(...) the bootstrap reports bootstrap/mode-defaulted, and
+          // allow-by-omission is reported in every mode
+          .mode(JCustosBootstrapMode.PRODUCTION)
+          .denyByDefault(true)
           .authentication(FakeAuthenticationService.forType(String.class))
           .authorization(new FakeAuthorizationService<String>())
           .audit(a -> a.logging()) // JS-SEC-080: without an audit trail the bootstrap now reports audit/noop-fallback

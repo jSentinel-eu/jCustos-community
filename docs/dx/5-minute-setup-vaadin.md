@@ -1195,6 +1195,22 @@ because a key such as a tightened `step-up-max-age` would otherwise have no effe
 Build the `WebAuthnConfiguration` from `WebAuthnConfigurationKeys.rpId()` / `origins()` and the
 policy through `applyTo(policy)` to let the keys take effect.
 
+### A refused start (00.87.00, SL119, SL121)
+
+When `install()` throws - the `STRICT` gate or a refusing
+`JCustosBootstrapExtension` - the bootstrap puts back the services and
+flags of `JCustosServiceResolver` and the Vaadin holders it found
+(`SessionManagementContext`, the session store of
+`VaadinSessionRevocation`, the route hints of `VaadinRouteContext`, the
+store of `VaadinAuthenticationAssurance`); a refused second start leaves
+the first installation in force. The session-destroy listener a start has
+registered is not removed. `STRICT` also refuses the explicit no-ops
+`audit/noop-service` (a `NoopJCustosAuditService` passed to
+`.securityAuditService(...)`) and `sessions/noop-policy` (a
+`NoopSessionPolicy` in force, from `.sessions(s -> s.policy(...))`, the
+resolver or `META-INF/services`); PRODUCTION reports both as ERROR,
+DEVELOPMENT as WARNING.
+
 ## 4. Guard a route
 
 ```java
@@ -1293,8 +1309,18 @@ runtime.toJson();
 
 `healthCheck()` classifies any `ERROR` finding as `FAILED`, any
 `WARNING` (without errors) as `DEGRADED`, and `INFO`-only or empty as
-`HEALTHY` — `INFO` findings intentionally do not degrade. The
-`toJson()` encoder is jCustos's own — Maven Enforcer on
+`HEALTHY` — `INFO` findings intentionally do not degrade.
+
+The report of `toJson()`, `toMap()` and `healthCheck().findings()` names
+the security services and every bootstrap finding, including the
+protections that are switched off (SL123, CWE-497). Show it only in a view
+behind a permission, as the `HealthView` of `demo-jcustos-vaadin-hardening`
+does with `@RequiresPermission`. A probe that anyone may call - a servlet
+or a `@PublicRoute` view for the load balancer - writes
+`runtime.toStatusJson()` (`{"status":"HEALTHY"}`, since 00.87.00) and
+nothing else.
+
+The `toJson()` encoder is jCustos's own — Maven Enforcer on
 `jCustos-dx` blocks Jackson, Gson and `org.json` on compile/runtime
 scope so consumer projects do not inherit a JSON library through the
 DX classpath. All four methods are marked

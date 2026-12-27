@@ -56,6 +56,7 @@ import javax.lang.model.type.ExecutableType;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
 import javax.lang.model.util.ElementFilter;
+import javax.lang.model.util.Elements;
 import javax.tools.Diagnostic;
 import javax.tools.FileObject;
 import javax.tools.JavaFileObject;
@@ -70,6 +71,7 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -252,6 +254,17 @@ import java.util.stream.Stream;
  * not use {@code @Delegate} on a {@code @Secured} class - write the delegating methods out, or
  * protect an interface through {@code SecuredProxy.wrap(...)}.
  *
+ * <p><strong>SL118 (CWE-862).</strong> The protection lives in the generated wrapper
+ * only: the {@code @Secured} class itself runs its restricted methods for every caller, and
+ * {@code @Secured} is source-retained, so nothing at run time tells the two apart. Since
+ * 00.87.00 a public constructor of a concrete {@code @Secured} class - declared, or the implicit
+ * default constructor of a public class - is reported as
+ * {@code processing/source-class-instantiable}: a warning by default, an error with the
+ * processor option {@code -Ajcustos.secured.strictConstruction=true}. Declare the constructors
+ * {@code protected}; a {@code protected} constructor of the source class becomes a
+ * {@code public} constructor of the wrapper, so the wrapper stays instantiable from any
+ * package.
+ *
  * <p>The generated class carries
  * {@code @GeneratedByProxyBuilder(...)} and
  * {@code @DelegatesTo(...)} from the {@code proxybuilder-annotations}
@@ -290,6 +303,10 @@ public final class SecuredAnnotationProcessor
   private static final String DIAG_METHOD_ADDED_AFTER_WRAPPER =
       "processing/method-added-after-wrapper";
   private static final String DIAG_METHOD_NOT_WRAPPED = "processing/method-not-wrapped";
+  // SL118 (CWE-862): a @Secured class that any caller can instantiate directly, bypassing the
+  // generated wrapper, and the processor option that turns this warning into an error.
+  static final String DIAG_SOURCE_CLASS_INSTANTIABLE = "processing/source-class-instantiable";
+  static final String OPTION_STRICT_CONSTRUCTION = "jcustos.secured.strictConstruction";
   private static final String GENERATED_MARKER =
       "com.svenruppert.proxybuilder.annotations.GeneratedByProxyBuilder";
   private static final String GENERATED_MARKER_PROCESSOR = "processor";
@@ -375,6 +392,33 @@ public final class SecuredAnnotationProcessor
   }
 
   /**
+   * The options of the base processor plus {@value #OPTION_STRICT_CONSTRUCTION} (SL118, since
+   * 00.87.00). {@code @SupportedOptions} is not inherited, so the option is added here.
+   */
+  @Override
+  public Set<String> getSupportedOptions() {
+    Set<String> options = new TreeSet<>(super.getSupportedOptions());
+    options.add(OPTION_STRICT_CONSTRUCTION);
+    return Set.copyOf(options);
+  }
+
+  /**
+   * SL118 (CWE-862): a {@code protected} constructor of the {@code @Secured} class becomes a
+   * {@code public} constructor of the wrapper, so the recommended pattern - only the wrapper
+   * can be instantiated from outside the package - keeps the wrapper usable everywhere. Every
+   * other modifier is taken over as the base processor takes it over.
+   */
+  @Override
+  protected Set<Modifier> filterConstructorModifiers(Set<Modifier> modifiers) {
+    Set<Modifier> filtered = EnumSet.noneOf(Modifier.class);
+    filtered.addAll(super.filterConstructorModifiers(modifiers));
+    if (filtered.remove(Modifier.PROTECTED)) {
+      filtered.add(Modifier.PUBLIC);
+    }
+    return filtered;
+  }
+
+  /**
    * Generates the wrappers of this round, then (SC021) checks every wrapper written so far
    * against the current members of its source class - in every round, and in the last one
    * before the wrapper index is written, because another annotation processor such as Lombok
@@ -406,6 +450,43 @@ public final class SecuredAnnotationProcessor
     verifyAtMostOneSecurityAnnotation(typeElement);
     // BL02 (V00.81): an empty constraint must fail the build, not the request.
     verifyNoEmptySecurityAnnotation(typeElement);
+    // SL118 (CWE-862): the source class itself runs every method without a check.
+    verifySourceClassNotInstantiable(typeElement);
+  }
+
+  /**
+   * SL118 (CWE-862): the protection of a {@code @Secured} class lives only in its generated
+   * wrapper; the source class runs its restricted methods without any check, and nothing at
+   * run time tells the two apart ({@code @Secured} is source-retained). A public constructor of
+   * a concrete {@code @Secured} class - declared, or the implicit default constructor of a
+   * public class - lets any code, a DI container or {@code ServiceLoader} instantiate the
+   * unguarded class. Each one is reported as {@code processing/source-class-instantiable}: a
+   * warning by default, an error with {@code -Ajcustos.secured.strictConstruction=true}.
+   */
+  private void verifySourceClassNotInstantiable(TypeElement securedType) {
+    if (securedType.getModifiers().contains(Modifier.ABSTRACT)) {
+      return;
+    }
+    Diagnostic.Kind kind = Boolean.parseBoolean(
+        processingEnv.getOptions().get(OPTION_STRICT_CONSTRUCTION))
+        ? Diagnostic.Kind.ERROR
+        : Diagnostic.Kind.WARNING;
+    for (ExecutableElement constructor
+        : ElementFilter.constructorsIn(securedType.getEnclosedElements())) {
+      if (!constructor.getModifiers().contains(Modifier.PUBLIC)) {
+        continue;
+      }
+      boolean implicit = processingEnv.getElementUtils().getOrigin(constructor)
+          == Elements.Origin.MANDATED;
+      messager.printMessage(kind,
+          DIAG_SOURCE_CLASS_INSTANTIABLE + ": " + securedType.getSimpleName() + " has a public "
+              + (implicit ? "implicit default constructor" : "constructor")
+              + ", so it can be instantiated without its generated wrapper and its restricted "
+              + "methods then run without any check. Declare the constructors of the @Secured "
+              + "class protected - the wrapper's constructors stay public - and instantiate "
+              + "only the generated wrapper.",
+          implicit ? securedType : constructor);
+    }
   }
 
   @Override

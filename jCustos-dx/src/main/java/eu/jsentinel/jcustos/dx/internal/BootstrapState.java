@@ -121,8 +121,22 @@ public final class BootstrapState {
   public void mode(JCustosBootstrapMode mode) {
     if (mode != null) {
       this.mode = mode;
+      this.modeExplicit = true;
     }
   }
+
+  /**
+   * SL120 (00.87.00): whether {@code mode(...)} was called with a value, as opposed to the
+   * default {@link JCustosBootstrapMode#COMMUNITY_DEFAULTS} being in force.
+   *
+   * @return {@code true} once a non-null mode was set
+   */
+  public boolean modeExplicit() {
+    return modeExplicit;
+  }
+
+  /** SL120: {@code false} until {@code mode(...)} was called with a non-null value. */
+  private boolean modeExplicit;
 
   /** JS-SEC-085: {@code null} until {@code denyByDefault(boolean)} was called. */
   private Boolean denyByDefault;

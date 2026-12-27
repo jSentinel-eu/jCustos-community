@@ -22,9 +22,15 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Structured health classification of a {@link JCustosRuntime} snapshot —
- * the canonical {@code /health}-endpoint body type. Pure function of the
- * runtime warnings list, plus a wall-clock {@code inspectedAt} stamp.
+ * Structured health classification of a {@link JCustosRuntime} snapshot.
+ * Pure function of the runtime warnings list, plus a wall-clock
+ * {@code inspectedAt} stamp.
+ * <p>
+ * <strong>For operators only (SL123, CWE-497, CWE-200).</strong> The {@link #findings()}
+ * carry the code and message of every bootstrap finding, among them the protections that are
+ * switched off. {@link #overall()} may decide the HTTP status of a public probe; the findings
+ * are served only behind a permission check. The body of a public probe is
+ * {@link JCustosRuntime#toStatusJson()}.
  * <p>
  * Severity → overall classification:
  * <ul>

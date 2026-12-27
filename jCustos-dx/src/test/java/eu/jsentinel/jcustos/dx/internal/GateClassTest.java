@@ -17,6 +17,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -35,17 +36,21 @@ class GateClassTest {
    * Columns: COMMUNITY_DEFAULTS, DEVELOPMENT, PRODUCTION, STRICT. E = ERROR, W = WARNING,
    * I = INFO, - = no finding.
    */
-  static final Map<GateClass, String> EXPECTED = new EnumMap<>(Map.of(
-      GateClass.FATAL, "EEEE",
-      GateClass.BROKEN, "WWEE",
-      GateClass.DEVELOPMENT_ONLY, "IIEE",
-      GateClass.UNSAFE, "WWWE",
-      GateClass.NOT_DURABLE, "IIWE",
-      GateClass.PRODUCTION_RISK, "--WE",
-      GateClass.PRODUCTION_ADVISORY, "--WW",
-      GateClass.PRODUCTION_NOTICE, "IIWW",
-      GateClass.ADVISORY, "WWWW",
-      GateClass.NOTE, "IIII"));
+  static final Map<GateClass, String> EXPECTED = new EnumMap<>(Map.ofEntries(
+      Map.entry(GateClass.FATAL, "EEEE"),
+      Map.entry(GateClass.BROKEN, "WWEE"),
+      // SL120: COMMUNITY_DEFAULTS no longer honours the development switch
+      Map.entry(GateClass.DEVELOPMENT_ONLY, "EIEE"),
+      Map.entry(GateClass.INSECURE_TRANSPORT, "EWEE"),
+      Map.entry(GateClass.UNSAFE, "WWWE"),
+      Map.entry(GateClass.NOT_DURABLE, "IIWE"),
+      Map.entry(GateClass.PRODUCTION_RISK, "--WE"),
+      // SL120: a secure default switched off is reported in every mode
+      Map.entry(GateClass.SECURE_DEFAULT_OFF, "WIWE"),
+      Map.entry(GateClass.PRODUCTION_ADVISORY, "--WW"),
+      Map.entry(GateClass.PRODUCTION_NOTICE, "IIWW"),
+      Map.entry(GateClass.ADVISORY, "WWWW"),
+      Map.entry(GateClass.NOTE, "IIII")));
 
   static Optional<Severity> expected(String row, JCustosBootstrapMode mode) {
     return switch (row.charAt(mode.ordinal())) {
@@ -104,5 +109,22 @@ class GateClassTest {
         JCustosBootstrapMode.STRICT, "test/code", null, "fix"));
     assertThrows(NullPointerException.class, () -> GateClass.NOTE.warningIn(
         JCustosBootstrapMode.STRICT, "test/code", "message", null));
+  }
+
+  @Test
+  @DisplayName("SL120: COMMUNITY_DEFAULTS is never more lenient than PRODUCTION for a secure default switched off")
+  void communityDefaultsIsNotMoreLenientForSecureDefaults() {
+    for (GateClass gate : List.of(GateClass.DEVELOPMENT_ONLY, GateClass.INSECURE_TRANSPORT,
+        GateClass.SECURE_DEFAULT_OFF)) {
+      Optional<Severity> production = gate.severityIn(JCustosBootstrapMode.PRODUCTION);
+      Optional<Severity> defaults = gate.severityIn(JCustosBootstrapMode.COMMUNITY_DEFAULTS);
+      assertTrue(defaults.isPresent(), gate + ": reported without .mode(...)");
+      assertEquals(production, defaults, gate + ": COMMUNITY_DEFAULTS answers like PRODUCTION");
+    }
+    assertTrue(GateClass.INSECURE_TRANSPORT.severityIn(JCustosBootstrapMode.DEVELOPMENT)
+            .orElseThrow().ordinal()
+            >= GateClass.DEVELOPMENT_ONLY.severityIn(JCustosBootstrapMode.DEVELOPMENT)
+            .orElseThrow().ordinal(),
+        "plain transport without the switch is never milder than with it");
   }
 }

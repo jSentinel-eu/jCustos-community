@@ -174,7 +174,8 @@ public final class SecurityKeyChecks {
     if (!EndpointSecurity.isHttpsEndpoint(uri)) {
       boolean acceptedForDevelopment = acceptedForDevelopment(uri);
       findings.add(new Finding(INSECURE_ORIGIN,
-          acceptedForDevelopment ? GateClass.DEVELOPMENT_ONLY : GateClass.BROKEN,
+          // SL120: never milder than the same origin with the development switch
+          acceptedForDevelopment ? GateClass.DEVELOPMENT_ONLY : GateClass.INSECURE_TRANSPORT,
           acceptedForDevelopment
               ? "The origin '" + origin + "' is plain HTTP to a loopback host, accepted only with -D"
                   + EndpointSecurity.DEV_MODE_PROPERTY + "=true."

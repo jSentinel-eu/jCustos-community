@@ -91,6 +91,19 @@ import static java.lang.annotation.ElementType.TYPE;
  *       {@code processing/method-not-wrapped}. Put {@code lombok} before
  *       {@code jCustos-processor} in {@code <annotationProcessorPaths>}, and
  *       write delegating methods out instead of using {@code @Delegate}.</li>
+ *   <li>SL118 (since 00.87.00, CWE-862): the wrapper guards only callers that
+ *       instantiate {@code <Type>Secured}. A public constructor of the
+ *       annotated class - declared, or the implicit default constructor -
+ *       lets any caller create the unguarded class directly and raises the
+ *       warning {@code processing/source-class-instantiable}; with the
+ *       processor option {@code -Ajcustos.secured.strictConstruction=true}
+ *       it is a compile error. Declare the constructors {@code protected}:
+ *       the generated wrapper keeps public constructors regardless. For the
+ *       same reason {@code jCustos-autoservice-processor} refuses
+ *       {@code @JCustosAutoService} on an annotated class
+ *       ({@code autoservice/secured-source-registered}), since
+ *       {@code ServiceLoader} would instantiate the unguarded class; register
+ *       {@code <Type>Secured} by hand instead.</li>
  * </ul>
  */
 @Retention(RetentionPolicy.SOURCE)

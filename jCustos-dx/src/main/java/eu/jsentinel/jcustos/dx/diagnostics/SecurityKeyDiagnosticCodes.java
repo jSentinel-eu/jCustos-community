@@ -20,27 +20,35 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
  * <p>Severity by mode - {@code STRICT} refuses to start on every {@code ERROR}:</p>
  * <table>
  *   <caption>Severity of the security-key findings</caption>
- *   <tr><th>Code</th><th>STRICT</th><th>PRODUCTION</th><th>DEVELOPMENT, COMMUNITY_DEFAULTS</th></tr>
+ *   <tr><th>Code</th><th>STRICT</th><th>PRODUCTION</th><th>COMMUNITY_DEFAULTS</th>
+ *       <th>DEVELOPMENT</th></tr>
  *   <tr><td>{@value #RP_ID_ORIGIN_MISMATCH}, {@value #INVALID_ORIGIN},
  *       {@value #INVALID_RP_ID}, {@value #POLICY_CONFLICT} (and {@code totp/policy-conflict}),
  *       {@value #ATTESTED_HARDWARE_WITHOUT_TRUST_ANCHOR}</td>
- *       <td>ERROR</td><td>ERROR</td><td>WARNING</td></tr>
+ *       <td>ERROR</td><td>ERROR</td><td>WARNING</td><td>WARNING</td></tr>
  *   <tr><td>{@value #INSECURE_ORIGIN} - plain HTTP other than to a loopback host with
- *       {@code -Djcustos.dev=true}</td><td>ERROR</td><td>ERROR</td><td>WARNING</td></tr>
+ *       {@code -Djcustos.dev=true}</td><td>ERROR</td><td>ERROR</td><td>ERROR</td>
+ *       <td>WARNING</td></tr>
  *   <tr><td>{@value #INSECURE_ORIGIN} - plain HTTP to a loopback host with
- *       {@code -Djcustos.dev=true}</td><td>ERROR</td><td>ERROR</td><td>INFO</td></tr>
+ *       {@code -Djcustos.dev=true}</td><td>ERROR</td><td>ERROR</td><td>ERROR</td>
+ *       <td>INFO</td></tr>
  *   <tr><td>{@value #SIGN_IN_GATE_ALLOW_ALL}, {@value #REQUIRED_ROLE_WITHOUT_ALLOWLIST},
  *       {@value #NO_VERSION_STORE}, {@value #CONFIG_KEY_INVALID},
  *       {@value #CONFIG_KEYS_IGNORED}</td>
- *       <td>ERROR</td><td>WARNING</td><td>WARNING</td></tr>
- *   <tr><td>{@value #IN_MEMORY_STORE}</td><td>ERROR</td><td>WARNING</td><td>INFO</td></tr>
+ *       <td>ERROR</td><td>WARNING</td><td>WARNING</td><td>WARNING</td></tr>
+ *   <tr><td>{@value #IN_MEMORY_STORE}</td><td>ERROR</td><td>WARNING</td><td>INFO</td>
+ *       <td>INFO</td></tr>
  *   <tr><td>{@value #MDS_STALE}, {@value #REQUIRING_ROLE_IMPLIED},
  *       {@value #WITHHOLDING_WITHOUT_ASSURANCE}, {@value #ASSURANCE_CLEANUP_NOT_INSTALLED}
  *       (INFO until RF02)</td>
- *       <td>WARNING</td><td>WARNING</td><td>WARNING</td></tr>
+ *       <td>WARNING</td><td>WARNING</td><td>WARNING</td><td>WARNING</td></tr>
  *   <tr><td>{@value #REQUIRING_ROLE_WITHOUT_NOTIFICATION_SENDER}</td>
- *       <td>INFO</td><td>INFO</td><td>INFO</td></tr>
+ *       <td>INFO</td><td>INFO</td><td>INFO</td><td>INFO</td></tr>
  * </table>
+ *
+ * <p>SL120 (since 00.87.00): a bootstrap without {@code .mode(...)} runs as
+ * {@code COMMUNITY_DEFAULTS}, which no longer honours the development switch -
+ * {@value #INSECURE_ORIGIN} is an ERROR there, as in {@code PRODUCTION}.</p>
  *
  * <p>{@value #CONFIG_KEYS_IGNORED} refuses {@code STRICT} like the other inert configuration
  * ({@code dx/*-recorded-not-wired}, JS-SEC-055): a step-up age or an RP ID set by the operator

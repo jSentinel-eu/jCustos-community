@@ -11,6 +11,7 @@
 package eu.jsentinel.jcustos.dx.internal;
 
 import com.svenruppert.functional.result.Result;
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.AuditSink;
@@ -68,6 +69,7 @@ import eu.jsentinel.jcustos.policy.spi.PolicyRegistry;
 import eu.jsentinel.jcustos.policy.spi.ResourceResolver;
 import eu.jsentinel.jcustos.policy.spi.ResourceResolverRegistry;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
+import eu.jsentinel.jcustos.session.NoopSessionPolicy;
 import eu.jsentinel.jcustos.session.SessionPolicies;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionStore;
@@ -390,6 +392,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   protected final void applyCommonConfiguration(AdapterKind adapter,
       List<RegisteredJCustosService> services,
       List<JCustosBootstrapWarning> warnings) {
+    // SL120 (CWE-1188): a bootstrap that never chose a mode is told so, first
+    reportDefaultedMode(warnings);
     // JS-SEC-085: first, so the adapters' deny-by-default cross-checks see the flag
     applyDenyByDefaultConfiguration(services, warnings);
     // direct-set services from CommonJCustosBootstrap
@@ -397,6 +401,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     applyDirectServiceConfiguration(services, warnings);
     applyAuditConfiguration(services, warnings);
     applySessionConfiguration(adapter, services, warnings);
+    // SL121 (CWE-613): after the sessions, so a .policy(...) of the builder is in force
+    reportDisabledSessionLifetime(adapter, warnings);
     // JS-SEC-166, JS-SEC-062: after the sessions, so the store-backed session model is known
     reportLoginThrottleScope(adapter, warnings);
     applyRoleConfiguration(services, warnings);
@@ -414,6 +420,28 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     if (reportAmbiguousRegistrations(warnings)) {
       throw new JCustosBootstrapException(warnings);
     }
+  }
+
+  /**
+   * SL120 (CWE-1188): a bootstrap that never calls {@code .mode(...)} runs as
+   * {@link JCustosBootstrapMode#COMMUNITY_DEFAULTS}. That is reported as the WARNING
+   * {@code bootstrap/mode-defaulted} and logged once per start at WARN, so the choice that was
+   * never made is visible in {@link JCustosRuntime#warnings()}, the health check and the log.
+   * Until 00.87.00 nothing told the application that the mode had been defaulted.
+   *
+   * @param warnings findings, appended to
+   */
+  private void reportDefaultedMode(List<JCustosBootstrapWarning> warnings) {
+    if (state.modeExplicit()) {
+      return;
+    }
+    String message = "No bootstrap mode was chosen: .mode(...) was not called, so the bootstrap "
+        + "runs as COMMUNITY_DEFAULTS.";
+    String fix = "Call .mode(JCustosBootstrapMode.PRODUCTION) or "
+        + ".mode(JCustosBootstrapMode.DEVELOPMENT).";
+    report(warnings, FindingCode.BOOTSTRAP_MODE_DEFAULTED, message, fix);
+    HasLogger.staticLogger().warn("{}: {} {}", FindingCode.BOOTSTRAP_MODE_DEFAULTED.code(),
+        message, fix);
   }
 
   /**
@@ -696,8 +724,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // R11 (V00.76.10): a non-https JWKS URI fetches the entire JWT trust root over
     // cleartext, where a MITM can substitute its own JWKS and forge tokens that pass the
     // allow-list + family + signature checks against the attacker's key. That must not be a
-    // mere warning in PRODUCTION — it is an ERROR there too (was WARNING). Only the local dev
-    // modes (DEVELOPMENT / COMMUNITY_DEFAULTS) keep it at INFO for a local IdP - and since ER31
+    // mere warning in PRODUCTION — it is an ERROR there too (was WARNING). Only DEVELOPMENT
+    // keeps it at INFO for a local IdP (since SL120 no longer COMMUNITY_DEFAULTS) - and since ER31
     // (JS-SEC-098) only where the JWKS client accepts the URI: plain http to a loopback host
     // with -Djcustos.dev=true. Everything else is an ERROR here rather than an exception out of
     // the validator factory. RF28: the decision is EndpointSecurity's, the rule the JWKS client
@@ -1149,7 +1177,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     if (JCustosServiceResolver.isDenyByDefault()) {
       return;
     }
-    // PRODUCTION_RISK: nothing in the development modes
+    // SL120 (CWE-1188): SECURE_DEFAULT_OFF - reported in every mode, INFO only in DEVELOPMENT;
+    // until 00.87.00 a bootstrap without .mode(...) did not learn of it at all
     report(warnings, FindingCode.AUTHORIZATION_ALLOW_BY_OMISSION,
         "Deny-by-default is off: an element without a security annotation is served to everyone.",
         "Call .denyByDefault(true) and mark public entry points with @PublicRoute.");
@@ -1307,6 +1336,16 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     JCustosServiceResolver.setJCustosAuditService(finalService);
     services.add(new RegisteredJCustosService(
         JCustosAuditService.class, finalService.getClass(), source, false));
+    // SL121 (CWE-778): the audit trail switched off through .securityAuditService(...) is the
+    // same gap as no audit service at all (JS-SEC-080), which until 00.87.00 only the path
+    // without .audit(...) reported; the source stays bootstrap-explicit
+    if (finalService instanceof NoopJCustosAuditService) {
+      report(warnings, FindingCode.AUDIT_NOOP_SERVICE,
+          "The audit service passed to .audit(a -> a.securityAuditService(...)) is "
+              + "NoopJCustosAuditService; security events are discarded.",
+          "Configure .audit(a -> a.logging()) or .audit(a -> a.storeBacked(...)), or pass a real "
+              + "JCustosAuditService.");
+    }
 
     applyCredentialEvents(finalService, credentialEvents, services);
   }
@@ -1553,15 +1592,23 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // SB60 (CWE-613): "the secure default applies" is only true where the adapter's request
     // path can evaluate the policy; REST says otherwise for a resolver without session
     // metadata and reports rest/session-lifetime-inert instead.
-    if (storeWithoutLifetime && sessionLifetimeEvaluated(services)) {
+    // SL121 (CWE-1188): and only where the policy in force is the resolver's secure default -
+    // a NoopSessionPolicy set on the resolver or registered through META-INF/services replaces
+    // it, and is reported as sessions/noop-policy instead
+    if (storeWithoutLifetime && sessionLifetimeEvaluated(services)
+        && secureDefaultSessionPolicyInForce()) {
       // JS-SEC-065 (CWE-1188): since 00.84.00 the resolver default is an enforcing
       // TimeoutSessionPolicy (30 min idle / 12 h absolute), so an unconfigured lifetime is no
       // longer a silent no-op and no longer gates STRICT or PRODUCTION; the finding stays as
       // INFO so the implicit choice is visible in the bootstrap report.
+      TimeoutSessionPolicy.Config secureDefault = TimeoutSessionPolicy.Config.defaults();
       report(warnings, FindingCode.SESSIONS_NO_TIMEOUT_POLICY,
           ".storeBacked(...) sessions are configured without .timeout(...) / "
-              + ".absoluteLifetime(...) / .policy(...) — the secure default applies "
-              + "(30 min idle, 12 h absolute, rotation after login).",
+              + ".absoluteLifetime(...) / .policy(...) — the secure default applies ("
+              + secureDefault.idleTimeout().toMinutes() + " min idle, "
+              + secureDefault.absoluteLifetime().toHours() + " h absolute"
+              + (secureDefault.rotateSessionAfterLogin() ? ", rotation after login" : "")
+              + ").",
           "Configure .timeout(Duration) and .absoluteLifetime(Duration) to choose your own "
               + "limits, or supply a custom .policy(...).");
     }
@@ -1571,7 +1618,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // interface's only abstract method. A custom policy written against beforeNavigation
     // alone inherits an evaluate() that answers Active for every session - and, because a
     // custom .policy(...) wins below, it also replaces the secure default. NoopSessionPolicy
-    // is the documented opt-out and is not reported here.
+    // is the documented opt-out and is not reported here, but as sessions/noop-policy (SL121).
     if (session.policy() != null && SessionPolicies.inheritsDefaultEvaluate(session.policy())) {
       report(warnings, FindingCode.SESSIONS_POLICY_WITHOUT_EVALUATE,
           SessionPolicies.inheritedEvaluateMessage(session.policy(), "the Vaadin and REST adapters"),
@@ -1623,6 +1670,58 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       services.add(new RegisteredJCustosService(
           SessionStore.class, session.sessionStore().getClass(),
           ServiceSource.EXPLICIT.value(), false));
+    }
+  }
+
+  /**
+   * SL121 (CWE-613, CWE-1188): the session policy the resolver hands out, or empty when several
+   * are registered through {@code META-INF/services} (reported as
+   * {@code ambiguous-session-policy}).
+   */
+  private static Optional<SessionPolicy<Object>> effectiveSessionPolicy() {
+    return registration(() -> JCustosServiceResolver.<Object>sessionPolicy())
+        .map(Optional::of)
+        .getOrElse(Optional.empty());
+  }
+
+  /**
+   * SL121: whether the policy in force is the resolver's secure default - nothing set, nothing
+   * registered, and no {@link NoopSessionPolicy} cached (which the lookup of a configured policy
+   * hides as well).
+   */
+  private static boolean secureDefaultSessionPolicyInForce() {
+    Optional<SessionPolicy<Object>> effective = effectiveSessionPolicy();
+    return effective.isPresent()
+        && !(effective.get() instanceof NoopSessionPolicy<?>)
+        && registration(() -> JCustosServiceResolver.<Object>findSessionPolicy())
+            .map(Optional::isEmpty).getOrElse(false);
+  }
+
+  /**
+   * SL121 (CWE-613, CWE-1188): the Vaadin and REST adapters evaluate the session lifetime
+   * through the policy the resolver hands out. When that is a {@link NoopSessionPolicy} -
+   * passed to {@code .sessions(s -> s.policy(...))}, set through
+   * {@code JCustosServiceResolver.setSessionPolicy(...)} or registered through
+   * {@code META-INF/services}, with or without {@code .sessions(...)} - sessions never expire.
+   * Reported as {@code sessions/noop-policy}, a WARNING and an ERROR in PRODUCTION and STRICT,
+   * the gate of {@code bruteforce/noop-policy} (JS-SEC-124). Until 00.87.00 such a start passed
+   * STRICT without a finding. The standalone adapter has no session model and is not checked.
+   *
+   * @param adapter  the adapter kind
+   * @param warnings findings, appended to
+   */
+  private void reportDisabledSessionLifetime(AdapterKind adapter,
+                                             List<JCustosBootstrapWarning> warnings) {
+    if (adapter == AdapterKind.STANDALONE) {
+      return;
+    }
+    if (effectiveSessionPolicy().orElse(null) instanceof NoopSessionPolicy<?>) {
+      report(warnings, FindingCode.SESSIONS_NOOP_POLICY,
+          "Session lifetime enforcement is disabled: the SessionPolicy in force is "
+              + "NoopSessionPolicy, so sessions never expire and are not rotated after login.",
+          "Remove the NoopSessionPolicy (from .sessions(s -> s.policy(...)), the resolver or "
+              + "META-INF/services) to get the secure default, or configure "
+              + ".sessions(s -> s.timeout(...).absoluteLifetime(...)).");
     }
   }
 

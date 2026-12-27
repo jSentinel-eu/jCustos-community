@@ -522,7 +522,11 @@ in Surefire:
 
 Since 00.84.00 this includes the JWKS client and the HIBP checker,
 which accepted loopback http without the flag before. Never set it in
-production.
+production. Since 00.87.00 (SL120) the DX bootstrap honours the flag
+only in `.mode(JCustosBootstrapMode.DEVELOPMENT)`: a bootstrap without
+`.mode(...)` runs as `COMMUNITY_DEFAULTS`, reports
+`bootstrap/mode-defaulted` and keeps the relaxed transport at ERROR, as
+PRODUCTION does.
 
 ### Mutation coverage
 
@@ -930,6 +934,15 @@ the Vaadin and REST adapters.
   a `@Secured` class: since 00.87.00 (SC021) a public method that Lombok
   adds after the wrapper was generated fails the build with
   `processing/method-added-after-wrapper` instead of running unguarded.
+  Declare the constructors of the `@Secured` class `protected`: the
+  source class runs every method without a check, and since 00.87.00
+  (SL118) a public constructor - declared or the implicit default one -
+  is reported as `processing/source-class-instantiable` (a warning; an
+  error with `-Ajcustos.secured.strictConstruction=true`). The wrapper's
+  constructors stay public. Do not put `@JCustosAutoService` on a
+  `@Secured` class: the build fails with
+  `autoservice/secured-source-registered`, because `ServiceLoader` would
+  load the unguarded class; register `<Type>Secured` by hand instead.
 
 A complete runnable reference lives in `demo-standalone`: an
 interactive library-borrowing CLI with three demo users (seeded only

@@ -22,10 +22,13 @@ import com.google.testing.compile.JavaFileObjects;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import javax.tools.Diagnostic;
 import javax.tools.JavaFileObject;
 import java.util.List;
+import java.util.Locale;
 
 import static com.google.testing.compile.CompilationSubject.assertThat;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 @DisplayName("SecuredAnnotationProcessor — generated wrapper sources")
 class SecuredAnnotationProcessorTest {
@@ -34,6 +37,24 @@ class SecuredAnnotationProcessorTest {
     return Compiler.javac()
         .withProcessors(new SecuredAnnotationProcessor())
         .compile(sources);
+  }
+
+  /**
+   * SL118: the {@code @Secured} fixtures of this class keep their public constructors, which
+   * since 00.87.00 is the warning {@code processing/source-class-instantiable}; that warning has
+   * its own test ({@code SecuredSourceClassInstantiableTest}). Every other warning still fails.
+   */
+  private static void assertSucceededWithoutOtherWarnings(Compilation result) {
+    assertThat(result).succeeded();
+    assertEquals(List.of(), warningsOtherThanSourceClassInstantiable(result),
+        result.warnings().toString());
+  }
+
+  private static List<String> warningsOtherThanSourceClassInstantiable(Compilation result) {
+    return result.warnings().stream()
+        .map((Diagnostic<? extends JavaFileObject> d) -> d.getMessage(Locale.ROOT))
+        .filter(m -> !m.startsWith(SecuredAnnotationProcessor.DIAG_SOURCE_CLASS_INSTANTIABLE))
+        .toList();
   }
 
   // ── positive cases ───────────────────────────────────────────────
@@ -55,7 +76,7 @@ class SecuredAnnotationProcessorTest {
 
     Compilation result = compile(source);
 
-    assertThat(result).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(result);
     String generated = generatedFileContent(result, "demo.DocServiceSecured");
     String body = methodBody(generated, "public void delete(");
     assertGenericGuardOnly(body, "DocService");
@@ -248,7 +269,7 @@ class SecuredAnnotationProcessorTest {
 
     Compilation result = compile(source);
 
-    assertThat(result).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(result);
     String generated = generatedFileContent(result, "demo.MixedServiceSecured");
 
     String unguardedBody = methodBody(generated, "public String unguarded(");
@@ -538,7 +559,7 @@ class SecuredAnnotationProcessorTest {
 
     Compilation result = compile(source, OWNER_ONLY);
 
-    assertThat(result).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(result);
     String generated = generatedFileContent(result, "demo.OrderServiceSecured");
     String body = methodBody(generated, "public void delete(");
     assertContains(body, "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_0, OrderService.class);");
@@ -566,7 +587,7 @@ class SecuredAnnotationProcessorTest {
 
     Compilation result = compile(source, ADMIN_ONLY, ADMIN_ONLY_EVALUATOR);
 
-    assertThat(result).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(result);
     String generated = generatedFileContent(result, "demo.PurgeServiceSecured");
     String body = methodBody(generated, "public void purge(");
     assertContains(body, "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_0, PurgeService.class);");
@@ -593,7 +614,7 @@ class SecuredAnnotationProcessorTest {
 
     Compilation result = compile(source, OWNER_ONLY);
 
-    assertThat(result).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(result);
     String generated = generatedFileContent(result, "demo.OwnedServiceSecured");
     assertContains(methodBody(generated, "public void one("),
         "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_0, OwnedService.class);");
@@ -874,7 +895,7 @@ class SecuredAnnotationProcessorTest {
         "    public void maintain() {}",
         "}");
     Compilation overridden = compile(base, overriding);
-    assertThat(overridden).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(overridden);
     assertGenericGuardOnly(methodBody(generatedFileContent(overridden,
         "demo.OverridingServiceSecured"), "public void maintain("), "OverridingService");
   }
@@ -898,7 +919,7 @@ class SecuredAnnotationProcessorTest {
 
     Compilation result = compile(source);
 
-    assertThat(result).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(result);
     String generated = generatedFileContent(result, "demo.HelperServiceSecured");
     if (generated.contains("helper()") || generated.contains("internal()")) {
       throw new AssertionError("non-public methods must not be overridden:\n" + generated);
@@ -956,7 +977,7 @@ class SecuredAnnotationProcessorTest {
 
     Compilation result = compile(base, derived);
 
-    assertThat(result).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(result);
     String generated = generatedFileContent(result, "demo.GuardedDerivedSecured");
     // declared in the @Secured class: the generic call (SB13); the run-time scanner
     // applies the class's own restriction, not the inherited one
@@ -989,7 +1010,7 @@ class SecuredAnnotationProcessorTest {
 
     Compilation result = compile(base, derived);
 
-    assertThat(result).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(result);
     assertContains(methodBody(generatedFileContent(result, "demo.RoleDerivedSecured"),
             "public void op("),
         "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_0, RoleDerived.class);");
@@ -1018,7 +1039,7 @@ class SecuredAnnotationProcessorTest {
 
     Compilation result = compile(source);
 
-    assertThat(result).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(result);
     String generated = generatedFileContent(result, "demo.GatewayServiceSecured");
     // The run-time scanner ignores @PropagateToken as well (00.84.00), so the generic
     // call decides as for an unannotated method: no-op, or a denial under deny-by-default.
@@ -1047,7 +1068,7 @@ class SecuredAnnotationProcessorTest {
 
     Compilation result = compile(source, ADMIN_ONLY, ADMIN_ONLY_EVALUATOR);
 
-    assertThat(result).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(result);
     assertContains(methodBody(generatedFileContent(result, "demo.MixedGatewayServiceSecured"),
             "public void call("),
         "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_0, MixedGatewayService.class);");
@@ -1153,7 +1174,7 @@ class SecuredAnnotationProcessorTest {
 
     Compilation result = compile(source, advice);
 
-    assertThat(result).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(result);
     assertContains(methodBody(generatedFileContent(result, "demo.TaggedServiceSecured"),
             "public void call("),
         "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_");
@@ -1305,7 +1326,8 @@ class SecuredAnnotationProcessorTest {
     Compilation result = compile(source, RESTRICTED_CONTRACT);
 
     assertThat(result).succeeded();
-    assertThat(result).hadWarningCount(1);
+    assertEquals(1, warningsOtherThanSourceClassInstantiable(result).size(),
+        result.warnings().toString());
     assertThat(result).hadWarningContaining("processing/deny-by-default-not-applied: "
         + "LooseService#status is not overridden by the generated wrapper of LooseService");
   }
@@ -1376,7 +1398,7 @@ class SecuredAnnotationProcessorTest {
         "    @ComposedAdmin",
         "    public void purge() {}",
         "}");
-    assertThat(compile(oneLevel, COMPOSED_ADMIN)).succeededWithoutWarnings();
+    assertSucceededWithoutOtherWarnings(compile(oneLevel, COMPOSED_ADMIN));
   }
 
   // ── helpers ──────────────────────────────────────────────────────

@@ -249,7 +249,7 @@ class JwtBootstrapTest {
   }
 
   @Test
-  @DisplayName("RF28: loopback http with the flag is an ERROR in PRODUCTION and an INFO in DEVELOPMENT")
+  @DisplayName("RF28: loopback http with the flag is an INFO in DEVELOPMENT only, an ERROR in every other mode (SL120)")
   void loopbackHttpJwksUriWithFlagByMode() {
     System.setProperty("jcustos.dev", "true");
     try {
@@ -259,8 +259,9 @@ class JwtBootstrapTest {
             .jwt(j -> j.jwksUri(URI.create("http://127.0.0.1:8080/jwks"))
                 .algorithmProfile(AlgorithmProfile.STRICT_MODERN).issuer("https://idp.example/"))
             .applyJwt();
-        Severity expected = mode == JCustosBootstrapMode.PRODUCTION || mode == JCustosBootstrapMode.STRICT
-            ? Severity.ERROR : Severity.INFO;
+        // SL120: COMMUNITY_DEFAULTS no longer honours the development switch
+        Severity expected = mode == JCustosBootstrapMode.DEVELOPMENT
+            ? Severity.INFO : Severity.ERROR;
         assertTrue(warnings.stream().anyMatch(w -> w.code().equals("jwks/uri-not-https")
             && w.severity() == expected), mode + ": " + warnings);
       }

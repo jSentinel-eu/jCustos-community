@@ -182,6 +182,15 @@ final class VaadinJCustosBootstrapImpl
     return this;
   }
 
+  /**
+   * Installs the configuration. SL119 (00.87.00, CWE-665, CWE-636): the body runs through
+   * {@link #installAtomically}, as the REST bootstrap's has since ER46, so a refused start - the
+   * {@code STRICT} gate, an extension that refuses the start, or any other
+   * {@link RuntimeException} - puts every process-wide holder back: the services and flags of
+   * the resolver (deny-by-default, login throttling, audit, login and step-up route names), the
+   * subject store, and the Vaadin holders of {@link #captureAdapterState()}. Until 00.87.00 such
+   * a start left the refused configuration in force behind the exception.
+   */
   @Override
   public JCustosRuntime install() {
     if (installed) {
@@ -194,6 +203,63 @@ final class VaadinJCustosBootstrapImpl
     // refused here, before it changes any process-global state, so the first stays intact.
     rejectConflictingHolders();
 
+    return installAtomically(this::installOnce);
+  }
+
+  /**
+   * SL119: the Vaadin holders {@code install()} publishes into - the session-management
+   * configuration, the store of the per-request revocation check, the route hints of
+   * {@link VaadinRouteContext} and the assurance store of {@link VaadinAuthenticationAssurance}
+   * - captured so a refused start can put them back. A holder is only touched when this install
+   * changed it. Not undone: the session-destroy listener the security-key wiring adds to the
+   * current {@code VaadinService}; it only forgets the assurance of an ended session.
+   */
+  @Override
+  protected Runnable captureAdapterState() {
+    boolean managementPublished = SessionManagementContext.isPublished();
+    SessionStore revocationStore = VaadinSessionRevocation.findSessionStore().orElse(null);
+    Class<?> capturedErrorView = VaadinRouteContext.errorView().orElse(null);
+    String capturedAfterLogin = VaadinRouteContext.afterLoginRoute().orElse(null);
+    String capturedPasswordReset = VaadinRouteContext.passwordResetRoute().orElse(null);
+    AuthenticationAssuranceStore assuranceStore =
+        VaadinAuthenticationAssurance.store().orElse(null);
+    return () -> {
+      if (!managementPublished && SessionManagementContext.isPublished()) {
+        SessionManagementContext.reset();
+      }
+      SessionStore currentRevocation = VaadinSessionRevocation.findSessionStore().orElse(null);
+      if (currentRevocation != revocationStore) {
+        VaadinSessionRevocation.useSessionStore(null);
+        if (revocationStore != null) {
+          VaadinSessionRevocation.useSessionStore(revocationStore);
+        }
+      }
+      if (VaadinRouteContext.errorView().orElse(null) != capturedErrorView
+          || !Objects.equals(VaadinRouteContext.afterLoginRoute().orElse(null), capturedAfterLogin)
+          || !Objects.equals(VaadinRouteContext.passwordResetRoute().orElse(null),
+              capturedPasswordReset)) {
+        VaadinRouteContext.reset();
+        if (capturedErrorView != null) {
+          VaadinRouteContext.publishErrorView(capturedErrorView);
+        }
+        if (capturedAfterLogin != null) {
+          VaadinRouteContext.publishAfterLoginRoute(capturedAfterLogin);
+        }
+        if (capturedPasswordReset != null) {
+          VaadinRouteContext.publishPasswordResetRoute(capturedPasswordReset);
+        }
+      }
+      if (VaadinAuthenticationAssurance.store().orElse(null) != assuranceStore) {
+        if (assuranceStore == null) {
+          VaadinAuthenticationAssurance.reset();
+        } else {
+          VaadinAuthenticationAssurance.useStore(assuranceStore);
+        }
+      }
+    };
+  }
+
+  private JCustosRuntime installOnce() {
     List<RegisteredJCustosService> services = new ArrayList<>();
     List<JCustosBootstrapWarning> warnings = new ArrayList<>();
 

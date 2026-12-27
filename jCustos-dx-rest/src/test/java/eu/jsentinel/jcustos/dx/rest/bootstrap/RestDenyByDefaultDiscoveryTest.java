@@ -93,7 +93,7 @@ class RestDenyByDefaultDiscoveryTest {
   }
 
   @Test
-  @DisplayName("JS-SEC-085: PRODUCTION without deny-by-default records a WARNING and boots; DEVELOPMENT stays silent")
+  @DisplayName("JS-SEC-085: PRODUCTION without deny-by-default records a WARNING and boots; DEVELOPMENT records an INFO (SL120)")
   void productionWithoutDenyByDefault_warns() {
     JCustosRuntime production = bootstrapWithServices()
         .audit(a -> a.logging())
@@ -109,8 +109,13 @@ class RestDenyByDefaultDiscoveryTest {
         .audit(a -> a.logging())
         .mode(JCustosBootstrapMode.DEVELOPMENT)
         .install();
+    // SL120: allow-by-omission is reported in every mode; DEVELOPMENT keeps it at INFO
+    assertTrue(development.warnings().stream()
+        .anyMatch(w -> "authorization/allow-by-omission".equals(w.code())
+            && w.severity() == Severity.INFO), development.warnings().toString());
     assertFalse(development.warnings().stream()
-        .anyMatch(w -> "authorization/allow-by-omission".equals(w.code())));
+        .anyMatch(w -> "authorization/allow-by-omission".equals(w.code())
+            && w.severity() != Severity.INFO));
   }
 
   @Test

@@ -26,9 +26,15 @@ import java.util.Optional;
  * bootstrap carried sixteen hand-written copies of the mode switch in at least four shapes, and
  * a copy that drifted went unnoticed (ER06).
  *
- * <p>The columns are the development modes ({@code COMMUNITY_DEFAULTS} and
- * {@code DEVELOPMENT}), {@code PRODUCTION} and {@code STRICT}; {@code STRICT} refuses to start
- * on every {@link Severity#ERROR}.</p>
+ * <p>The columns are {@code DEVELOPMENT}, {@code COMMUNITY_DEFAULTS}, {@code PRODUCTION} and
+ * {@code STRICT}; {@code STRICT} refuses to start on every {@link Severity#ERROR}. SL120 (since
+ * 00.87.00, CWE-1188): {@code COMMUNITY_DEFAULTS} is the mode of a bootstrap that never calls
+ * {@code .mode(...)}, not a development mode. It answers like {@code DEVELOPMENT} except for the
+ * classes that describe a secure default switched off - {@link #DEVELOPMENT_ONLY},
+ * {@link #INSECURE_TRANSPORT} and {@link #SECURE_DEFAULT_OFF} - where it answers like
+ * {@code PRODUCTION}; {@code DEVELOPMENT}
+ * is the only lenient mode for them. Until 00.87.00 both modes shared one column, so
+ * allow-by-omission was not reported at all without {@code .mode(...)}.</p>
  *
  * <p><strong>Internal API.</strong></p>
  *
@@ -37,52 +43,71 @@ import java.util.Optional;
 public enum GateClass {
 
   /** The start cannot be allowed in any mode: ERROR everywhere. */
-  FATAL(Severity.ERROR, Severity.ERROR, Severity.ERROR),
+  FATAL(Severity.ERROR, Severity.ERROR, Severity.ERROR, Severity.ERROR),
 
   /** The configuration does not work: ERROR in STRICT and PRODUCTION, WARNING otherwise. */
-  BROKEN(Severity.WARNING, Severity.ERROR, Severity.ERROR),
+  BROKEN(Severity.WARNING, Severity.WARNING, Severity.ERROR, Severity.ERROR),
 
   /**
-   * Acceptable for local development only: ERROR in STRICT and PRODUCTION, INFO otherwise.
+   * Acceptable for local development only: INFO in DEVELOPMENT, ERROR in every other mode -
+   * since 00.87.00 (SL120) also in COMMUNITY_DEFAULTS, where a development switch is not
+   * honoured either.
    */
-  DEVELOPMENT_ONLY(Severity.INFO, Severity.ERROR, Severity.ERROR),
+  DEVELOPMENT_ONLY(Severity.INFO, Severity.ERROR, Severity.ERROR, Severity.ERROR),
+
+  /**
+   * Plain transport where a secure one is required, without the development switch that would
+   * admit it (SL120, since 00.87.00): WARNING in DEVELOPMENT, ERROR in every other mode. Never
+   * milder than {@link #DEVELOPMENT_ONLY}, the class of the same transport with the switch.
+   */
+  INSECURE_TRANSPORT(Severity.WARNING, Severity.ERROR, Severity.ERROR, Severity.ERROR),
 
   /** A protection is missing or inert: ERROR in STRICT, WARNING otherwise. */
-  UNSAFE(Severity.WARNING, Severity.WARNING, Severity.ERROR),
+  UNSAFE(Severity.WARNING, Severity.WARNING, Severity.WARNING, Severity.ERROR),
 
   /** Data is lost with the process: ERROR in STRICT, WARNING in PRODUCTION, INFO otherwise. */
-  NOT_DURABLE(Severity.INFO, Severity.WARNING, Severity.ERROR),
+  NOT_DURABLE(Severity.INFO, Severity.INFO, Severity.WARNING, Severity.ERROR),
 
   /**
    * A risk of a production deployment only: ERROR in STRICT, WARNING in PRODUCTION, no finding
    * in the development modes.
    */
-  PRODUCTION_RISK(null, Severity.WARNING, Severity.ERROR),
+  PRODUCTION_RISK(null, null, Severity.WARNING, Severity.ERROR),
+
+  /**
+   * A secure default is switched off (SL120, since 00.87.00): ERROR in STRICT, WARNING in
+   * PRODUCTION and COMMUNITY_DEFAULTS, INFO in DEVELOPMENT - reported in every mode, so a
+   * bootstrap without {@code .mode(...)} learns of it.
+   */
+  SECURE_DEFAULT_OFF(Severity.INFO, Severity.WARNING, Severity.WARNING, Severity.ERROR),
 
   /**
    * Worth knowing in a production deployment, never a reason to refuse the start: WARNING in
    * STRICT and PRODUCTION, no finding in the development modes.
    */
-  PRODUCTION_ADVISORY(null, Severity.WARNING, Severity.WARNING),
+  PRODUCTION_ADVISORY(null, null, Severity.WARNING, Severity.WARNING),
 
   /**
    * Worth knowing everywhere, louder in a production deployment, never a reason to refuse the
    * start: WARNING in STRICT and PRODUCTION, INFO otherwise.
    */
-  PRODUCTION_NOTICE(Severity.INFO, Severity.WARNING, Severity.WARNING),
+  PRODUCTION_NOTICE(Severity.INFO, Severity.INFO, Severity.WARNING, Severity.WARNING),
 
   /** Worth knowing, never a reason to refuse the start: WARNING in every mode. */
-  ADVISORY(Severity.WARNING, Severity.WARNING, Severity.WARNING),
+  ADVISORY(Severity.WARNING, Severity.WARNING, Severity.WARNING, Severity.WARNING),
 
   /** A hint: INFO in every mode. */
-  NOTE(Severity.INFO, Severity.INFO, Severity.INFO);
+  NOTE(Severity.INFO, Severity.INFO, Severity.INFO, Severity.INFO);
 
   private final Severity development;
+  private final Severity communityDefaults;
   private final Severity production;
   private final Severity strict;
 
-  GateClass(Severity development, Severity production, Severity strict) {
+  GateClass(Severity development, Severity communityDefaults, Severity production,
+            Severity strict) {
     this.development = development;
+    this.communityDefaults = communityDefaults;
     this.production = production;
     this.strict = strict;
   }
@@ -95,7 +120,8 @@ public enum GateClass {
   public Optional<Severity> severityIn(JCustosBootstrapMode mode) {
     Objects.requireNonNull(mode, "mode");
     return Optional.ofNullable(switch (mode) {
-      case COMMUNITY_DEFAULTS, DEVELOPMENT -> development;
+      case DEVELOPMENT -> development;
+      case COMMUNITY_DEFAULTS -> communityDefaults;
       case PRODUCTION -> production;
       case STRICT -> strict;
     });

@@ -14,10 +14,19 @@ package eu.jsentinel.jcustos.dx.runtime;
  * Operational mode of the fluent bootstrap.
  *
  * <ul>
- *   <li>{@link #COMMUNITY_DEFAULTS} – minimal but safe; in-memory defaults
- *       only where they are uncritical.</li>
- *   <li>{@link #DEVELOPMENT} – verbose diagnostics, safe in-memory defaults
- *       are explicitly allowed.</li>
+ *   <li>{@link #COMMUNITY_DEFAULTS} – the default mode, in force when
+ *       {@code .mode(...)} is never called. It reports deviations from the
+ *       secure defaults - deny-by-default switched off, a plain-{@code http}
+ *       endpoint admitted by the development switch, a public OAuth2 client
+ *       without PKCE, OIDC without nonce - as {@code PRODUCTION} does, but
+ *       never refuses the start. Since 00.87.00 (SL120) the defaulted mode
+ *       itself is the WARNING {@code bootstrap/mode-defaulted}; until then
+ *       this mode answered like {@code DEVELOPMENT} and reported
+ *       allow-by-omission not at all.</li>
+ *   <li>{@link #DEVELOPMENT} – the explicitly lenient mode for local
+ *       development: verbose diagnostics, safe in-memory defaults are
+ *       explicitly allowed, and deviations from the secure defaults are
+ *       only INFO.</li>
  *   <li>{@link #PRODUCTION} – all critical SPIs must be set; missing ones
  *       are recorded as warnings on the {@link JCustosRuntime}.</li>
  *   <li>{@link #STRICT} – any missing critical SPI is rejected via

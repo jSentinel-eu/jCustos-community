@@ -218,6 +218,18 @@ public final class SessionManagementContext {
   }
 
   /**
+   * Whether a configuration is published. The Vaadin bootstrap reads it before it publishes,
+   * so a refused start takes back only what it published itself (SL119).
+   *
+   * @return {@code true} when a store is published
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static boolean isPublished() {
+    return STORE.get() != null;
+  }
+
+  /**
    * @return the published access requirement, or empty when the bootstrap
    *     published none — in which case the route denies everyone
    * @since 00.84.00

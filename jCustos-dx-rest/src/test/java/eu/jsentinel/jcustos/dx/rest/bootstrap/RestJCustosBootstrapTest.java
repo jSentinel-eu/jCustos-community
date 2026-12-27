@@ -19,6 +19,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
 import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
+import eu.jsentinel.jcustos.dx.runtime.Severity;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
 import eu.jsentinel.jcustos.logout.SubjectClearingLogoutService;
 import eu.jsentinel.jcustos.rest.RestRequest;
@@ -62,6 +63,10 @@ class RestJCustosBootstrapTest {
   @Test
   void defaultRegistration_listsDecisionMapperAndErrorBodiesAsDefaulted() {
     JCustosRuntime runtime = RestSecurity.bootstrap()
+        // SL120: without .mode(...) the bootstrap reports bootstrap/mode-defaulted, and
+        // allow-by-omission is reported in every mode
+        .mode(JCustosBootstrapMode.PRODUCTION)
+        .denyByDefault(true)
         .authentication(FakeAuthenticationService.forType(String.class))
         .authorization(new FakeAuthorizationService<String>())
         .subjectResolver(TEST_RESOLVER)
@@ -70,7 +75,8 @@ class RestJCustosBootstrapTest {
         .logout(new SubjectClearingLogoutService<>(new InMemorySubjectStore(), String.class))
         .install();
 
-    assertTrue(runtime.warnings().isEmpty(),
+    // SL120: with deny-by-default on, the INFO deny-by-default/discovery-disabled remains
+    assertTrue(runtime.warnings().stream().allMatch(w -> w.severity() == Severity.INFO),
         "happy path must have no warnings, got: " + runtime.warnings());
 
     RegisteredJCustosService mapperEntry = runtime.services().stream()

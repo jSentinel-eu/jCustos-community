@@ -243,14 +243,26 @@ class RestInertSessionChecksBootstrapTest {
   }
 
   @Test
-  @DisplayName("SC015 (d) the NoopSessionPolicy opt-out still starts STRICT without the finding")
-  void noopPolicy_startsStrict() {
-    JCustosRuntime runtime = bootstrap(request -> Optional.of(alice()), JCustosBootstrapMode.STRICT)
-        .denyByDefault(true)
-        .sessions(s -> s.policy(new NoopSessionPolicy<>()))
-        .install();
+  @DisplayName("SC015 (d), SL121: the NoopSessionPolicy opt-out is sessions/noop-policy, not rest/session-lifetime-inert; STRICT refuses it")
+  void noopPolicy_isSessionsNoopPolicy() {
+    JCustosBootstrapException refused = assertThrows(JCustosBootstrapException.class,
+        () -> bootstrap(request -> Optional.of(alice()), JCustosBootstrapMode.STRICT)
+            .denyByDefault(true)
+            .sessions(s -> s.policy(new NoopSessionPolicy<>()))
+            .install());
+    assertEquals(Severity.ERROR, single(refused.warnings(), "sessions/noop-policy").severity(),
+        "until 00.87.00 STRICT started with the opt-out and no finding");
+    assertNone(refused.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT);
 
-    assertNone(runtime.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT);
+    JCustosServiceResolver.resetAll();
+    JCustosRuntime development =
+        bootstrap(request -> Optional.of(alice()), JCustosBootstrapMode.DEVELOPMENT)
+            .denyByDefault(true)
+            .sessions(s -> s.policy(new NoopSessionPolicy<>()))
+            .install();
+    assertEquals(Severity.WARNING,
+        single(development.warnings(), "sessions/noop-policy").severity());
+    assertNone(development.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT);
   }
 
   @Test

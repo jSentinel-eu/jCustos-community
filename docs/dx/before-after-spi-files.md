@@ -51,3 +51,14 @@ time, `target/classes/META-INF/services/...AuthenticationService` and
   diagnostics layer flags the missing entry.
 - New developer:    before — find five `META-INF/services` files and the
   exact FQNs; after — annotate the class, let the build emit it.
+
+## Not on a `@Secured` class
+
+`@JCustosAutoService` registers the annotated class itself. On a
+`@Secured` class that would be the unguarded source class, not the
+generated `<Type>Secured` wrapper, and `ServiceLoader` would run its
+restricted methods without any check. Since 00.87.00 (SL118) the
+combination fails the build with `autoservice/secured-source-registered`
+and no services entry is written. Register the wrapper with a
+hand-written `META-INF/services` entry, or remove `@JCustosAutoService`
+from the `@Secured` class.
