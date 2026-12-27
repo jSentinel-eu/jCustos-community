@@ -1739,6 +1739,30 @@ deploy.
 | `TeeingJCustosAuditService` (`jCustos-dx`, internal), CWE-778 | The tee the bootstrap builds for a store-backed service with sink-only siblings publishes to the primary and to each sibling through its own `SafeAuditPublisher`; a failing service is logged as `audit/sink-failure` naming its class, and the remaining services still receive the event. |
 | Tests | `StandaloneLoginFlowTest`: a real audit service that throws `IllegalStateException("secret-detail")` leaves the login successful and the subject bound, and produces exactly one WARN line with `LoginSucceeded` and the exception class but neither the user name nor the message; the same for the `LoginFailed` of a lockout in flight. `TeeingJCustosAuditServiceTest` (new, `jCustos-dx`): a throwing primary and a throwing sibling give one line each, the healthy sibling (`RingBufferAuditSink` behind `CompositeAuditService`) keeps the event, nothing propagates. |
 
+### A successful standalone login clears the token of the previous subject (SL177)
+
+| Area | Change |
+|---|---|
+| `StandaloneLoginFlow.login(...)` (`jCustos-standalone`), CWE-441, CWE-613 | On the success path the flow clears the token credential slot of the thread before it binds the new subject, as `logout()` already did. A second successful login on the same thread without a logout in between - another user taking over a CLI process, or a line-protocol server reusing the thread for the next connection - no longer forwards the previous user's bearer token through `@PropagateToken` or `PropagatingProxy` on behalf of the new one. A rejected, locked-out (also locked while in flight), deferred or unverifiable login leaves subject and slot unchanged. |
+| Javadoc | `StandaloneLoginFlow.bindToken(...)` states the lifetime of the binding (until the next successful login or logout on the thread; bind after `login(...)`); `ThreadLocalTokenCredentialStore` and `TokenCredentialStore` say that the standalone slot is cleared on every successful login and on logout. |
+| Tests | `StandaloneLoginFlowRebindTest` (new): with the real `ThreadLocalTokenCredentialStore`, `InMemoryLoginAttemptPolicy` and an in-memory user table, `login(alice)`, `bindToken`, `login(bob)` leaves the slot empty and `bob` bound; a rejected, a locked-out, a locked-in-flight and an unverifiable login of `bob` keep `alice` and her token; with only the SPI-discovered store the login runs through and clears it. End to end, a JDK `HttpServer` on loopback behind a real `PropagatingProxy` sees alice's token, then no `Authorization` header after bob's login, then bob's token after `bindToken(bob)`. Three of the cases fail without the fix. |
+
+### A logout ends subject bindings on every thread; `SubjectBinding` for pooled workers (SL179, decision SL179-D1)
+
+| Area | Change |
+|---|---|
+| `SubjectBinding` (`jCustos-standalone`, new, experimental), CWE-613, CWE-226 | `runAs(subject, type, runnable)`, `callAs(subject, type, callable)` and `wrap(subject, type, runnable)` bind a subject for the duration of a task and, in a `finally` block - also when the task throws - restore the thread's previous binding or remove the subject. With the per-thread `ThreadLocalTokenCredentialStore` the token slot is empty during a task that runs as another subject and is restored afterwards. A logout during the task leaves the thread without subject and token. A store that all threads share is not written (`standalone/subject-binding-shared-store`, logged once per process). The building block for handing work to a pooled thread without the DX thread propagation. |
+| `ThreadLocalSubjectStore` (`jCustos-standalone`), CWE-613 | Every binding remembers the logout epoch of the store; `currentSubject(...)` ignores a binding of an earlier epoch. The new `invalidateAll()` starts a new epoch, and `StandaloneLoginFlow.logout()` calls it when `logoutEndsEveryThread()` is `true` - the default. A subject a task left bound on a pooled worker is therefore no longer seen after the user logged out on another thread; a later task without a binding of its own is refused instead of running as the logged-out user. `ThreadLocalSubjectStore.perThreadLogout()` (new, experimental) keeps the earlier per-thread logout for applications that sign in a different user on each thread. |
+| README section 4, `FEATURES.md`, Javadoc | README section 4 and the Javadoc of `ThreadLocalSubjectStore` name `SubjectBinding` as the way without the DX wrapper, require `deleteCurrentSubject` in a `finally` block for a hand-made binding, and describe the logout across threads and the opt-out. |
+| Tests | `SubjectBindingTest` (new): `wrap` binds for the task only and the next task on the same worker sees no subject, also after a task that throws; an existing binding is restored; `callAs` returns and passes a checked exception on; the token slot belongs to the subject; a logout during the task restores nothing; a shared store is not written; a binding left on the worker by a bare `setCurrentSubject` is gone after `flow.logout()` on the main thread and a `@RequiresRole("ADMIN")` call through `SecuredProxy` on the worker is refused; `perThreadLogout()` keeps the other thread's binding; `invalidateAll()` ends earlier bindings only; README section 4 and the Javadoc carry the cleanup and the helper. |
+
+### `@WithJCustosSubject` is found on enclosing classes and superclasses (SL180)
+
+| Area | Change |
+|---|---|
+| `JCustosTestExtension`, `WithJCustosSubject` (`jCustos-test`), CWE-440 | The extension searches the test method first (a composed annotation that carries `@WithJCustosSubject` counts), then the test class with its superclasses and interfaces, then the enclosing classes of a `@Nested` class from the innermost to the outermost (`AnnotationSupport.findAnnotation`). `WithJCustosSubject` is `@Inherited` and may annotate a composed annotation (`ElementType.ANNOTATION_TYPE`). Until now a class-level annotation on an enclosing class or an abstract base class was not seen, the test ran without a subject, and a negative check such as `assertThrows(AccessDeniedException.class, ...)` passed for the wrong reason. Without any annotation the extension logs `test/no-subject-declared` on DEBUG (new constant `NO_SUBJECT_DECLARED`, experimental). |
+| Tests | `WithJCustosSubjectHierarchyTest` (new): scenarios run through the real Jupiter engine (`EngineTestKit`) - a `@Nested` class of an annotated class and a subclass of an annotated abstract base run as the declared subject and are refused an admin operation for the missing role, not for a missing subject; a method annotation in a `@Nested` class wins; in a doubly nested class the innermost annotated level wins and without one the outermost applies; a composed annotation is honoured; a class without annotation stays anonymous and nothing is bound after the test. Five of the six fail against the previous extension. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1893,6 +1917,7 @@ maintainer's confirmation:
 | SL209-D1 (`699beff6`) | How are `errorView`, `afterLoginRoute` and `passwordResetRoute` of the Vaadin bootstrap treated - wired or withdrawn? | (b) `errorView` is wired (registered for `SecurityException`, the starter's `JCustosAccessDeniedView` with 403 as default); the two routes are deprecated and reported as `vaadin/route-hint-not-consumed` |
 | SL175-D1 (`e529ddee`) | Which other interfaces of the delegate does `SecuredProxy.wrap` examine for restrictions it would not enforce? | (a) Method-level restrictions and default methods on every other interface of the delegate count; a class-level restriction of an interface counts only for the methods that interface declares or inherits |
 | SL174-D1 (`e7535468`) | How does the standalone bootstrap report a conflict with its process-global holders? | (a) As the ERROR `standalone/thread-propagation-conflict` / `standalone/interactive-login-conflict`, refusing the start with `JCustosBootstrapException` in every mode, like ER32-D1 |
+| SL179-D1 (`1dd81a34`) | Does `StandaloneLoginFlow.logout()` end the subject bindings of a `ThreadLocalSubjectStore` on every thread? | (a) Yes, by default through a logout epoch; `ThreadLocalSubjectStore.perThreadLogout()` keeps the per-thread logout |
 
 ## Upgrading
 
@@ -3243,3 +3268,17 @@ deploying, check:
 - **Failing audit services appear on WARN (SL176).** An own `JCustosAuditService` that throws
   during a standalone login or behind the bootstrap's audit tee is now logged as
   `audit/sink-failure`; the login result is unchanged.
+- **A successful standalone login clears the token slot (SL177), behaviour change.**
+  `StandaloneLoginFlow.login(...)` now clears the thread's token credential slot when it binds a
+  new subject. An application that bound a token before `login(...)` loses that binding; bind the
+  token after `login(...)` has returned `Success`, as documented.
+- **A standalone logout reaches every thread (SL179), behaviour change.** With the default
+  `ThreadLocalSubjectStore`, `loginFlow.logout()` ends the subject bindings of all threads, not only
+  of the calling one. An application that signs in a different user on each of its threads (a
+  socket or line-protocol server) and must keep the other sign-ins installs
+  `SubjectStores.setSubjectStore(ThreadLocalSubjectStore.perThreadLogout())`. Bind subjects on
+  pooled workers with `SubjectBinding.wrap(...)`, `runAs(...)` or `callAs(...)`.
+- **`@WithJCustosSubject` reaches `@Nested` classes and subclasses (SL180), behaviour change.**
+  Tests in `@Nested` classes of an annotated class, and tests inherited from an annotated base
+  class, now run with the declared subject. A negative check that passed only because no subject
+  was bound can turn red; it then reveals a rule that grants more than the test claims.

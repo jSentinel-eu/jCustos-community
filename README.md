@@ -1102,13 +1102,25 @@ on the main thread is invisible to a background `Executor`. Propagating
 the subject to worker threads is the application's responsibility. The
 preferred way is the wrapper of `jCustos-dx-standalone`:
 `.threadPropagation(t -> t.inheritOnSubmit())` and
-`StandaloneThreadPropagationContext.wrap(executor)`. Without it, capture
-the user before submitting work and bind it inside the task, removing it
-again in a `finally` block — a binding left on a pooled worker survives
-the logout:
+`StandaloneThreadPropagationContext.wrap(executor)`. Without it, use
+`SubjectBinding` from `jCustos-standalone` (since 00.87.00, SL179): it
+binds the subject for the duration of the task and restores the worker's
+previous state in a `finally` block, also when the task throws:
 
 ```java
 User user = SubjectStores.subjectStore().currentSubject(User.class).orElseThrow();
+executor.execute(SubjectBinding.wrap(user, User.class, () -> {
+    // background work as the user
+}));
+```
+
+`SubjectBinding.runAs(...)` and `SubjectBinding.callAs(...)` do the same
+on the current thread. Code that binds by hand must pair every
+`setCurrentSubject` on a pooled worker with `deleteCurrentSubject` in a
+`finally` block — a binding left on a pooled worker otherwise outlives
+the task:
+
+```java
 executor.execute(() -> {
     SubjectStore store = SubjectStores.subjectStore();
     store.setCurrentSubject(user, User.class);
@@ -1119,6 +1131,15 @@ executor.execute(() -> {
     }
 });
 ```
+
+Since 00.87.00 (SL179, CWE-613) `StandaloneLoginFlow.logout()` ends the
+subject bindings of the default `ThreadLocalSubjectStore` on **every**
+thread (`ThreadLocalSubjectStore.invalidateAll()`), so a binding left on a
+pooled worker no longer lets a later task run as the logged-out user. An
+application that signs in a different user on each of its threads — a
+socket or line-protocol server — installs
+`ThreadLocalSubjectStore.perThreadLogout()` to keep the per-thread logout
+of earlier releases.
 
 Since 00.87.00 (SC017, CWE-613, CWE-488) the wrapper runs a task on a
 pooled worker with exactly the submitter's state — a task submitted from

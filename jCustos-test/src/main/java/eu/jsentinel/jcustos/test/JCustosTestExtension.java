@@ -16,12 +16,15 @@
  */
 package eu.jsentinel.jcustos.test;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import org.junit.jupiter.api.extension.AfterEachCallback;
 import org.junit.jupiter.api.extension.BeforeEachCallback;
 import org.junit.jupiter.api.extension.ExtensionContext;
+import org.junit.platform.commons.support.AnnotationSupport;
 
-import java.lang.reflect.AnnotatedElement;
+import java.util.Optional;
 
 /**
  * JUnit 5 extension that calls
@@ -35,6 +38,19 @@ import java.lang.reflect.AnnotatedElement;
  * the declared roles / permissions and binds the subject before the
  * test method runs. The fixture is closed automatically after the
  * test method completes (or fails).
+ *
+ * <p>Since 00.87.00 (SL180, CWE-440) the search follows the test's
+ * structure: the test method first (a composed annotation that carries
+ * {@code @WithJCustosSubject} counts), then the test class with its
+ * superclasses and interfaces, then - for a {@code @Nested} class - the
+ * enclosing classes from the innermost to the outermost. The first
+ * annotation found applies. Until then a class-level annotation on an
+ * enclosing class or an abstract base class was not seen, the test ran
+ * without a subject, and a negative check such as
+ * {@code assertThrows(AccessDeniedException.class, ...)} passed for the
+ * wrong reason ("No authenticated subject"). Without any annotation the
+ * test runs without a subject; the extension logs that on DEBUG as
+ * {@link #NO_SUBJECT_DECLARED}.
  *
  * <p>Activate by annotating the test class with
  * {@code @ExtendWith(JCustosTestExtension.class)}; the extension is
@@ -53,6 +69,15 @@ import java.lang.reflect.AnnotatedElement;
  * </pre>
  */
 public final class JCustosTestExtension implements BeforeEachCallback, AfterEachCallback {
+
+  /**
+   * Key of the DEBUG line logged when no {@link WithJCustosSubject} applies to a test, so that a
+   * test meant to run with a subject but running anonymously can be found in the log (SL180).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String NO_SUBJECT_DECLARED = "test/no-subject-declared";
 
   private static final ExtensionContext.Namespace NS =
       ExtensionContext.Namespace.create(JCustosTestExtension.class);
@@ -97,16 +122,27 @@ public final class JCustosTestExtension implements BeforeEachCallback, AfterEach
     JCustosServiceResolver.resetAll();
   }
 
+  /**
+   * SL180 (CWE-440): the annotation that applies to the running test, searched in this order -
+   * the test method (also as a meta-annotation of a composed annotation), then the test class
+   * with its superclasses and interfaces, then the enclosing classes of a {@code @Nested} test
+   * class from the innermost to the outermost. Until 00.87.00 only the method and the test class
+   * itself were read, so a class-level annotation on an enclosing class or on a superclass was
+   * missed and the test ran without a subject.
+   */
   private static WithJCustosSubject findAnnotation(ExtensionContext context) {
-    return context.getElement()
-        .map(JCustosTestExtension::readAnnotation)
-        .filter(a -> a != null)
-        .orElseGet(() -> context.getTestClass()
-            .map(JCustosTestExtension::readAnnotation)
-            .orElse(null));
-  }
-
-  private static WithJCustosSubject readAnnotation(AnnotatedElement element) {
-    return element.getAnnotation(WithJCustosSubject.class);
+    Optional<WithJCustosSubject> onMethod =
+        AnnotationSupport.findAnnotation(context.getTestMethod(), WithJCustosSubject.class);
+    if (onMethod.isPresent()) {
+      return onMethod.get();
+    }
+    Optional<WithJCustosSubject> onClass = context.getTestClass()
+        .flatMap(testClass -> AnnotationSupport.findAnnotation(testClass,
+            WithJCustosSubject.class, context.getEnclosingTestClasses()));
+    if (onClass.isEmpty()) {
+      HasLogger.staticLogger().debug("{}: no @WithJCustosSubject for {}; the test runs without a "
+          + "subject", NO_SUBJECT_DECLARED, context.getUniqueId());
+    }
+    return onClass.orElse(null);
   }
 }

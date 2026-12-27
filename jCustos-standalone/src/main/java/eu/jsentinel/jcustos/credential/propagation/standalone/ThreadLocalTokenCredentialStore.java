@@ -21,10 +21,12 @@ import java.util.Optional;
 /**
  * Standalone-adapter default {@link TokenCredentialStore} backed by a
  * per-thread {@link ThreadLocal} slot. The CLI / desktop demo binds
- * via {@code StandaloneLoginFlow.bindToken(...)}; logout clears.
+ * via {@code StandaloneLoginFlow.bindToken(...)} after a successful login.
  *
- * <p>The binding lives as long as the login on that thread, which suits a
- * single-user CLI or desktop process. It is not a request scope: on the
+ * <p>The binding lives as long as the login on that thread: it is cleared by
+ * {@code StandaloneLoginFlow} on every successful login and on logout (SL177,
+ * since 00.87.00 also on a login that replaces the subject without a logout
+ * before it). That suits a single-user CLI or desktop process. It is not a request scope: on the
  * pooled worker threads of a server use the REST adapter's store, scoped
  * by {@code RestTokenCredentialFilter} (SB61).
  *

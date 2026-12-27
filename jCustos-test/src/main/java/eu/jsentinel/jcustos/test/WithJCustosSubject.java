@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.test;
 
 import java.lang.annotation.ElementType;
+import java.lang.annotation.Inherited;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
@@ -46,10 +47,26 @@ import java.lang.annotation.Target;
  * {@code @Test} method in the class; a method-level annotation
  * overrides the class-level one.
  *
+ * <p><strong>Search order (since 00.87.00, SL180).</strong> The method
+ * comes before the class, an inner class before an outer one, and a
+ * subclass before its superclass:
+ * <ol>
+ *   <li>the test method, directly or through a composed annotation that
+ *       is itself annotated with {@code @WithJCustosSubject};</li>
+ *   <li>the test class, then its superclasses (the annotation is
+ *       {@link Inherited}) and interfaces;</li>
+ *   <li>for a {@code @Nested} test class, the enclosing classes from the
+ *       innermost to the outermost.</li>
+ * </ol>
+ * Until 00.87.00 only the method and the test class itself were read, so
+ * {@code @Nested} classes and subclasses of an annotated base class ran
+ * without a subject.
+ *
  * @since 00.74.00
  */
 @Retention(RetentionPolicy.RUNTIME)
-@Target({ElementType.TYPE, ElementType.METHOD})
+@Target({ElementType.TYPE, ElementType.METHOD, ElementType.ANNOTATION_TYPE})
+@Inherited
 public @interface WithJCustosSubject {
 
   /** Subject id; defaults to {@code "test-subject"}. */

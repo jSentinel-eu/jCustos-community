@@ -28,7 +28,8 @@ import java.util.Optional;
  *       {@code RestTokenCredentialFilter}.</li>
  *   <li>{@code ThreadLocalTokenCredentialStore} ({@code jCustos-standalone})
  *       — backed by a per-thread {@code ThreadLocal}, scoped by
- *       {@code StandaloneLoginFlow}.</li>
+ *       {@code StandaloneLoginFlow}: cleared on every successful login and
+ *       on logout (SL177).</li>
  * </ul>
  *
  * <p><strong>Thread-bound stores outlive the request (SB61, CWE-226).</strong>

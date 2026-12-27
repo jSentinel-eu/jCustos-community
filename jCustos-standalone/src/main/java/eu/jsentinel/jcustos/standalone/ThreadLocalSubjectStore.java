@@ -16,54 +16,125 @@
  */
 package eu.jsentinel.jcustos.standalone;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * {@link SubjectStore} that keeps the current subject in a thread-local
  * map keyed by subject class. The default for standalone (single-user
  * desktop / CLI) applications.
  * <p>
- * Background-thread propagation is the caller's responsibility: pass the
- * subject (or a {@code Runnable} wrapper that re-binds it) when handing
- * work off to executors, JavaFX {@code Task}s, etc. The store does not
- * inherit across threads — by design, so a fork of a JVM process never
- * silently leaks a security context. With the dx bootstrap,
- * {@code .threadPropagation(t -> t.inheritOnSubmit())} together with
- * {@code StandaloneThreadPropagationContext.wrap(executor)} does this
- * rebinding for you; it relies on this store being thread-confined
- * ({@link #threadConfined()}). Since 00.87.00 (SC017) that wrapper runs a
- * task on a pooled worker with exactly the submitter's state and clears
- * the worker's map ({@link #clear()}) before and after the task. Without
- * the wrapper, bind a subject on a worker inside the task and remove it
- * in a {@code finally} block: a binding left on a pooled thread survives
- * a logout made on another thread.
+ * Background-thread propagation is the caller's responsibility. The store
+ * does not inherit across threads — by design, so a fork of a JVM process
+ * never silently leaks a security context. Two ways hand a subject to a
+ * worker thread safely:
+ * <ul>
+ *   <li>{@link SubjectBinding} (since 00.87.00, SL179) —
+ *       {@code SubjectBinding.wrap(user, User.class, task)},
+ *       {@code runAs(...)} or {@code callAs(...)} bind the subject for the
+ *       duration of the task and restore the worker's previous state in a
+ *       {@code finally} block, also when the task throws.</li>
+ *   <li>With the dx bootstrap,
+ *       {@code .threadPropagation(t -> t.inheritOnSubmit())} together with
+ *       {@code StandaloneThreadPropagationContext.wrap(executor)} does this
+ *       rebinding for you; it relies on this store being thread-confined
+ *       ({@link #threadConfined()}). Since 00.87.00 (SC017) that wrapper runs
+ *       a task on a pooled worker with exactly the submitter's state and
+ *       clears the worker's map ({@link #clear()}) before and after the
+ *       task.</li>
+ * </ul>
+ * A single {@code setCurrentSubject} on a pooled worker must always be paired
+ * with {@code deleteCurrentSubject} in a {@code finally} block:
+ * <pre>{@code
+ * store.setCurrentSubject(user, User.class);
+ * try {
+ *   // background work as the user
+ * } finally {
+ *   store.deleteCurrentSubject(User.class);
+ * }
+ * }</pre>
+ *
+ * <p><strong>Logout reaches every thread (since 00.87.00, SL179, CWE-613).</strong>
+ * Every binding remembers the logout epoch of the store it was made in, and
+ * {@link #currentSubject(Class)} ignores a binding of an earlier epoch.
+ * {@link #invalidateAll()} starts a new epoch; {@code StandaloneLoginFlow.logout()}
+ * calls it when {@link #logoutEndsEveryThread()} is {@code true}, which is the
+ * default. A binding a task left on a pooled worker is then no longer seen after
+ * the user logged out on another thread: a later task without a binding of its
+ * own runs anonymously and is refused, rather than running as the logged-out
+ * user. Until 00.87.00 a logout removed the binding of the calling thread only.
+ * An application that signs in a different user on each of its threads - a socket
+ * or line-protocol server - and must keep the other sign-ins on a logout uses
+ * {@link #perThreadLogout()} instead.
  */
 public final class ThreadLocalSubjectStore implements SubjectStore {
 
-  private final ThreadLocal<Map<Class<?>, Object>> store =
-      ThreadLocal.withInitial(HashMap::new);
+  /** A subject and the logout epoch it was bound in. */
+  private record Binding(Object subject, long epoch) { }
 
-  /** Creates an empty store. Registered via {@code META-INF/services}. */
+  private final ThreadLocal<Map<Class<?>, Binding>> store =
+      ThreadLocal.withInitial(HashMap::new);
+  private final AtomicLong epoch = new AtomicLong();
+  private final boolean logoutEndsEveryThread;
+
+  /**
+   * Creates an empty store whose logout ends the bindings on every thread. Registered via
+   * {@code META-INF/services}.
+   */
   public ThreadLocalSubjectStore() {
+    this(true);
+  }
+
+  private ThreadLocalSubjectStore(boolean logoutEndsEveryThread) {
+    this.logoutEndsEveryThread = logoutEndsEveryThread;
+  }
+
+  /**
+   * Creates an empty store whose logout through {@code StandaloneLoginFlow.logout()} removes the
+   * binding of the calling thread only - the behaviour before 00.87.00. Meant for applications
+   * that sign in a different user on each thread and keep those sign-ins apart; install it with
+   * {@code SubjectStores.setSubjectStore(...)}. Such an application must clean up every binding
+   * it makes on a pooled thread itself ({@link SubjectBinding}).
+   *
+   * @return a new store
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static ThreadLocalSubjectStore perThreadLogout() {
+    return new ThreadLocalSubjectStore(false);
   }
 
   @Override
   public <T> Optional<T> currentSubject(Class<T> subjectType) {
-    return Optional.ofNullable(subjectType.cast(store.get().get(subjectType)));
+    Map<Class<?>, Binding> map = store.get();
+    Binding binding = map.get(subjectType);
+    if (binding == null) {
+      return Optional.empty();
+    }
+    if (binding.epoch() != epoch.get()) {
+      // SL179: bound before a logout that ended every thread's bindings
+      map.remove(subjectType);
+      if (map.isEmpty()) {
+        store.remove();
+      }
+      return Optional.empty();
+    }
+    return Optional.of(subjectType.cast(binding.subject()));
   }
 
   @Override
   public <T> void setCurrentSubject(T subject, Class<T> subjectType) {
-    store.get().put(subjectType, subject);
+    store.get().put(subjectType, new Binding(subject, epoch.get()));
   }
 
   @Override
   public <T> void deleteCurrentSubject(Class<T> subjectType) {
-    Map<Class<?>, Object> map = store.get();
+    Map<Class<?>, Binding> map = store.get();
     map.remove(subjectType);
     if (map.isEmpty()) {
       store.remove();
@@ -90,5 +161,36 @@ public final class ThreadLocalSubjectStore implements SubjectStore {
    */
   public void clear() {
     store.remove();
+  }
+
+  /**
+   * Ends every binding made so far, on every thread (SL179, CWE-613): a binding made before this
+   * call is no longer returned by {@link #currentSubject(Class)} on any thread. Bindings made
+   * afterwards are unaffected. {@code StandaloneLoginFlow.logout()} calls it when
+   * {@link #logoutEndsEveryThread()} is {@code true}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public void invalidateAll() {
+    epoch.incrementAndGet();
+  }
+
+  /**
+   * Whether {@code StandaloneLoginFlow.logout()} ends the bindings on every thread
+   * ({@link #invalidateAll()}): {@code true} for the default store, {@code false} for one made by
+   * {@link #perThreadLogout()}.
+   *
+   * @return whether a logout reaches every thread
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean logoutEndsEveryThread() {
+    return logoutEndsEveryThread;
+  }
+
+  /** SL179: the current logout epoch, so {@link SubjectBinding} sees a logout during its task. */
+  long epoch() {
+    return epoch.get();
   }
 }

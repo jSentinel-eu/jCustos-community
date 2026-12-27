@@ -33,6 +33,7 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredential;
+import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.logout.LogoutScope;
 import eu.jsentinel.jcustos.logout.LogoutService;
 import eu.jsentinel.jcustos.logout.SubjectId;
@@ -68,7 +69,9 @@ import java.util.Optional;
  *   <li>On success — load the subject, confirm the success with the
  *       policy, bind the subject into the active
  *       {@link eu.jsentinel.jcustos.authorization.api.SubjectStore} and
- *       emit a {@link LoginSucceeded} audit event. If the policy answers
+ *       emit a {@link LoginSucceeded} audit event. The token credential
+ *       slot of the thread is cleared first (SL177), so a token bound for
+ *       the previous subject is not forwarded for the new one. If the policy answers
  *       that the key was locked in the meantime, the login is denied with
  *       {@link LoginResult#lockedOut} and no subject is bound.</li>
  *   <li>On failure — record the failure on the policy, with the reason.
@@ -317,6 +320,10 @@ public final class StandaloneLoginFlow<T, U> {
           clientAddress, REASON_LOCKED_IN_FLIGHT));
       return LoginResult.lockedOut(lockout);
     }
+    // SL177 (CWE-441, CWE-613): a successful login replaces the subject, so the token bound for
+    // the previous one must not be forwarded on its behalf. Only a real change of subject ends
+    // the binding: rejected, locked, deferred and unverifiable attempts above leave it alone.
+    clearPropagatedCredential();
     SubjectStores.subjectStore().setCurrentSubject(subject, authenticationService.subjectType());
     audit(new LoginSucceeded(now(), SubjectKeyCanonicalizer.boundedForAudit(username),
         clientAddress, null));
@@ -344,7 +351,11 @@ public final class StandaloneLoginFlow<T, U> {
    *
    * <p>Afterwards - whatever the service did - the subject is removed from the
    * {@link eu.jsentinel.jcustos.authorization.api.SubjectStore} and the token credential slot
-   * is cleared. This also holds when reading the bound subject fails: the failure is logged as
+   * is cleared. With the default {@link ThreadLocalSubjectStore} the logout also ends the
+   * subject bindings on every other thread, such as one a task left on a pooled worker
+   * ({@link ThreadLocalSubjectStore#invalidateAll()}, SL179, since 00.87.00); a store made by
+   * {@link ThreadLocalSubjectStore#perThreadLogout()} removes the binding of the calling
+   * thread only, as before 00.87.00. This also holds when reading the bound subject fails: the failure is logged as
    * {@link #LOGOUT_SUBJECT_LOOKUP_FAILED} and treated as "no bound subject". Without a bound
    * subject nothing is called or audited, so a second {@code logout()} produces no second
    * event.
@@ -404,16 +415,39 @@ public final class StandaloneLoginFlow<T, U> {
 
   private void clearLocalState(Class<U> subjectType) {
     try {
-      SubjectStores.subjectStore().deleteCurrentSubject(subjectType);
+      try {
+        SubjectStores.subjectStore().deleteCurrentSubject(subjectType);
+      } finally {
+        endBindingsOnEveryThread();
+      }
     } finally {
       // V00.74: clear the propagation slot so a subsequent thread (or a
       // re-login in the same thread) starts without a stale credential.
-      // Best-effort: the SPI store may not be registered in setups that
-      // do not opt into V00.74 propagation. SL178: also when removing the
-      // binding failed.
-      JCustosServiceResolver.findTokenCredentialStore()
-          .ifPresent(eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore::clear);
+      // SL178: also when removing the binding failed.
+      clearPropagatedCredential();
     }
+  }
+
+  /**
+   * SL179 (CWE-613, CWE-226): a subject a task left bound on a pooled worker must not outlive the
+   * logout. The default {@link ThreadLocalSubjectStore} therefore ends the bindings on every
+   * thread; a store made by {@link ThreadLocalSubjectStore#perThreadLogout()} keeps the
+   * per-thread behaviour, and other stores are not touched.
+   */
+  private static void endBindingsOnEveryThread() {
+    if (SubjectStores.subjectStore() instanceof ThreadLocalSubjectStore threadLocal
+        && threadLocal.logoutEndsEveryThread()) {
+      threadLocal.invalidateAll();
+    }
+  }
+
+  /**
+   * Clears the token credential slot of the current thread (V00.74, SL177). Best-effort: the SPI
+   * store may not be registered in setups that do not opt into token propagation. Shared by
+   * {@link #logout()} and the success path of {@link #login(Object, String, String)}.
+   */
+  private static void clearPropagatedCredential() {
+    JCustosServiceResolver.findTokenCredentialStore().ifPresent(TokenCredentialStore::clear);
   }
 
   /**
@@ -422,6 +456,16 @@ public final class StandaloneLoginFlow<T, U> {
    * downstream HTTP calls. Convenience for the standalone / CLI demo
    * pattern (after a successful login, the caller has the token at
    * hand and binds it here).
+   *
+   * <p><strong>Lifetime of the binding (SL177, since 00.87.00).</strong> The
+   * binding belongs to the subject logged in at the time and lasts until the
+   * next successful {@link #login} or the next {@link #logout()} on this
+   * thread, both of which clear it. Bind the token <em>after</em>
+   * {@code login(...)} has returned {@link LoginResult.Success}; a token bound
+   * before is discarded by that login. A rejected, locked-out, deferred or
+   * unverifiable login leaves the binding of the current subject in place.
+   * Until 00.87.00 a second successful login on the same thread kept the token
+   * of the previous user, so it was forwarded on behalf of the new one.
    *
    * <p>Looks up the SPI-resolved
    * {@code TokenCredentialStore} (see Konzept §6.3).
