@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.components;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.PermissionGuard;
@@ -325,4 +327,45 @@ public final class SecuredVisibility {
     return CurrentSubject.currentRolesAndPermissions()
         .map(granted -> new JCustosView(granted, granted));
   }
+
+  /**
+   * The subject id under which an administration view audits a refused action (SL216, CWE-778):
+   * the subject bound to the session as {@link VaadinAuthenticationAssurance#boundSubject()}
+   * names it, otherwise the value of the registered {@code SubjectIdResolver}
+   * ({@link CurrentSubject#resolvedSubjectIdOf(Object)}) for {@link CurrentSubject#current()}.
+   * The roles and permissions are not consulted, so the id is also found when their lookup failed
+   * - the case in which the guard refuses. A failure of any lookup reads as empty and never
+   * prevents the refusal. The session, lockout, TOTP and security-key administration views use
+   * it alike.
+   *
+   * @return the acting subject id; empty when nobody is signed in or no id can be resolved
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static Optional<String> actingSubjectId() {
+    try {
+      Optional<String> bound = VaadinAuthenticationAssurance.boundSubject()
+          .map(subject -> subject.subject().value());
+      if (bound.isPresent()) {
+        return bound;
+      }
+      return CurrentSubject.current().flatMap(CurrentSubject::resolvedSubjectIdOf);
+    } catch (RuntimeException unresolvable) {
+      HasLogger.staticLogger().warn("The acting subject of a refused administration action could "
+          + "not be resolved ({}); the refusal is audited without it",
+          unresolvable.getClass().getName());
+      return Optional.empty();
+    }
+  }
+
+  /**
+   * SL216: the reason of an administration refusal with the reference of its target appended,
+   * {@code <reason> target=<target>}; evaluations compare the reason by its prefix.
+   */
+  static String reasonWithTarget(String reason, String target) {
+    return reason + AUDIT_TARGET_MARKER + target;
+  }
+
+  /** SL216: separates the reason of a refusal from the reference of its target. */
+  static final String AUDIT_TARGET_MARKER = " target=";
 }

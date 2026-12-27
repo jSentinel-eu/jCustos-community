@@ -101,8 +101,13 @@ import java.util.function.Function;
  * {@link TokenSink}) says so by name through
  * {@link #withoutUserAgentBinding(AuthorizationCodeFlow, TokenSink)}; a handler
  * built without a binding logs {@code oauth2/state-unbound} at construction.
- * The Vaadin adapter's {@code VaadinSessionStateStore} already binds state to
- * the {@code VaadinSession} and needs no extra step.
+ * The Vaadin adapter binds {@code state} the same way since 00.87.00 (SL220): the
+ * {@code VaadinSession} alone follows the container's session cookie, which a sibling
+ * subdomain can plant, so {@code VaadinSessionStateStore} also writes the
+ * {@code __Host-JCustosOAuth2State} cookie of {@code VaadinCallbackBinding} and
+ * {@code AbstractOAuth2CallbackView} requires it on the callback (opt-out:
+ * {@code userAgentBindingRequired()}). Up to 00.86.00 this sentence claimed the session
+ * binding was enough.
  *
  * <p><strong>Repeated parameters (JS-SEC-098, CWE-1041).</strong> Since 00.84.00
  * the handler reads the callback through

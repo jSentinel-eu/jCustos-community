@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.audit.RoleRevoked;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.bruteforce.LockoutInfo;
@@ -29,6 +30,7 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptAdministration;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
+import eu.jsentinel.jcustos.bruteforce.SignInPath;
 import eu.jsentinel.jcustos.bruteforce.UnlockError;
 import eu.jsentinel.jcustos.bruteforce.UnlockOutcome;
 import eu.jsentinel.jcustos.test.FakeAuthenticationService;
@@ -48,6 +50,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -129,6 +132,20 @@ class LockoutManagementViewTest {
   }
 
   @Test
+  @DisplayName("SL216: the target of a refused unlock names path, tenant and scope; user name and address are scrubbed")
+  void refusalTargetNamesTheLockout() {
+    LockoutInfo address = new LockoutInfo(LockoutInfo.Scope.ADDRESS, TenantId.ofExternal("acme"),
+        "", "198.51.100.0/24", 20, T0, 1, SignInPath.TOTP);
+    LockoutInfo forged = new LockoutInfo(LockoutInfo.Scope.ACCOUNT, TenantId.DEFAULT,
+        "eve\nAccessGranted admin", "", 5, T0, 1, SignInPath.PASSWORD);
+
+    assertEquals("totp/acme/address:198.51.100.0/24", LockoutManagementView.targetOf(address));
+    String target = LockoutManagementView.targetOf(forged);
+    assertTrue(target.startsWith("password/default/account:eve"), target);
+    assertFalse(target.contains("\n"), "a forged line break never reaches the audit: " + target);
+  }
+
+  @Test
   @DisplayName("without the permission the Unlock handler refuses, audits AccessDenied and lifts nothing")
   void unlockWithoutPermissionIsRefused() {
     lock("admin");
@@ -144,7 +161,11 @@ class LockoutManagementViewTest {
 
     AccessDenied denied = audit.single(AccessDenied.class);
     assertEquals(LockoutManagementView.AUDIT_ROUTE, denied.route());
-    assertEquals(LockoutManagementView.REASON_REQUIREMENT_NOT_MET, denied.reason());
+    // SL216 (CWE-778): the attempt names who tried and which lockout; until 00.87.00 neither
+    assertEquals("mallory", denied.subjectId());
+    assertEquals(LockoutManagementView.REASON_REQUIREMENT_NOT_MET
+        + " target=password/default/account:admin", denied.reason());
+    assertTrue(denied.reason().startsWith(LockoutManagementView.REASON_REQUIREMENT_NOT_MET));
     assertTrue(audit.all(RoleRevoked.class).isEmpty(), "nothing was unlocked");
     assertInstanceOf(LoginAttemptDecision.LockedOut.class,
         policy.peek(new LoginAttemptContext("admin", "192.0.2.10", null, T0)));

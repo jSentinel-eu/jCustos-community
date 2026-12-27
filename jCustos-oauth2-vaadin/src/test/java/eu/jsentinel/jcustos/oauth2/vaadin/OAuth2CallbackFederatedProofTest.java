@@ -147,7 +147,7 @@ class OAuth2CallbackFederatedProofTest {
         new HttpTokenEndpointClient(idp.tokenEndpoint(),
             new ClientAuthentication.NoneAuthentication("rp"), HttpClient.newHttpClient(),
             Instant::now),
-        new VaadinSessionStateStore());
+        BrowserCookieJar.around(new VaadinSessionStateStore()));
     CallbackView.token = null;
 
     Routes routes = new Routes();

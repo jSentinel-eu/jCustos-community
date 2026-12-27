@@ -26,6 +26,7 @@ import com.vaadin.flow.server.VaadinSession;
 import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.AccessGranted;
 import eu.jsentinel.jcustos.audit.ActionDenied;
+import eu.jsentinel.jcustos.audit.PolicyEvaluated;
 import eu.jsentinel.jcustos.audit.StepUpChallenged;
 import eu.jsentinel.jcustos.audit.StepUpSatisfied;
 import eu.jsentinel.jcustos.authentication.assurance.AssuranceStoreRefusal;
@@ -214,6 +215,42 @@ class StepUpGuardBrowserlessTest extends BrowserlessTest {
     assertEquals(StepUpRequirement.METHOD_MFA, challenged.method());
     assertEquals("alice", challenged.subjectId());
     assertTrue(audit.all(AccessDenied.class).isEmpty(), "nothing was refused");
+  }
+
+  @Test
+  @DisplayName("SL218: each navigation to a @SecureRoute(policy) writes exactly one PolicyEvaluated, the guard's look-ahead none")
+  void eachNavigation_writesOnePolicyEvaluated() {
+    installGuard();
+    signInWithPassword();
+    openHome();
+    audit.clear();
+
+    UI.getCurrent().navigate(SensitiveView.ROUTE);
+
+    PolicyEvaluated stepUp = audit.single(PolicyEvaluated.class);
+    assertEquals(FRESH, stepUp.policyName());
+    assertEquals("StepUpRequired", stepUp.decision());
+    assertEquals("alice", stepUp.subjectId());
+
+    audit.clear();
+    confirm();
+
+    PolicyEvaluated allowed = audit.single(PolicyEvaluated.class);
+    assertEquals(FRESH, allowed.policyName());
+    assertEquals("Allowed", allowed.decision(), "the repeated navigation is audited once as well");
+  }
+
+  @Test
+  @DisplayName("SL218: without a guard the refused navigation writes one PolicyEvaluated as well")
+  void withoutGuard_navigationWritesOnePolicyEvaluated() {
+    signInWithPassword();
+    openHome();
+    audit.clear();
+
+    UI.getCurrent().navigate(SensitiveView.ROUTE);
+
+    assertEquals(1, audit.all(PolicyEvaluated.class).stream()
+        .filter(event -> FRESH.equals(event.policyName())).count(), audit.events().toString());
   }
 
   @Test

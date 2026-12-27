@@ -72,7 +72,9 @@ public class MainView extends AppLayout {
       new VaadinLogoutService<>(
           SubjectStores.subjectStore(), RemoteUser.class,
           new DefaultVaadinLogoutGateway(),
-          "/" + MyLoginView.NAV,
+          // SL221: relative, so the browser resolves it below the application's base href; a
+          // leading slash would leave a context path such as /app behind
+          MyLoginView.NAV,
           /* closeVaadinSession= */ true,
           /* invalidateHttpSession= */ true);
 

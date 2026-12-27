@@ -112,6 +112,17 @@ import java.util.Optional;
  * login the same way (SL212, since 00.87.00), with the audit reason
  * {@code SnapshotCaptureFailed} and the refusal {@code oauth2/version-snapshot-failed}.
  *
+ * <p><strong>A throwing {@code onTokens} (SL214, CWE-384, since 00.87.00).</strong>
+ * {@link #onTokens(CallbackResult)} may throw to abandon a login. A {@link RuntimeException} from
+ * it ends the session like a failed rotation, even when a subject was bound before the throw:
+ * subject, snapshot and token credential cleared, {@code SessionInvalidated} audited with the
+ * reason {@value #REASON_ON_TOKENS_FAILED}, the session closed and the HTTP session invalidated,
+ * the refusal {@code oauth2/on-tokens-failed} audited, and the view forwards to
+ * {@link #errorTarget()}. Only the class of the exception is logged, never its message. This also
+ * covers {@code validateIdToken(...).getOrThrow()}. Up to 00.86.00 the exception left
+ * {@code beforeEnter}, Vaadin showed its error view in the same session, and a subject bound
+ * before the throw stayed on the pre-login session id.
+ *
  * <p><strong>Repeated parameters (JS-SEC-098, CWE-1041).</strong> The view reads the callback
  * with {@link AuthorizationCodeFlow.CallbackParams#fromMultiValued(Map)}, the factory the REST
  * adapter uses as well: a callback that repeats {@code state}, {@code code}, {@code error},
@@ -197,7 +208,7 @@ import java.util.Optional;
  * fixed reason code: {@code oauth2/callback-refused} for refused parameters,
  * {@code oauth2/step-up-expired} for the callback of a step-up that no longer waits,
  * {@code oauth2/id-token-...} for a refused ID token, {@code oauth2/rotation-failed} for a failed
- * rotation, and {@code oauth2/state-invalid}, {@code oauth2/issuer-mismatch},
+ * rotation, {@code oauth2/on-tokens-failed} for a throwing {@code onTokens} (SL214), and {@code oauth2/state-invalid}, {@code oauth2/issuer-mismatch},
  * {@code oauth2/authorization-denied} or {@code oauth2/token-endpoint} for the errors of the flow.
  * Refusals are throttled per reason and client address (one {@code LoginFailed} a second, the
  * rest counted in one {@code RateLimitExceeded}). A completed login that is no step-up is audited
@@ -252,6 +263,20 @@ public abstract class AbstractOAuth2CallbackView extends Div
   @ExperimentalJCustosApi
   public static final String REASON_STEP_UP_UNVERIFIED = "FederatedStepUpUnverified";
 
+  /**
+   * Audit reason when the session is ended because {@link #onTokens(CallbackResult)} threw a
+   * {@link RuntimeException} (SL214): whatever it bound before - a subject, a token credential -
+   * is undone, and the view forwards to {@link #errorTarget()}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_ON_TOKENS_FAILED = "OnTokensFailed";
+
+  /** SL220: one {@code oauth2/state-unbound} line a minute for views without the binding. */
+  private static final RateLimitedWarning UNBOUND_STATE_WARNING =
+      new RateLimitedWarning(Duration.ofMinutes(1));
+
   /** SL183: one {@code oauth2/login-unaudited} line a minute for all callback views. */
   private static final RateLimitedWarning LOGIN_UNAUDITED_WARNING =
       new RateLimitedWarning(Duration.ofMinutes(1));
@@ -280,6 +305,10 @@ public abstract class AbstractOAuth2CallbackView extends Div
    * expectations with {@code IdTokenExpectations.forRequest(issuer, audience, result)}. Bind no
    * subject when that validation fails; should one be bound regardless, the view ends the session
    * once {@code onTokens} returns ({@value #REASON_ID_TOKEN_REFUSED}).
+   *
+   * <p>The method may throw a {@link RuntimeException} to abandon the login (SL214, since
+   * 00.87.00): the view then ends the session with {@value #REASON_ON_TOKENS_FAILED}, even when a
+   * subject was bound before the throw, and forwards to {@link #errorTarget()}.
    */
   protected abstract void onTokens(CallbackResult result);
 
@@ -329,9 +358,10 @@ public abstract class AbstractOAuth2CallbackView extends Div
    * {@code SessionInvalidated} audited with {@value #REASON_ID_TOKEN_REFUSED}, session closed and
    * HTTP session invalidated - no facts are recorded and the view forwards to
    * {@link #errorTarget()}, never to {@link #successTarget()}. This holds even when
-   * {@code onTokens} bound a subject before the call or ignores the returned failure; bind the
-   * subject only after a success all the same. The failure is logged with its code, never with
-   * the token.
+   * {@code onTokens} bound a subject before the call or ignores the returned failure, and when
+   * {@code onTokens} throws on the failure - for instance through {@code getOrThrow()} - the
+   * session is ended as well, with {@value #REASON_ON_TOKENS_FAILED} (SL214); bind the subject only
+   * after a success all the same. The failure is logged with its code, never with the token.
    *
    * @param result    the callback outcome handed to {@code onTokens}
    * @param validator the ID-token validator of the identity provider
@@ -433,12 +463,24 @@ public abstract class AbstractOAuth2CallbackView extends Div
     idTokenRefused = false;
     idTokenRefusalCode = null;
     AuthorizationCodeFlow.CallbackParams params = callback.getOrThrow();
+    // SL220 (CWE-352, CWE-565): the state must belong to this browser, not only to the session
+    // its cookie names - before the step-up is taken and before the flow consumes the state
+    if (!stateBoundToBrowser(params.state())) {
+      logger().warn("{}: the callback carries no matching binding cookie {}; refused, the state "
+          + "is left unconsumed", VaadinCallbackBinding.LOG_STATE_UNBOUND,
+          VaadinCallbackBinding.COOKIE_NAME);
+      auditRefused(FederatedLoginAudit.REASON_BINDING_MISMATCH);
+      event.forwardTo(errorTarget());
+      return;
+    }
     // B4: a step-up started with FederatedStepUp is recognised by its state; it is taken before
     // the flow runs, so it is gone whatever the callback turns out to be
     Optional<FederatedStepUp.Entry> stepUp =
         FederatedStepUp.take(VaadinSession.getCurrent(), params.state());
     Result<CallbackResult, OAuth2Error> result = flow().handleCallback(params);
     if (result.isSuccess()) {
+      // SL220: the state is consumed; its binding cookie has served
+      clearBindingCookie();
       CallbackResult tokens = result.toOptional().orElseThrow();
       if (stepUp.isEmpty() && FederatedStepUp.isStepUpNonce(tokens.nonce())) {
         // B4: the callback of a step-up that is no longer remembered (expired after PENDING_TTL,
@@ -451,7 +493,14 @@ public abstract class AbstractOAuth2CallbackView extends Div
         event.forwardTo(errorTarget());
         return;
       }
-      onTokens(tokens);
+      try {
+        onTokens(tokens);
+      } catch (RuntimeException onTokensFailure) {
+        // SL214 (CWE-384, CWE-460): a throwing onTokens may have bound a subject already; left
+        // alone it would stay on the pre-login session id, outside rotation, audit and policy
+        abortAfterOnTokensFailure(onTokensFailure, event);
+        return;
+      }
       if (idTokenRefused) {
         // G17: a refused ID token is a failed login. Fail closed like a failed rotation: the base
         // cannot know whether onTokens bound a subject before validating or ignored the refusal,
@@ -525,6 +574,94 @@ public abstract class AbstractOAuth2CallbackView extends Div
       }
       auditRefused(FederatedLoginAudit.reasonFor(result.fold(ok -> (OAuth2Error) null, e -> e)));
       event.forwardTo(errorTarget());
+    }
+  }
+
+  /**
+   * SL214: ends the login after {@link #onTokens(CallbackResult)} threw. Only the class of the
+   * exception is logged - its message may carry claims or tokens (RF33). The session is ended
+   * like after a failed rotation; should that fail as well, the HTTP session is invalidated as a
+   * last resort. The view forwards to {@link #errorTarget()} in every case.
+   */
+  private void abortAfterOnTokensFailure(RuntimeException onTokensFailure, BeforeEnterEvent event) {
+    logger().warn("OAuth2 login aborted: onTokens failed with {}; the session is ended",
+        onTokensFailure.getClass().getName());
+    idTokenRefused = false;
+    idTokenRefusalCode = null;
+    pendingFacts = null;
+    pendingUpstream = null;
+    try {
+      VaadinSessionRevocation.endCurrentSession(REASON_ON_TOKENS_FAILED);
+    } catch (RuntimeException endFailure) {
+      logger().warn("OAuth2 login aborted: the session could not be ended after onTokens failed "
+          + "({}); the HTTP session is invalidated", endFailure.getClass().getName());
+      invalidateCurrentHttpSession();
+    }
+    auditRefused(FederatedLoginAudit.REASON_ON_TOKENS_FAILED);
+    event.forwardTo(errorTarget());
+  }
+
+  /** SL214: the last resort when the session cannot be ended the regular way. */
+  private void invalidateCurrentHttpSession() {
+    try {
+      VaadinSession session = VaadinSession.getCurrent();
+      WrappedSession wrapped = session == null ? null : session.getSession();
+      if (wrapped != null) {
+        wrapped.invalidate();
+      }
+    } catch (RuntimeException invalidateFailure) {
+      logger().warn("OAuth2 login aborted: the HTTP session could not be invalidated ({})",
+          invalidateFailure.getClass().getName());
+    }
+  }
+
+  /**
+   * Whether the callback must carry the {@code __Host-JCustosOAuth2State} cookie of
+   * {@link VaadinCallbackBinding} that matches its {@code state} (SL220, CWE-352, CWE-565). With
+   * the default {@code true} a callback without the cookie, with two of them or with the cookie of
+   * another {@code state} is refused before the flow runs: WARN
+   * {@value VaadinCallbackBinding#LOG_STATE_UNBOUND}, audit reason
+   * {@link FederatedLoginAudit#REASON_BINDING_MISMATCH}, forward to {@link #errorTarget()}, and the
+   * state stays unconsumed for the browser that started the login.
+   *
+   * <p>Override with {@code false} only for a deliberately different binding of the state to the
+   * browser - a {@code __Host-}-prefixed session cookie, say. The first callback without the
+   * binding then logs {@value VaadinCallbackBinding#LOG_STATE_UNBOUND} once per minute for all
+   * views, as {@code OAuth2CallbackHandler.withoutUserAgentBinding} does for REST.
+   *
+   * @return {@code true} by default
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  protected boolean userAgentBindingRequired() {
+    return true;
+  }
+
+  /** SL220: whether the state is bound to the browser, or the binding is switched off. */
+  private boolean stateBoundToBrowser(String state) {
+    if (!userAgentBindingRequired()) {
+      UNBOUND_STATE_WARNING.occurred(count -> logger().warn("{}: userAgentBindingRequired() is "
+          + "false; the callback state is bound to the session cookie only and is open to login "
+          + "CSRF from a sibling subdomain ({} so far)", VaadinCallbackBinding.LOG_STATE_UNBOUND,
+          count));
+      return true;
+    }
+    try {
+      return VaadinCallbackBinding.matches(state);
+    } catch (RuntimeException bindingFailure) {
+      logger().warn("{}: the binding cookie could not be checked ({})",
+          VaadinCallbackBinding.LOG_STATE_UNBOUND, bindingFailure.getClass().getName());
+      return false;
+    }
+  }
+
+  private void clearBindingCookie() {
+    try {
+      VaadinCallbackBinding.clear();
+    } catch (RuntimeException clearFailure) {
+      // the cookie expires with the state anyway
+      logger().debug("the binding cookie could not be deleted ({})",
+          clearFailure.getClass().getName());
     }
   }
 

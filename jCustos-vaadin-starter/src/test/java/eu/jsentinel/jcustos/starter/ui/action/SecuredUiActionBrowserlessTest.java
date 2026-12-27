@@ -11,6 +11,7 @@
 package eu.jsentinel.jcustos.starter.ui.action;
 
 import eu.jsentinel.jcustos.audit.ActionDenied;
+import eu.jsentinel.jcustos.audit.PolicyEvaluated;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
@@ -21,6 +22,7 @@ import eu.jsentinel.jcustos.components.SecuredVisibility;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.policy.api.Policy;
 import eu.jsentinel.jcustos.policy.impl.InMemoryPolicyRegistry;
+import eu.jsentinel.jcustos.policy.impl.RequiresPolicyEvaluator;
 import eu.jsentinel.jcustos.starter.ui.SecuredUi;
 import eu.jsentinel.jcustos.test.FakeAuthenticationService;
 import eu.jsentinel.jcustos.test.FakeAuthorizationService;
@@ -36,12 +38,15 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -202,6 +207,92 @@ class SecuredUiActionBrowserlessTest extends BrowserlessTest {
     assertTrue(panel.isVisible(), "precondition: the panel was not re-evaluated yet");
     SecuredVisibility.refreshAll(UI.getCurrent());
     assertFalse(panel.isVisible(), "the policy binding of SecuredUi.component is refreshed as well");
+  }
+
+  @Test
+  @DisplayName("SL218: a policy click writes one PolicyEvaluated with operation click; visibility evaluations write none")
+  void policyClick_isAuditedAsPolicyDecision() {
+    AtomicBoolean releaseAllowed = new AtomicBoolean(true);
+    List<String> operations = new ArrayList<>();
+    InMemoryPolicyRegistry policies = new InMemoryPolicyRegistry();
+    policies.register(Policy.named("documents.release").allowIf(context -> {
+      operations.add(context.accessContext().operation());
+      return releaseAllowed.get();
+    }).deny("release window closed").build());
+    JCustosServiceResolver.setPolicyRegistry(policies);
+    Button release = SecuredUi.action(new Button("Release"), click -> deletions.incrementAndGet())
+        .requiresPolicy("documents.release")
+        .bind();
+    UI.getCurrent().add(release);
+    SecuredVisibility.refreshAll(UI.getCurrent());
+    assertTrue(audit.all(PolicyEvaluated.class).isEmpty(),
+        "install, attach and refresh evaluate the visibility without an audit event");
+
+    test(release).click();
+
+    assertEquals(1, deletions.get());
+    PolicyEvaluated allowed = audit.single(PolicyEvaluated.class);
+    assertEquals("documents.release", allowed.policyName());
+    assertEquals("Allowed", allowed.decision());
+    assertEquals("alice", allowed.subjectId());
+    assertEquals("click", operations.getLast(), "the policy can tell the click from the visibility");
+    assertTrue(operations.contains("evaluate"));
+
+    audit.clear();
+    releaseAllowed.set(false);
+    test(release).click();
+
+    assertEquals(1, deletions.get());
+    PolicyEvaluated denied = audit.single(PolicyEvaluated.class);
+    assertEquals("Denied", denied.decision());
+    assertEquals("release window closed", denied.reason());
+    assertEquals("requiresPolicy(documents.release)", audit.single(ActionDenied.class).action());
+  }
+
+  @Test
+  @DisplayName("SL218: a policy click without a subject is audited as Denied no-subject; the policy is not asked")
+  void policyClickWithoutSubject_isAuditedAsNoSubject() {
+    AtomicInteger asked = new AtomicInteger();
+    InMemoryPolicyRegistry policies = new InMemoryPolicyRegistry();
+    policies.register(Policy.named("documents.release").allowIf(context -> {
+      asked.incrementAndGet();
+      return true;
+    }).build());
+    JCustosServiceResolver.setPolicyRegistry(policies);
+    Button release = SecuredUi.action(new Button("Release"), click -> deletions.incrementAndGet())
+        .requiresPolicy("documents.release")
+        .bind();
+    UI.getCurrent().add(release);
+    int askedWhileRendering = asked.get();
+    subjects.deleteCurrentSubject(String.class);
+    release.setEnabled(true);
+
+    test(release).click();
+
+    assertEquals(0, deletions.get());
+    assertEquals(askedWhileRendering, asked.get(), "without a subject the policy is not consulted");
+    PolicyEvaluated denied = audit.single(PolicyEvaluated.class);
+    assertEquals("Denied", denied.decision());
+    assertEquals(RequiresPolicyEvaluator.REASON_NO_SUBJECT, denied.reason());
+    assertNull(denied.subjectId());
+  }
+
+  @Test
+  @DisplayName("SL218: a click on an unknown policy is refused and audited as Denied")
+  void policyClickOnUnknownPolicy_isAuditedAsDenied() {
+    JCustosServiceResolver.setPolicyRegistry(new InMemoryPolicyRegistry());
+    Button release = SecuredUi.action(new Button("Release"), click -> deletions.incrementAndGet())
+        .requiresPolicy("documents.unknown")
+        .bind();
+    UI.getCurrent().add(release);
+    release.setEnabled(true);
+
+    test(release).click();
+
+    assertEquals(0, deletions.get());
+    PolicyEvaluated denied = audit.single(PolicyEvaluated.class);
+    assertEquals("documents.unknown", denied.policyName());
+    assertEquals("Denied", denied.decision());
   }
 
   @Test

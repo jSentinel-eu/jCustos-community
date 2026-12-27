@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
 import eu.jsentinel.jcustos.identity.oidc.RpInitiatedLogoutInitiator;
 import eu.jsentinel.jcustos.logout.LogoutScope;
+import eu.jsentinel.jcustos.logout.vaadin.VaadinLoginRoute;
 import eu.jsentinel.jcustos.oidc.api.LogoutInitiator;
 import eu.jsentinel.jcustos.oidc.api.LogoutRequest;
 import eu.jsentinel.jcustos.oidc.api.PostLogoutRedirectRefusedException;
@@ -39,7 +40,6 @@ import com.vaadin.flow.component.html.Paragraph;
 import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.BeforeEnterObserver;
 import com.vaadin.flow.router.RouteConfiguration;
-import com.vaadin.flow.server.VaadinRequest;
 import com.vaadin.flow.server.VaadinSession;
 import com.vaadin.flow.server.WrappedSession;
 
@@ -234,22 +234,18 @@ public abstract class AbstractOidcLogoutView extends Div implements BeforeEnterO
    * only decides what the user sees afterwards.
    *
    * @return a location for {@code Page.setLocation}; the default is the login route below
-   *     the context path of the current request,
-   *     {@code contextPath + "/" + JCustosServiceResolver.loginRouteName()} - until the exit
-   *     review of 00.84.00 the context path was left out, and an application deployed under
-   *     one sent the user to a page outside it (XR09-4). An application whose Vaadin servlet
-   *     is not mapped to the root of its context overrides this method.
+   *     the context path of the current request and, since 00.87.00 (SL221), below the prefix
+   *     of a Vaadin servlet mapped to a path such as {@code /ui/*}:
+   *     {@link VaadinLoginRoute#loginLocation()}, the target {@code VaadinLogoutService} uses as
+   *     well. Until the exit review of 00.84.00 the context path was left out, and an
+   *     application deployed under one sent the user to a page outside it (XR09-4); until
+   *     00.86.00 the servlet prefix was left out, and without a current request the target was
+   *     {@code /} plus the route name, which the browser resolves against the root of the host
+   *     - it is now the bare route name, resolved against the application's {@code base href}.
    * @since 00.84.00
    */
   protected String localLogoutTarget() {
-    return contextPath() + "/" + JCustosServiceResolver.loginRouteName();
-  }
-
-  /** @return the context path of the current request; empty at the root and without a request */
-  private static String contextPath() {
-    VaadinRequest request = VaadinRequest.getCurrent();
-    String contextPath = request == null ? null : request.getContextPath();
-    return contextPath == null ? "" : contextPath;
+    return VaadinLoginRoute.loginLocation();
   }
 
   /**
@@ -378,18 +374,27 @@ public abstract class AbstractOidcLogoutView extends Div implements BeforeEnterO
           + "ended and the browser is sent to the local logout target instead of the identity "
           + "provider.", LOG_LOGOUT_REDIRECT_FAILED, redirectFailure.getClass().getName());
     } finally {
+      // SL221: the local target is resolved while request and session are intact - after the
+      // teardown the request that carries context path and servlet prefix may be gone
+      String target = redirect != null ? redirect : localTargetOrNull();
       tearDownLocalIdentity(session);
-      sendBrowserTo(ui, redirect);
+      sendBrowserTo(ui, target);
       closeAndInvalidate(session);
     }
   }
 
-  private void sendBrowserTo(UI ui, String redirect) {
+  private String localTargetOrNull() {
     try {
-      String target = redirect;
-      if (target == null) {
-        target = localLogoutTarget();
-      }
+      return localLogoutTarget();
+    } catch (RuntimeException targetFailure) {
+      logger().warn("OIDC logout: the local logout target could not be computed: {}",
+          targetFailure.getClass().getName());
+      return null;
+    }
+  }
+
+  private void sendBrowserTo(UI ui, String target) {
+    try {
       if (ui != null && target != null) {
         ui.getPage().setLocation(target);
       }

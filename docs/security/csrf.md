@@ -19,6 +19,7 @@ jCustos surfaces are exposed, what protects them, and what you have to switch on
 | REST endpoints with `Authorization: Bearer` (the documented REST path, the `jcustos-rest` skills) | header set by the client | not needed (see below) | none |
 | REST endpoints whose session rides on a cookie | cookie | `RestOriginGuard`, opt-in since 00.84.00 | install the guard, run it first in the router |
 | OAuth2 REST callback (login CSRF) | `state` bound to a `__Host-` cookie | `CallbackStateBinding`, on by default since 00.84.00 (SA20, JS-SEC-120) | none |
+| OAuth2 Vaadin callback (login CSRF) | `state` bound to a `__Host-` cookie | `VaadinCallbackBinding`: `VaadinSessionStateStore` sets `__Host-JCustosOAuth2State` (SHA-256 of `state`), `AbstractOAuth2CallbackView` requires it, on by default since 00.87.00 (SL220) | none with `VaadinSessionStateStore`; a `StateStore` of your own calls `VaadinCallbackBinding.bind(state, ttl)`; serve the login over HTTPS (or `localhost`) |
 | OIDC logout, REST (`OidcLogoutHandler`) | cookie | `POST` only plus the `Origin` check of `RestOriginGuard` (SA47, JS-SEC-147) | map the route as `POST` |
 | OIDC logout, Vaadin (`AbstractOidcLogoutView`) | Vaadin session | single-use token from `logoutLocation(...)` (SA47, JS-SEC-147) | build sign-out links with `logoutLocation(...)` |
 | Vaadin UI: server round trips, push, uploads | Vaadin session | Vaadin's own CSRF token (see below) | none; never set `disable-xsrf-protection` |

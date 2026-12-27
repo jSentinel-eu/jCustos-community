@@ -30,6 +30,7 @@ import com.vaadin.flow.i18n.LocaleChangeEvent;
 import com.vaadin.flow.i18n.LocaleChangeObserver;
 import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -426,7 +427,10 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
    * current subject satisfies the requirement this view
    * was constructed with and, in a tenant scope, {@code info} belongs to the administrator's
    * tenant (SC013), attributing the unlock to that subject. A refused attempt is audited as
-   * {@code AccessDenied} and changes nothing.
+   * {@code AccessDenied} and changes nothing; since 00.87.00 (SL216) the event names the acting
+   * subject, as far as it can be resolved, and its reason carries the lockout:
+   * {@code lockout-management:requirement-not-met target=<path>/<tenant>/account:<user name>}
+   * (or {@code address:<address>}), likewise for {@code lockout-management:tenant-mismatch}.
    *
    * @param info the lockout to lift
    * @return the outcome of the unlock; empty when the guard refused it
@@ -438,7 +442,7 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
           .map(v -> SecuredVisibility.isAllowed(requirement, v.roles(), v.permissions()))
           .orElse(false);
       if (!allowed) {
-        auditRefusedUnlock(REASON_REQUIREMENT_NOT_MET, null);
+        auditRefusedUnlock(REASON_REQUIREMENT_NOT_MET, info);
         status.setText(tr(KEY_STATUS_REFUSED, FALLBACK_STATUS_REFUSED));
         return Optional.empty();
       }
@@ -450,7 +454,7 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
       // SC013 (CWE-639): the administrator's tenant, resolved now, decides - not the grid
       Optional<TenantId> tenant = servedTenant();
       if (tenant.isEmpty() || !tenant.get().equals(info.tenant())) {
-        auditRefusedUnlock(REASON_TENANT_MISMATCH, actor);
+        auditRefusedUnlock(REASON_TENANT_MISMATCH, info);
         status.setText(tr(KEY_STATUS_REFUSED_TENANT, FALLBACK_STATUS_REFUSED_TENANT));
         return Optional.empty();
       }
@@ -477,15 +481,35 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
         .filter(tenant -> administration.separatesTenants() || TenantId.DEFAULT.equals(tenant));
   }
 
-  private void auditRefusedUnlock(String reason, String actor) {
+  /**
+   * Audits a refused unlock (SL216, CWE-778, since 00.87.00): under the acting subject
+   * ({@link SecuredVisibility#actingSubjectId()}; {@code null} when nobody is signed in or no id
+   * can be resolved), with the lockout appended to the reason - {@link #targetOf(LockoutInfo)}.
+   */
+  private void auditRefusedUnlock(String reason, LockoutInfo target) {
+    String actor = SecuredVisibility.actingSubjectId().orElse(null);
     try {
       JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-      sink.publish(new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE, reason));
+      sink.publish(new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE,
+          SecuredVisibility.reasonWithTarget(reason, targetOf(target))));
     } catch (RuntimeException auditFailure) {
       // SL210 (XR09-3, CWE-532): the class only - the message of the sink may name the account
       logger().warn("lockout-management: AccessDenied audit for a refused unlock failed: {}",
           auditFailure.getClass().getName());
     }
+  }
+
+  /**
+   * SL216: the lockout a refused unlock aimed at, in the form of the unlock audit -
+   * {@code <path>/<tenant>/account:<user name>} or {@code <path>/<tenant>/address:<address>}, the
+   * user name or address scrubbed and bounded like every audit field.
+   */
+  static String targetOf(LockoutInfo info) {
+    boolean address = info.scope() == LockoutInfo.Scope.ADDRESS;
+    String key = address ? info.address() : info.userName();
+    return info.path().code() + "/" + info.tenant().value() + "/"
+        + (address ? "address:" : "account:")
+        + LogFieldScrubber.scrubAndBound(key == null ? "" : key);
   }
 
   /** @return the requirement the Unlock guard enforces; empty when none */

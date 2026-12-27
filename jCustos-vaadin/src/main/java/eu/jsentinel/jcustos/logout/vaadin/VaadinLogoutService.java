@@ -193,8 +193,12 @@ public final class VaadinLogoutService<U> implements LogoutService {
 
   /**
    * Convenience: full-invalidate logout (close VaadinSession + invalidate
-   * HttpSession) targeting {@code "/" + JCustosServiceResolver.loginRouteName()}
-   * (JS-SEC-084; was a hard-coded {@code "/login"}).
+   * HttpSession) targeting the login route below the context and servlet path of
+   * the current request, {@link VaadinLoginRoute#loginLocation()} - for instance
+   * {@code /app/login} (SL221, CWE-684, since 00.87.00; until 00.86.00
+   * {@code "/" + JCustosServiceResolver.loginRouteName()}, which left the context
+   * path out and sent an application deployed under {@code /app} to
+   * {@code https://host/login}; JS-SEC-084 replaced a hard-coded {@code "/login"}).
    *
    * <p>{@link LogoutScope#AllSessionsOfSubject} ends the subject's sessions through
    * {@link VaadinSessionRevocation} - on this node with a registered
@@ -208,11 +212,12 @@ public final class VaadinLogoutService<U> implements LogoutService {
 
   /**
    * Convenience constructor with a custom gateway: closes the Vaadin session,
-   * invalidates the HTTP session and redirects to {@code "/" +
-   * JCustosServiceResolver.loginRouteName()}, resolved at logout time
+   * invalidates the HTTP session and redirects to
+   * {@link VaadinLoginRoute#loginLocation()}, resolved at logout time
    * (JS-SEC-084, CWE-684) - an application that configured
    * {@code .loginRoute("signin")} is sent there, not to a hard-coded
-   * {@code /login}.
+   * {@code /login}, and since 00.87.00 (SL221) below its context path and the
+   * prefix of its Vaadin servlet, for instance {@code /app/signin}.
    *
    * <p>{@link LogoutScope#AllSessionsOfSubject}: as the two-argument constructor (SB26).
    *
@@ -224,7 +229,7 @@ public final class VaadinLogoutService<U> implements LogoutService {
   public VaadinLogoutService(SubjectStore subjectStore, Class<U> subjectType,
                              VaadinLogoutGateway gateway) {
     this(subjectStore, subjectType, gateway,
-        () -> "/" + JCustosServiceResolver.loginRouteName(), true, true,
+        VaadinLoginRoute::loginLocation, true, true,
         new InMemorySubjectSessionRegistry(), false);
   }
 
@@ -236,8 +241,14 @@ public final class VaadinLogoutService<U> implements LogoutService {
    * @param subjectType                   subject type token
    * @param gateway                       Vaadin gateway (redirect /
    *                                      session-invalidate seam)
-   * @param targetRoute                   route to redirect to after
-   *                                      logout
+   * @param targetRoute                   location to redirect to after
+   *                                      logout, handed to
+   *                                      {@code Page.setLocation} unchanged:
+   *                                      give it relative or with the context
+   *                                      path ({@link VaadinLoginRoute#loginLocation()}
+   *                                      resolves the login route) - a leading
+   *                                      slash is resolved against the root of
+   *                                      the host (SL221)
    * @param closeVaadinSessionOnLogout    if {@code true},
    *                                      {@link VaadinLogoutGateway#closeVaadinSession()}
    *                                      runs after subject removal
@@ -275,7 +286,8 @@ public final class VaadinLogoutService<U> implements LogoutService {
    *                                      {@link LogoutScope#CurrentSession}
    * @param subjectType                   subject type token
    * @param gateway                       Vaadin gateway
-   * @param targetRoute                   route to redirect to after logout
+   * @param targetRoute                   location to redirect to after logout, handed to
+   *                                      {@code Page.setLocation} unchanged (see above, SL221)
    * @param closeVaadinSessionOnLogout    close VaadinSession flag
    * @param invalidateHttpSessionOnLogout invalidate HttpSession flag
    * @param registry                      session registry used for

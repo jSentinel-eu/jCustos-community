@@ -509,7 +509,8 @@ public final class SecuredUi {
         // S5b: an action may offer the step-up - it evaluates the policy again at the click
         PolicyVisibility.install(component, policy, mode, true);
         reapply = () -> PolicyVisibility.applyOnce(component, policy, mode, true);
-        permitted = () -> PolicyVisibility.isAllowed(policy);
+        // SL218: the click is a policy decision and audited as one (PolicyEvaluated)
+        permitted = () -> PolicyVisibility.isClickAllowed(policy);
         action = "requiresPolicy(" + policy + ")";
         stepUpPolicy = policy;
       } else {

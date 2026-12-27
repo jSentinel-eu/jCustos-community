@@ -48,6 +48,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
+import java.util.ArrayList;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -338,7 +339,7 @@ public final class StepUpGuard
     if (challenger().isEmpty()) {
       return;
     }
-    Optional<StepUpRequirement> requirement = requirementOf(event);
+    Optional<StepUpRequirement> requirement = requirementOf(event, true);
     if (requirement.isEmpty()) {
       return;
     }
@@ -361,7 +362,9 @@ public final class StepUpGuard
     logger().debug("step-up/dialog: {} needs a fresh proof (round {})", route, round);
     challenge(requirement, route,
         () -> {
-          Optional<StepUpRequirement> next = requirementOf(step.event);
+          // SL218: audited only when the guard asks again; otherwise the AuthorizationListener
+          // decides - and audits - the continued navigation
+          Optional<StepUpRequirement> next = requirementOf(step.event, round < MAX_ROUNDS);
           if (next.isPresent() && round < MAX_ROUNDS) {
             challengeNavigation(step, next.get(), round + 1);
           } else {
@@ -441,6 +444,17 @@ public final class StepUpGuard
    * including a failure, is left to the {@code AuthorizationListener}.
    */
   private Optional<StepUpRequirement> requirementOf(BeforeEvent event) {
+    return requirementOf(event, false);
+  }
+
+  /**
+   * {@link #requirementOf(BeforeEvent)}; with {@code takesOver} the guard is about to hold the
+   * navigation for the step-up itself, so that no {@code AuthorizationListener} decides it: then
+   * the {@code PolicyEvaluated} events of the decisions it acted on are written (SL218, CWE-778),
+   * once per navigation and without evaluating the policies again. A navigation the guard leaves
+   * to the {@code AuthorizationListener} is audited there.
+   */
+  private Optional<StepUpRequirement> requirementOf(BeforeEvent event, boolean takesOver) {
     try {
       List<RouteRestrictionResolver.Restriction> restrictions =
           resolver().resolve(event.getNavigationTarget(), event.getLayouts());
@@ -450,9 +464,13 @@ public final class StepUpGuard
       AccessContext context = contextFactory().create(event);
       SecureRouteEvaluator evaluator = new SecureRouteEvaluator();
       StepUpRequirement first = null;
+      List<SecureRouteEvaluator.Preview> previews = new ArrayList<>(restrictions.size());
       for (RouteRestrictionResolver.Restriction restriction : restrictions) {
-        SecureRouteEvaluator.Assessment assessment =
-            evaluator.assess(context, (SecureRoute) restriction.annotation());
+        // SL218: a look-ahead - the event is written only when the guard holds the navigation
+        SecureRouteEvaluator.Preview preview =
+            evaluator.preview(context, (SecureRoute) restriction.annotation());
+        previews.add(preview);
+        SecureRouteEvaluator.Assessment assessment = preview.assessment();
         switch (assessment.decision()) {
           case AuthorizationDecision.Granted ignored -> { }
           case AuthorizationDecision.StepUpRequired ignored -> {
@@ -467,6 +485,9 @@ public final class StepUpGuard
             return Optional.empty();
           }
         }
+      }
+      if (first != null && takesOver) {
+        previews.forEach(SecureRouteEvaluator.Preview::publishAudit);
       }
       return Optional.ofNullable(first);
     } catch (RuntimeException evaluationFailure) {

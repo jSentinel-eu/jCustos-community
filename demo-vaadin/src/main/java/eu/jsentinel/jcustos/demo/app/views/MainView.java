@@ -260,7 +260,9 @@ public class MainView
       new eu.jsentinel.jcustos.logout.vaadin.VaadinLogoutService<>(
           SubjectStores.subjectStore(), MyUser.class,
           new eu.jsentinel.jcustos.logout.vaadin.DefaultVaadinLogoutGateway(),
-          "/" + MyLoginView.NAV,
+          // SL221: relative, so the browser resolves it below the application's base href; a
+          // leading slash would leave a context path such as /app behind
+          MyLoginView.NAV,
           /* closeVaadinSession= */ true,
           /* invalidateHttpSession= */ true);
 

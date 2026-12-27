@@ -185,7 +185,9 @@ class VaadinLogoutServiceTest {
     new VaadinLogoutService<>(new RecordingSubjectStore(), String.class, gateway)
         .logout(alice, LogoutScope.CurrentSession);
 
-    assertEquals("/signin", gateway.redirectTarget);
+    // SL221: without a current request the route is relative, resolved against the base href;
+    // with one it lies below the context path (VaadinLogoutServiceContextPathTest)
+    assertEquals("signin", gateway.redirectTarget);
     assertEquals(1, gateway.closedVaadin);
     assertEquals(1, gateway.invalidatedHttp);
   }

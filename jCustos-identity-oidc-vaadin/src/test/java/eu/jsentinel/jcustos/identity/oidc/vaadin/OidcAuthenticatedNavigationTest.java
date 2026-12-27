@@ -158,7 +158,7 @@ class OidcAuthenticatedNavigationTest {
         new HttpTokenEndpointClient(idp.tokenEndpoint(),
             new ClientAuthentication.NoneAuthentication(CLIENT_ID),
             HttpClient.newHttpClient(), Instant::now),
-        new VaadinSessionStateStore());
+        BrowserCookieJar.around(new VaadinSessionStateStore()));
     NimbusJwtValidator jwt = new NimbusJwtValidator(
         AlgorithmProfile.STRICT_MODERN.toAllowList(), new HttpJwksClient(idp.jwksUri()),
         new ClaimExpectations(Optional.of(issuer), Set.of(CLIENT_ID),
@@ -166,6 +166,7 @@ class OidcAuthenticatedNavigationTest {
         Instant::now);
     idTokenValidator = new DefaultIdTokenValidator(jwt, Instant::now);
     CallbackView.recorded = null;
+    CallbackView.bindingRequired = true;
 
     Routes routes = new Routes();
     routes.getRoutes().addAll(List.of(CallbackView.class, LandingView.class, ErrorLandingView.class,
@@ -297,7 +298,9 @@ class OidcAuthenticatedNavigationTest {
   void failedRotation_recordsNoFacts() {
     idp.withIdTokenClaims(Map.of("sub", "alice", "acr", "mfa"));
     String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
-    // no request is bound: there is nothing whose session id could be changed
+    // no request is bound: there is nothing whose session id could be changed - and no cookie
+    // either, so the SL220 browser binding is switched off for this test of the rotation
+    CallbackView.bindingRequired = false;
     VaadinRequest request = VaadinRequest.getCurrent();
     CurrentInstance.set(VaadinRequest.class, null);
     try {
@@ -414,6 +417,12 @@ class OidcAuthenticatedNavigationTest {
   @Route("sb82/callback")
   public static class CallbackView extends AbstractOAuth2CallbackView {
     static Result<FederatedLoginFacts, String> recorded;
+    /** SL220: the browser binding, switched off only where the test removes the request itself. */
+    static boolean bindingRequired = true;
+
+    @Override protected boolean userAgentBindingRequired() {
+      return bindingRequired;
+    }
 
     @Override protected AuthorizationCodeFlow flow() {
       return flow;

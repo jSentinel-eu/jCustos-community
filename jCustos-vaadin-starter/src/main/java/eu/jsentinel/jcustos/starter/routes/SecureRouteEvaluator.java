@@ -22,15 +22,17 @@ import eu.jsentinel.jcustos.authorization.api.roles.HasRoles;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.policy.api.Policy;
-import eu.jsentinel.jcustos.policy.api.PolicyContext;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
+import eu.jsentinel.jcustos.policy.impl.RequiresPolicyEvaluator;
 import eu.jsentinel.jcustos.policy.spi.PolicyRegistry;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Objects;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
@@ -45,6 +47,15 @@ import java.util.Set;
  * attributes claim a resource tenant; tenant isolation of a concrete resource
  * belongs to {@code @RequiresPolicy} with a {@code ResourceRef} or to
  * {@code JCustosEnforcer.requirePolicy(.., ResourceRef)}.
+ *
+ * <p>SL218 (CWE-778, since 00.87.00): the policy is evaluated through
+ * {@link RequiresPolicyEvaluator#evaluateDecision(AccessContext, String)}, the path of
+ * {@code @RequiresPolicy}, and each evaluation writes one {@code PolicyEvaluated} event - with
+ * the label {@code Allowed}, {@code Denied} or {@code StepUpRequired} - in addition to the
+ * {@code AccessGranted}/{@code AccessDenied} of the {@code AuthorizationListener}; a policy the
+ * registry does not know is audited as {@code Denied}. The policy instance is read once (SL024).
+ * {@link #preview(AccessContext, SecureRoute)} evaluates without writing the event and leaves it
+ * to {@link Preview#publishAudit()}.
  *
  * <p>00.86.00 (S5b, Architecture-WebAuthn 7.1): {@link #assess(AccessContext, SecureRoute)} is
  * the hook of the step-up guard ({@code eu.jsentinel.jcustos.starter.stepup.StepUpGuard}). It
@@ -77,6 +88,69 @@ public final class SecureRouteEvaluator implements AuthorizationEvaluator<Secure
    */
   @ExperimentalJCustosApi
   public Assessment assess(AccessContext context, SecureRoute annotation) {
+    return assess(context, annotation, (List<Runnable>) null);
+  }
+
+  /**
+   * As {@link #assess(AccessContext, SecureRoute)}, but without writing the
+   * {@code PolicyEvaluated} audit event of the policy (SL218, since 00.87.00): for the step-up
+   * guard, which looks at a navigation before the {@code AuthorizationListener} decides - and
+   * audits - it. When the guard takes the navigation over itself, it writes the event of the
+   * decision it acted on with {@link Preview#publishAudit()}, without evaluating the policy again.
+   *
+   * @param context    the access context of the navigation; non-null
+   * @param annotation the annotation; non-null
+   * @return the outcome, as {@link #assess(AccessContext, SecureRoute)} returns it, with the
+   *     deferred audit event
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Preview preview(AccessContext context, SecureRoute annotation) {
+    List<Runnable> deferred = new ArrayList<>(1);
+    Assessment assessment = assess(context, annotation, deferred);
+    return new Preview(assessment, deferred);
+  }
+
+  /**
+   * The outcome of {@link #preview(AccessContext, SecureRoute)}: the assessment and the
+   * {@code PolicyEvaluated} event of its policy, not yet written (SL218).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final class Preview {
+
+    private final Assessment assessment;
+    private final List<Runnable> deferred;
+    private boolean published;
+
+    private Preview(Assessment assessment, List<Runnable> deferred) {
+      this.assessment = assessment;
+      this.deferred = List.copyOf(deferred);
+    }
+
+    /** @return the assessment, as {@link #assess(AccessContext, SecureRoute)} returns it */
+    public Assessment assessment() {
+      return assessment;
+    }
+
+    /**
+     * Writes the {@code PolicyEvaluated} event of the decision this preview took - once, and
+     * without evaluating the policy again; nothing for an annotation without a policy or a
+     * navigation without a subject. A failing audit sink changes nothing.
+     */
+    public void publishAudit() {
+      if (published) {
+        return;
+      }
+      published = true;
+      deferred.forEach(Runnable::run);
+    }
+  }
+
+  /** {@code deferred} null: the policy's event is written now; otherwise it is collected there. */
+  private Assessment assess(AccessContext context, SecureRoute annotation,
+                            List<Runnable> deferred) {
     Optional<JCustosSubject> maybeSubject = context.subject();
     if (maybeSubject.isEmpty()) {
       // R035: fail closed. A @SecureRoute always requires authentication —
@@ -98,7 +172,7 @@ public final class SecureRouteEvaluator implements AuthorizationEvaluator<Secure
     Optional<StepUpRequirement> requirement = Optional.empty();
     if (!annotation.policy().isEmpty()) {
       // V00.73 (Prompt 012): real PolicyRegistry evaluation.
-      Assessment policy = evaluatePolicy(context, annotation.policy());
+      Assessment policy = evaluatePolicy(context, annotation.policy(), deferred);
       worst = combine(worst, policy.decision());
       requirement = policy.requirement();
     }
@@ -132,16 +206,36 @@ public final class SecureRouteEvaluator implements AuthorizationEvaluator<Secure
     }
   }
 
-  private static Assessment evaluatePolicy(AccessContext context, String policyName) {
+  /**
+   * SL218 (CWE-778, CWE-1041): the policy runs through the evaluation path of
+   * {@code @RequiresPolicy} ({@link RequiresPolicyEvaluator#evaluateDecision}), which writes the
+   * {@code PolicyEvaluated} event; only the mapping onto an {@link Assessment} stays here. Up to
+   * 00.86.00 this class ran the registry itself and audited nothing.
+   */
+  private static Assessment evaluatePolicy(AccessContext context, String policyName,
+                                           List<Runnable> deferred) {
     PolicyRegistry registry = JCustosServiceResolver.policyRegistry();
     Optional<Policy> known = registry.find(policyName);
-    if (known.isEmpty()) {
-      return new Assessment(new AuthorizationDecision.Forbidden(
-          "@SecureRoute(policy=\"" + policyName + "\") — PolicyRegistry has no entry."),
-          Optional.empty());
+    if (known == null || known.isEmpty()) {
+      String unknown = "@SecureRoute(policy=\"" + policyName + "\") — PolicyRegistry has no entry.";
+      Runnable audit = () -> RequiresPolicyEvaluator.publishDecision(context, policyName,
+          PolicyDecision.denied(unknown));
+      if (deferred == null) {
+        audit.run();
+      } else {
+        deferred.add(audit);
+      }
+      return new Assessment(new AuthorizationDecision.Forbidden(unknown), Optional.empty());
     }
-    PolicyContext pc = new PolicyContext(context, policyName);
-    PolicyDecision decision = registry.evaluate(policyName, pc);
+    RequiresPolicyEvaluator evaluator = new RequiresPolicyEvaluator();
+    PolicyDecision decision;
+    if (deferred == null) {
+      decision = evaluator.evaluateDecision(context, policyName);
+    } else {
+      PolicyDecision previewed = evaluator.previewDecision(context, policyName);
+      deferred.add(() -> RequiresPolicyEvaluator.publishDecision(context, policyName, previewed));
+      decision = previewed;
+    }
     if (decision instanceof PolicyDecision.Allowed) {
       return new Assessment(new AuthorizationDecision.Granted(), Optional.empty());
     }

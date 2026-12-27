@@ -173,7 +173,10 @@ class LockoutManagementViewTenantScopeBrowserlessTest extends BrowserlessTest {
     assertTrue(result.isEmpty(), "the tenant check refuses before the policy is asked");
     assertEquals("Unlock refused: the lockout does not belong to your tenant.", view.statusText());
     AccessDenied denied = audit.single(AccessDenied.class);
-    assertEquals(LockoutManagementView.REASON_TENANT_MISMATCH, denied.reason());
+    // SL216: the reason names the lockout the attempt aimed at
+    assertEquals(LockoutManagementView.REASON_TENANT_MISMATCH
+        + " target=" + LockoutManagementView.targetOf(betaRow()), denied.reason());
+    assertTrue(denied.reason().endsWith("/account:bob"), denied.reason());
     assertEquals("acme-admin", denied.subjectId());
     assertTrue(audit.all(RoleRevoked.class).isEmpty());
     assertInstanceOf(LoginAttemptDecision.LockedOut.class, policy.peek(
@@ -218,7 +221,8 @@ class LockoutManagementViewTenantScopeBrowserlessTest extends BrowserlessTest {
     LockoutInfo dave = policy.lockoutOf(TenantId.DEFAULT, "dave").orElseThrow();
     assertTrue(view.unlockIfAllowed(dave).isEmpty());
     AccessDenied denied = audit.single(AccessDenied.class);
-    assertEquals(LockoutManagementView.REASON_TENANT_MISMATCH, denied.reason());
+    assertTrue(denied.reason().startsWith(LockoutManagementView.REASON_TENANT_MISMATCH),
+        denied.reason());
     assertEquals("operator", denied.subjectId());
     assertTrue(audit.all(RoleRevoked.class).isEmpty());
     assertFalse(policy.lockoutOf(TenantId.DEFAULT, "dave").isEmpty(), "dave stays locked");

@@ -136,7 +136,7 @@ class OAuth2CallbackRequestedAuthenticationTest {
     flow = new HttpAuthorizationCodeFlow(config,
         new HttpTokenEndpointClient(idp.tokenEndpoint(),
             new ClientAuthentication.NoneAuthentication(CLIENT_ID), http, Instant::now),
-        new VaadinSessionStateStore());
+        BrowserCookieJar.around(new VaadinSessionStateStore()));
     validator = new DefaultIdTokenValidator(new NimbusJwtValidator(
         AlgorithmProfile.STRICT_MODERN.toAllowList(),
         new HttpJwksClient(idp.jwksUri(), http, Instant::now),

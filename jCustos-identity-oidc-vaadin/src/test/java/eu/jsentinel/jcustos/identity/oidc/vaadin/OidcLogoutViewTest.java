@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.identity.oidc.vaadin;
 
+import eu.jsentinel.jcustos.logout.vaadin.VaadinLoginRoute;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.audit.SessionRef;
@@ -59,7 +60,9 @@ import com.vaadin.flow.server.VaadinServletService;
 import com.vaadin.flow.server.VaadinSession;
 import com.vaadin.flow.server.VaadinSessionState;
 import com.vaadin.flow.server.WrappedHttpSession;
+import jakarta.servlet.http.HttpServletMapping;
 import jakarta.servlet.http.HttpSession;
+import jakarta.servlet.http.MappingMatch;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -221,6 +224,27 @@ class OidcLogoutViewTest {
     assertLoggedOutLocally();
     assertEquals("/shop/login", redirectLocation(),
         "the login route lives below the context path the application is deployed under");
+  }
+
+  @Test
+  @DisplayName("SL221: a Vaadin servlet mapped to /ui/* keeps its prefix, and the target equals the one of VaadinLogoutService")
+  void defaultLocalTarget_carriesTheServletPrefix() {
+    VaadinRequest request = VaadinRequest.getCurrent();
+    HttpSession httpSession = ((WrappedHttpSession) session.getSession()).getHttpSession();
+    String sharedTarget;
+    String viewTarget;
+    CurrentInstance.set(VaadinRequest.class, new VaadinServletRequest(
+        new ContextPathRequest(httpSession, "/shop", "/ui/*"), (VaadinServletService) session.getService()));
+    try {
+      sharedTarget = VaadinLoginRoute.loginLocation();
+      // the default of the base class, asked while the request of the logout is current
+      viewTarget = new LogoutView().localLogoutTarget();
+    } finally {
+      CurrentInstance.set(VaadinRequest.class, request);
+    }
+
+    assertEquals("/shop/ui/login", viewTarget, "until 00.86.00 the servlet prefix was left out");
+    assertEquals(sharedTarget, viewTarget, "both logout paths send the browser to the same place");
   }
 
   @Test
@@ -608,14 +632,41 @@ class OidcLogoutViewTest {
   /** The servlet request of an application deployed under a context path. */
   private static final class ContextPathRequest extends MockRequest {
     private final String contextPath;
+    private final String servletPattern;
 
     ContextPathRequest(HttpSession session, String contextPath) {
+      this(session, contextPath, "/*");
+    }
+
+    ContextPathRequest(HttpSession session, String contextPath, String servletPattern) {
       super(session);
       this.contextPath = contextPath;
+      this.servletPattern = servletPattern;
     }
 
     @Override public String getContextPath() {
       return contextPath;
+    }
+
+    /** SL221: the mapping of the Vaadin servlet, a path mapping such as {@code /ui/*}. */
+    @Override public HttpServletMapping getHttpServletMapping() {
+      return new HttpServletMapping() {
+        @Override public String getMatchValue() {
+          return "";
+        }
+
+        @Override public String getPattern() {
+          return servletPattern;
+        }
+
+        @Override public String getServletName() {
+          return "vaadin";
+        }
+
+        @Override public MappingMatch getMappingMatch() {
+          return MappingMatch.PATH;
+        }
+      };
     }
   }
 

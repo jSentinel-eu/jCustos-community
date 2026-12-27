@@ -215,7 +215,8 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
      neither). A missing or refused ID token (`oidc/id-token-missing`, `oidc/acr-unsatisfied`,
      `oidc/auth-time-stale`, ...) fails closed: once `onTokens` returns, the base view ends the
      session (`SessionInvalidated` with `IdTokenRefused`) and forwards to `errorTarget()` - even
-     if a subject was bound
+     if a subject was bound. Since 00.87.00 (SL214) an exception thrown from `onTokens` - such as
+     `idt.getOrThrow()` on a refused token - ends the session as well (`OnTokensFailed`)
    - optional UserInfo: `userInfoClient.fetch(result.tokens().accessToken()).toOptional()`
    - `JCustosSubject subject = claimsMapper.map(idt.getOrThrow(), userInfo);`
    - `SubjectStores.subjectStore().setCurrentSubject(subject, JCustosSubject.class);`
@@ -462,9 +463,19 @@ an Entra group or directory role, use the namespaced name (`group:<object-id>`,
 `wid:<template-id>`), never the bare id - a self-created group named like an app role must
 not grant it.
 
-### State store is session-scoped
+### State store is session-scoped and browser-bound
 `VaadinSessionStateStore` is per-Vaadin-session and single-use; a login started in one
-browser cannot complete in another. That is correct CSRF behaviour.
+browser cannot complete in another. That is correct CSRF behaviour. Since 00.87.00 (SL220) the
+session alone is not trusted: a sibling subdomain can plant the session cookie of the container.
+`VaadinSessionStateStore` therefore also sets the cookie `__Host-JCustosOAuth2State`
+(`Secure; HttpOnly; SameSite=Lax; Path=/`, value the SHA-256 of `state`), and
+`AbstractOAuth2CallbackView` refuses a callback without exactly one matching cookie
+(`oauth2/state-unbound`, audit `oauth2/binding-mismatch`). Consequences for the generated app:
+serve it over HTTPS (browsers accept the `Secure` cookie over plain HTTP only on `localhost`);
+start the login from a request with an HTTP response (a pure WebSocket push transport cannot set
+the cookie); a `StateStore` of your own calls `VaadinCallbackBinding.bind(state, ttl)` after
+`startRequest(..)`. Switch the check off only for a binding of your own
+(`protected boolean userAgentBindingRequired()` returning `false`).
 
 ### Assurance levels and local second factors (00.86.00)
 

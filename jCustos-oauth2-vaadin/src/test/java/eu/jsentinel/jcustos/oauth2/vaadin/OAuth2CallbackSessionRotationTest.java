@@ -74,6 +74,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.oidc.api.IdTokenValidationError;
+import eu.jsentinel.jcustos.oidc.api.IdTokenValidator;
+
+import jakarta.servlet.http.Cookie;
+
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -85,6 +93,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiConsumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -141,6 +150,9 @@ class OAuth2CallbackSessionRotationTest {
     CallbackView.rotatedTo = null;
     CallbackView.tokensSeen = false;
     CallbackView.whileRotating = () -> { };
+    CallbackView.bindSubject = true;
+    CallbackView.bindingRequired = true;
+    CallbackView.afterBinding = (view, result) -> { };
     // SL183: an audit of its own per test, so that no refusal of an earlier test is held back
     CallbackView.loginAudit = new FederatedLoginAudit(Duration.ofSeconds(1), 100,
         Clock.systemUTC(), () -> audit);
@@ -155,7 +167,7 @@ class OAuth2CallbackSessionRotationTest {
     return new HttpAuthorizationCodeFlow(clientConfig,
         new HttpTokenEndpointClient(idp.tokenEndpoint(), new ClientAuthentication.NoneAuthentication("rp"),
             HttpClient.newHttpClient(), Instant::now),
-        new VaadinSessionStateStore());
+        BrowserCookieJar.around(new VaadinSessionStateStore()));
   }
 
   @AfterEach
@@ -338,7 +350,9 @@ class OAuth2CallbackSessionRotationTest {
   void rotationImpossible_loginIsAborted() {
     String sessionId = session.getSession().getId();
     String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
-    // no request is bound: there is nothing whose session id could be changed
+    // no request is bound: there is nothing whose session id could be changed - and no cookie
+    // either, so the SL220 browser binding is switched off for this test of the rotation
+    CallbackView.bindingRequired = false;
     VaadinRequest request = VaadinRequest.getCurrent();
     CurrentInstance.set(VaadinRequest.class, null);
     try {
@@ -366,6 +380,9 @@ class OAuth2CallbackSessionRotationTest {
   @DisplayName("a failed callback neither binds a subject nor rotates; SL183: it is audited as LoginFailed")
   void failedCallback_changesNothing() {
     String before = session.getSession().getId();
+    // SL220: the browser carries a binding cookie for that state, so the flow decides
+    BrowserCookieJar.send(new Cookie(VaadinCallbackBinding.COOKIE_NAME,
+        VaadinCallbackBinding.valueOf("unknown-state")));
 
     UI.getCurrent().navigate("sa46/callback?code=auth-code&state=unknown-state");
 
@@ -379,6 +396,228 @@ class OAuth2CallbackSessionRotationTest {
     assertFalse(audit.events().toString().contains("unknown-state"), "never the state value");
     assertNotNull(UI.getCurrent());
     assertInstanceOf(ErrorLandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0));
+  }
+
+  // ── SL214 (CWE-384, CWE-460): an exception from onTokens fails closed ──
+
+  @Test
+  @DisplayName("SL214: onTokens throwing after it bound the subject ends the session and reaches the error target")
+  void onTokensThrowsAfterBinding_sessionIsEnded() {
+    String fixatedId = session.getSession().getId();
+    CallbackView.afterBinding = (view, result) -> {
+      throw new IllegalStateException("profile store down for secret-claim-4711");
+    };
+
+    String log = navigateCapturingLog();
+
+    assertTrue(CallbackView.tokensSeen, "the code exchange itself succeeded");
+    assertNull(session.getAttribute(String.class),
+        "until 00.86.00 the subject stayed bound to the pre-login session id");
+    assertNotEquals(VaadinSessionState.OPEN, session.getState(), "the session is closed");
+    assertNull(CallbackView.rotatedTo, "no rotation");
+    SessionInvalidated invalidated = audit.single(SessionInvalidated.class);
+    assertEquals(AbstractOAuth2CallbackView.REASON_ON_TOKENS_FAILED, invalidated.reason());
+    assertEquals("OnTokensFailed", invalidated.reason());
+    assertEquals(SessionRef.of(fixatedId), invalidated.sessionId());
+    assertEquals("alice", invalidated.subjectId());
+    assertEquals(FederatedLoginAudit.REASON_ON_TOKENS_FAILED, audit.single(LoginFailed.class).reason());
+    assertTrue(audit.events().stream().noneMatch(LoginSucceeded.class::isInstance));
+    assertInstanceOf(ErrorLandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0),
+        "the user lands on the error target, not on Vaadin's error view");
+    assertTrue(log.contains(IllegalStateException.class.getName()), "the class is logged: " + log);
+    assertFalse(log.contains("secret-claim-4711"), "never the message of the exception: " + log);
+    assertFalse(audit.events().toString().contains("secret-claim-4711"));
+  }
+
+  @Test
+  @DisplayName("SL214: getOrThrow() on a refused ID token after binding ends the session as well")
+  void getOrThrowAfterRefusedIdToken_sessionIsEnded() {
+    IdTokenValidator refusing = (token, expectations) ->
+        Result.failure(new IdTokenValidationError.NonceMismatch());
+    CallbackView.afterBinding = (view, result) -> view.validateOrThrow(result, refusing);
+
+    navigateCapturingLog();
+
+    assertNull(session.getAttribute(String.class), "no subject on the pre-login session id");
+    assertNotEquals(VaadinSessionState.OPEN, session.getState(), "the session is closed");
+    assertNull(CallbackView.rotatedTo, "no rotation");
+    String reason = audit.single(SessionInvalidated.class).reason();
+    assertTrue(AbstractOAuth2CallbackView.REASON_ON_TOKENS_FAILED.equals(reason)
+        || AbstractOAuth2CallbackView.REASON_ID_TOKEN_REFUSED.equals(reason), reason);
+    assertTrue(audit.events().stream().noneMatch(LoginSucceeded.class::isInstance));
+    assertInstanceOf(ErrorLandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0));
+  }
+
+  @Test
+  @DisplayName("SL214: onTokens throwing without binding a subject ends the session without rotation")
+  void onTokensThrowsWithoutBinding_sessionIsEnded() {
+    CallbackView.bindSubject = false;
+    CallbackView.afterBinding = (view, result) -> {
+      throw new IllegalArgumentException("unexpected claim shape");
+    };
+
+    navigateCapturingLog();
+
+    assertNull(session.getAttribute(String.class));
+    assertNotEquals(VaadinSessionState.OPEN, session.getState(), "the session is closed");
+    assertNull(CallbackView.rotatedTo, "no rotation");
+    assertEquals(AbstractOAuth2CallbackView.REASON_ON_TOKENS_FAILED,
+        audit.single(SessionInvalidated.class).reason());
+    assertEquals(FederatedLoginAudit.REASON_ON_TOKENS_FAILED, audit.single(LoginFailed.class).reason());
+    assertInstanceOf(ErrorLandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0));
+  }
+
+  /** Runs the callback with a fresh state and returns what was written to the log meanwhile. */
+  private String navigateCapturingLog() {
+    String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
+    PrintStream original = System.err;
+    ByteArrayOutputStream captured = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+    try {
+      UI.getCurrent().navigate("sa46/callback?code=auth-code&state=" + state);
+    } finally {
+      System.setErr(original);
+    }
+    return captured.toString(StandardCharsets.UTF_8);
+  }
+
+  // ── SL220 (CWE-352, CWE-565): the state is bound to the browser by a __Host- cookie ──
+
+  /** Navigates to the callback of {@code state} and returns what was logged meanwhile. */
+  private String callbackCapturingLog(String state) {
+    PrintStream original = System.err;
+    ByteArrayOutputStream captured = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+    try {
+      UI.getCurrent().navigate("sa46/callback?code=auth-code&state=" + state);
+    } finally {
+      System.setErr(original);
+    }
+    return captured.toString(StandardCharsets.UTF_8);
+  }
+
+  private void assertRefusedAsUnbound(String before, String log) {
+    assertRefusedAsUnbound(before, log, true);
+  }
+
+  /** {@code audited} false for a repeat within a second, which the SL183 throttle folds. */
+  private void assertRefusedAsUnbound(String before, String log, boolean audited) {
+    assertEquals(before, session.getSession().getId(), "no rotation");
+    assertFalse(CallbackView.tokensSeen, "the flow never ran");
+    assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isEmpty(), "no subject bound");
+    assertInstanceOf(ErrorLandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0));
+    if (audited) {
+      assertEquals(FederatedLoginAudit.REASON_BINDING_MISMATCH, audit.single(LoginFailed.class).reason());
+    }
+    assertTrue(log.contains(VaadinCallbackBinding.LOG_STATE_UNBOUND), log);
+  }
+
+  @Test
+  @DisplayName("SL220: the session alone (a planted session cookie) does not complete the login; the state stays usable")
+  void sessionWithoutBindingCookie_isRefused() {
+    String before = session.getSession().getId();
+    String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
+    assertEquals(1, BrowserCookieJar.sentWithRequest().size(), "precondition: the browser got the cookie");
+    BrowserCookieJar.forget();
+
+    String log = callbackCapturingLog(state);
+
+    assertRefusedAsUnbound(before, log);
+    assertFalse(log.contains(state), "never the state value");
+    assertFalse(log.contains(VaadinCallbackBinding.valueOf(state)), "never the cookie value");
+
+    // the browser that started the login still completes it: the state was not consumed
+    audit.clear();
+    BrowserCookieJar.send(new Cookie(VaadinCallbackBinding.COOKIE_NAME, VaadinCallbackBinding.valueOf(state)));
+    UI.getCurrent().navigate("sa46/callback?code=auth-code&state=" + state);
+    assertTrue(CallbackView.tokensSeen);
+    assertNotEquals(before, session.getSession().getId(), "the honest login rotates");
+    assertInstanceOf(LandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0));
+  }
+
+  @Test
+  @DisplayName("SL220: with the matching cookie the login completes and the cookie is deleted")
+  void matchingBindingCookie_completesAndDeletesTheCookie() {
+    String before = session.getSession().getId();
+    String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
+
+    UI.getCurrent().navigate("sa46/callback?code=auth-code&state=" + state);
+
+    assertTrue(CallbackView.tokensSeen);
+    assertNotEquals(before, session.getSession().getId());
+    assertEquals(Optional.of("alice"), SubjectStores.subjectStore().currentSubject(String.class));
+    Cookie deletion = BrowserCookieJar.setOnResponse().getLast();
+    assertEquals(0, deletion.getMaxAge(), "the binding cookie is deleted after the login");
+    assertEquals("/", deletion.getPath());
+    assertTrue(deletion.getSecure());
+  }
+
+  @Test
+  @DisplayName("SL220: two binding cookies are refused, whichever comes first")
+  void twoBindingCookies_areRefused() {
+    for (boolean matchingFirst : new boolean[]{true, false}) {
+      audit.clear();
+      String before = session.getSession().getId();
+      String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
+      BrowserCookieJar.forget();
+      Cookie matching = new Cookie(VaadinCallbackBinding.COOKIE_NAME, VaadinCallbackBinding.valueOf(state));
+      Cookie planted = new Cookie(VaadinCallbackBinding.COOKIE_NAME, VaadinCallbackBinding.valueOf("attacker-state"));
+      BrowserCookieJar.send(matchingFirst ? matching : planted);
+      BrowserCookieJar.send(matchingFirst ? planted : matching);
+
+      String log = callbackCapturingLog(state);
+
+      assertRefusedAsUnbound(before, log, matchingFirst);
+      BrowserCookieJar.forget();
+    }
+  }
+
+  @Test
+  @DisplayName("SL220: the binding cookie of another state is refused")
+  void bindingCookieOfAnotherState_isRefused() {
+    String before = session.getSession().getId();
+    String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
+    BrowserCookieJar.forget();
+    BrowserCookieJar.send(new Cookie(VaadinCallbackBinding.COOKIE_NAME, VaadinCallbackBinding.valueOf(state + "x")));
+
+    assertRefusedAsUnbound(before, callbackCapturingLog(state));
+  }
+
+  @Test
+  @DisplayName("SL220: userAgentBindingRequired() = false completes without the cookie and warns at most once")
+  void bindingSwitchedOff_completesAndWarns() {
+    CallbackView.bindingRequired = false;
+    String before = session.getSession().getId();
+    String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
+    BrowserCookieJar.forget();
+
+    String log = callbackCapturingLog(state);
+    String second = callbackCapturingLog(
+        flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey());
+
+    assertTrue(CallbackView.tokensSeen);
+    assertNotEquals(before, session.getSession().getId());
+    int warnings = (log + second).split(java.util.regex.Pattern.quote(VaadinCallbackBinding.LOG_STATE_UNBOUND), -1).length - 1;
+    assertTrue(warnings <= 1, "rate-limited to one line a minute for all views: " + log + second);
+  }
+
+  @Test
+  @DisplayName("SL220: the Set-Cookie of the binding is __Host-, Secure, HttpOnly, SameSite=Lax, Path=/, no Domain")
+  void bindingCookie_carriesTheHostAttributes() {
+    new VaadinSessionStateStore().bind("sl220-state",
+        new eu.jsentinel.jcustos.oauth2.api.StateEntry("verifier", Optional.empty(), Optional.empty(),
+            java.util.Map.of(), java.time.Instant.now()), java.time.Duration.ofMinutes(5));
+
+    Cookie cookie = BrowserCookieJar.setOnResponse().getLast();
+    assertTrue(cookie.getName().startsWith(VaadinCallbackBinding.HOST_COOKIE_PREFIX));
+    assertEquals(VaadinCallbackBinding.valueOf("sl220-state"), cookie.getValue());
+    assertNotEquals("sl220-state", cookie.getValue(), "the state itself never leaves in the cookie");
+    assertTrue(cookie.getSecure());
+    assertTrue(cookie.isHttpOnly());
+    assertEquals("/", cookie.getPath());
+    assertNull(cookie.getDomain());
+    assertEquals("Lax", cookie.getAttribute("SameSite"));
+    assertEquals(300, cookie.getMaxAge());
   }
 
   // ── JS-SEC-150 (CWE-346, RFC 9207): the view passes the response issuer to the flow ──
@@ -496,7 +735,26 @@ class OAuth2CallbackSessionRotationTest {
 
     @Override protected void onTokens(CallbackResult result) {
       tokensSeen = result.tokens().accessToken() != null;
-      SubjectStores.subjectStore().setCurrentSubject("alice", String.class);
+      if (bindSubject) {
+        SubjectStores.subjectStore().setCurrentSubject("alice", String.class);
+      }
+      afterBinding.accept(this, result);
+    }
+
+    /** SL214: whether onTokens binds the subject before {@link #afterBinding} runs. */
+    static boolean bindSubject = true;
+    /** SL220: the browser binding, switched off only where the test removes the request itself. */
+    static boolean bindingRequired = true;
+
+    @Override protected boolean userAgentBindingRequired() {
+      return bindingRequired;
+    }
+    /** SL214: runs at the end of onTokens, after the subject was bound; may throw. */
+    static BiConsumer<CallbackView, CallbackResult> afterBinding = (view, result) -> { };
+
+    /** SL214: the documented validation, with the shortcut that throws on a refusal. */
+    void validateOrThrow(CallbackResult result, IdTokenValidator validator) {
+      validateIdToken(result, validator, "https://idp.example", "rp").getOrThrow();
     }
 
     @Override protected String successTarget() {

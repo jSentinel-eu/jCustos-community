@@ -129,7 +129,7 @@ class OAuth2CallbackFederatedLoginTest {
     flow = new HttpAuthorizationCodeFlow(config,
         new HttpTokenEndpointClient(idp.tokenEndpoint(), new ClientAuthentication.NoneAuthentication("rp"),
             HttpClient.newHttpClient(), Instant::now),
-        new VaadinSessionStateStore());
+        BrowserCookieJar.around(new VaadinSessionStateStore()));
     CallbackView.tokens = List.of();
     CallbackView.bindSubject = true;
     CallbackView.recorded = List.of();

@@ -41,6 +41,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -153,6 +154,9 @@ public final class RequiresPolicyEvaluator
    * <p>SB11 (CWE-778): the single code path for every policy check -
    * {@code JCustosEnforcer.requirePolicy(..)} delegates here as well, so a
    * hand-written check is as visible in the audit log as an annotated one.
+   * Since 00.87.00 (SL218) the Vaadin starter's {@code @SecureRoute(policy = ...)}
+   * and the click of a {@code SecuredUi} action take the same path through
+   * {@link #evaluateDecision(AccessContext, String)}.
    *
    * @param context    the access context of the call; its operation and
    *                   resource name are what the policy sees
@@ -166,6 +170,81 @@ public final class RequiresPolicyEvaluator
    * @since 00.84.30
    */
   public AuthorizationDecision evaluate(AccessContext context, String policyName) {
+    Outcome outcome = run(context, policyName, true);
+    return outcome.subjectMissing()
+        ? AuthorizationDecision.unauthenticated(REASON_NO_SUBJECT)
+        : PolicyDecisions.toAuthorizationDecision(outcome.decision());
+  }
+
+  /**
+   * Evaluates the named policy as {@link #evaluate(AccessContext, String)} does - subject check
+   * of JS-SEC-157, resolution of a {@link ResourceRef} (SC010), the policy instance read once
+   * (SL024) and one {@link PolicyEvaluated} audit event - and returns the raw
+   * {@link PolicyDecision} instead of its bridged {@link AuthorizationDecision} (SL218, CWE-778).
+   * For an adapter that needs what the bridge leaves out, such as the {@code StepUpRequirement}
+   * of a {@link PolicyDecision.StepUpRequired}: the Vaadin starter evaluates
+   * {@code @SecureRoute(policy = ...)} and the click of a {@code SecuredUi} action through it, so
+   * that those decisions are audited like {@code @RequiresPolicy}.
+   *
+   * @param context    the access context of the call; non-null
+   * @param policyName the registered policy name; non-null
+   * @return the decision; {@code Denied} with {@link #REASON_NO_SUBJECT} when no subject is bound
+   *     and the policy did not opt in to anonymous evaluation - which
+   *     {@link #evaluate(AccessContext, String)} answers with {@code Unauthenticated} - and
+   *     {@code Denied} with {@link #REASON_RESOURCE_TENANT_MISMATCH} or
+   *     {@link #REASON_RESOURCE_NOT_FOUND} for a reference that denotes no resource
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public PolicyDecision evaluateDecision(AccessContext context, String policyName) {
+    return run(context, policyName, true).decision();
+  }
+
+  /**
+   * As {@link #evaluateDecision(AccessContext, String)}, but without the {@link PolicyEvaluated}
+   * event (SL218): for a component that looks ahead at a decision another step takes and audits -
+   * the step-up guard of the Vaadin starter, which asks which proof a navigation lacks before the
+   * {@code AuthorizationListener} decides it, or the visibility of a control, which is evaluated
+   * on every attach and refresh. A decision that grants or refuses an access goes through
+   * {@link #evaluateDecision(AccessContext, String)}.
+   *
+   * @param context    the access context of the call; non-null
+   * @param policyName the registered policy name; non-null
+   * @return the decision, as {@link #evaluateDecision(AccessContext, String)} returns it
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public PolicyDecision previewDecision(AccessContext context, String policyName) {
+    return run(context, policyName, false).decision();
+  }
+
+  /**
+   * Publishes the {@link PolicyEvaluated} event of a decision an adapter took itself without
+   * running the policy - for instance a refusal because the {@link PolicyRegistry} has no entry
+   * for the name (SL218). A failing audit sink is logged with its class and never changes the
+   * decision.
+   *
+   * @param context    the access context of the call; non-null
+   * @param policyName the policy name; non-null
+   * @param decision   the decision; non-null
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static void publishDecision(AccessContext context, String policyName,
+                                     PolicyDecision decision) {
+    Objects.requireNonNull(context, "context");
+    Objects.requireNonNull(policyName, "policyName");
+    Objects.requireNonNull(decision, "decision");
+    publish(decision, new PolicyContext(context, policyName, extractResourceRef(context), Map.of()));
+  }
+
+  /** The decision of one evaluation; {@code subjectMissing} for the JS-SEC-157 refusal. */
+  private record Outcome(PolicyDecision decision, boolean subjectMissing) {
+  }
+
+  private Outcome run(AccessContext context, String policyName, boolean audit) {
+    Objects.requireNonNull(context, "context");
+    Objects.requireNonNull(policyName, "policyName");
     Optional<ResourceRef> resourceRef = extractResourceRef(context);
 
     PolicyRegistry registry = JCustosServiceResolver.policyRegistry();
@@ -185,9 +264,11 @@ public final class RequiresPolicyEvaluator
     // the policy is not consulted - a subject-free policy (timeWindow, ipAllowList) would grant
     // to anybody who matches. Only a policy that opted in explicitly decides anonymous requests.
     if (context.subject().isEmpty() && !allowsAnonymous) {
-      publish(PolicyDecision.denied(REASON_NO_SUBJECT),
-          new PolicyContext(context, policyName, resourceRef, Map.of()));
-      return AuthorizationDecision.unauthenticated(REASON_NO_SUBJECT);
+      PolicyDecision refused = PolicyDecision.denied(REASON_NO_SUBJECT);
+      if (audit) {
+        publish(refused, new PolicyContext(context, policyName, resourceRef, Map.of()));
+      }
+      return new Outcome(refused, true);
     }
 
     // SB16 (CWE-639): the documented source "resolved resource attributes" - the resource is
@@ -202,8 +283,10 @@ public final class RequiresPolicyEvaluator
     if (resolution instanceof ResourceResolution.Unresolved unresolved
         && !ResourceResolution.REASON_NO_RESOLVER.equals(unresolved.reason())) {
       PolicyDecision refused = PolicyDecision.denied(unresolved.reason());
-      publish(refused, new PolicyContext(context, policyName, resourceRef, Map.of()));
-      return PolicyDecisions.toAuthorizationDecision(refused);
+      if (audit) {
+        publish(refused, new PolicyContext(context, policyName, resourceRef, Map.of()));
+      }
+      return new Outcome(refused, false);
     }
 
     PolicyContext policyContext = new PolicyContext(withResolution(context, resolution),
@@ -215,9 +298,10 @@ public final class RequiresPolicyEvaluator
         ? policy.evaluate(policyContext)
         : registry.evaluate(policyName, policyContext);
 
-    publish(policyDecision, policyContext);
-
-    return PolicyDecisions.toAuthorizationDecision(policyDecision);
+    if (audit) {
+      publish(policyDecision, policyContext);
+    }
+    return new Outcome(policyDecision, false);
   }
 
   /**
@@ -278,11 +362,12 @@ public final class RequiresPolicyEvaluator
   }
 
   private static void publish(PolicyDecision decision, PolicyContext context) {
-    JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
     String subjectId = context.subject().map(JCustosSubject::subjectId).orElse(null);
     String label = label(decision);
     String reason = reason(decision);
     try {
+      // SL218: the lookup of the sink fails as quietly as the sink itself - never the decision
+      JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
       sink.publish(new PolicyEvaluated(
           Instant.now(Clock.systemUTC()),
           subjectId,

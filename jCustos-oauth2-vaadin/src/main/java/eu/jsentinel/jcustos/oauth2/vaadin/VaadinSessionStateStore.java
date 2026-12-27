@@ -63,6 +63,11 @@ import java.util.function.Supplier;
  * session attribute (a {@link ConcurrentHashMap}), so {@link #clear()} is exact.
  * {@link #consume(String)} is single-use (removes the entry) and TTL-checked
  * against the injected clock.
+ *
+ * <p>SL220 (CWE-352, CWE-565, since 00.87.00): {@link #bind(String, StateEntry, Duration)} also
+ * writes the {@code __Host-JCustosOAuth2State} cookie of {@link VaadinCallbackBinding} to the
+ * current response, which {@link AbstractOAuth2CallbackView} requires on the callback. The
+ * session alone follows the container's session cookie, which a sibling subdomain can plant.
  */
 public final class VaadinSessionStateStore implements StateStore {
 
@@ -122,6 +127,9 @@ public final class VaadinSessionStateStore implements StateStore {
           .ifPresent(entries::remove);
     }
     entries.put(stateKey, new Stored(entry, now.plus(ttl)));
+    // SL220 (CWE-352, CWE-565): the session cookie alone does not bind the state to the browser
+    // that started the login; the __Host- cookie does (decision SL220-D1)
+    VaadinCallbackBinding.bind(stateKey, ttl);
   }
 
   /**

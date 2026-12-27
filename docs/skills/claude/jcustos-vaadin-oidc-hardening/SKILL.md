@@ -234,6 +234,11 @@ features.
   → `400`, no session touched.
 - **DPoP**: the resource server accepts `Authorization: DPoP <token>` + a valid `DPoP`
   proof header; a missing/invalid proof is rejected.
+- **Login CSRF (always, since 00.87.00, SL220)**: the login response sets
+  `__Host-JCustosOAuth2State` (`Secure; HttpOnly; SameSite=Lax; Path=/`, no `Domain`); a
+  callback without it, with two of them or with the cookie of another `state` lands on the error
+  target with `oauth2/state-unbound`. A replacement `OidcCallbackView` keeps
+  `userAgentBindingRequired()` at its default `true`.
 
 ## Framework feedback (raise — not blocking)
 This skill surfaces three integration gaps worth closing in the framework:

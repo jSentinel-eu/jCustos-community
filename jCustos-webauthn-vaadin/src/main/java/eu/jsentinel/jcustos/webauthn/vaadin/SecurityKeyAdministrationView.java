@@ -766,8 +766,8 @@ public class SecurityKeyAdministrationView extends Composite<VerticalLayout>
       try {
         JCustosServiceResolver.securityAuditService().publish(new AccessDenied(
             Instant.now(Clock.systemUTC()),
-            VaadinAuthenticationAssurance.boundSubject().map(bound -> bound.subject().value())
-                .orElse(null),
+            // SL216: the acting subject is resolved the same way in every administration view
+            SecuredVisibility.actingSubjectId().orElse(null),
             AUDIT_ROUTE, REASON_REQUIREMENT_NOT_MET));
       } catch (RuntimeException auditFailure) {
         logger().warn("security-key-administration: AccessDenied audit failed: {}",

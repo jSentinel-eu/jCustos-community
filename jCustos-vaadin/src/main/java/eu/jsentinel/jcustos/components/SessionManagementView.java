@@ -20,7 +20,6 @@ import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
-import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
@@ -528,7 +527,11 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
    * requirement this view was constructed with. An empty requirement
    * admits every caller — the route's own security annotation is then
    * the boundary. A refused attempt is audited as {@code AccessDenied}
-   * and leaves the store untouched (JS-SEC-068, CWE-306).
+   * and leaves the store untouched (JS-SEC-068, CWE-306). Since 00.87.00
+   * (SL216) the event names the acting subject, as far as it can be
+   * resolved, and its reason carries the reference of the target session:
+   * {@code session-management:requirement-not-met target=<SessionRef>} or
+   * {@code session-management:tenant-mismatch target=<SessionRef>}.
    *
    * @param record the session to revoke
    * @return {@code true} when the revoke callback ran
@@ -563,19 +566,20 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
   }
 
   /**
-   * Audits a refused revoke under the acting subject (SL216, since 00.87.00; {@code null} when
-   * nobody is signed in). The reference of the target session goes to the WARN line only:
-   * {@code AccessDenied} has no field for it, and its route stays {@code session-management}.
+   * Audits a refused revoke (SL216, CWE-778, since 00.87.00): under the acting subject
+   * ({@link SecuredVisibility#actingSubjectId()}; {@code null} when nobody is signed in or no id
+   * can be resolved), with the reference of the target session appended to the reason -
+   * {@code <reason> target=<SessionRef>}, never the raw session id. The route stays
+   * {@code session-management}.
    */
   private void auditRefusedRevoke(String reason, SessionRecord target) {
-    String actor = VaadinAuthenticationAssurance.boundSubject()
-        .map(bound -> bound.subject().value())
-        .orElse(null);
-    logger().warn("session-management: revoke of session {} refused: {}",
-        SessionRef.of(target.sessionId().value()), reason);
+    String actor = SecuredVisibility.actingSubjectId().orElse(null);
+    String targetRef = SessionRef.of(target.sessionId().value());
+    logger().warn("session-management: revoke of session {} refused: {}", targetRef, reason);
     try {
       JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-      sink.publish(new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE, reason));
+      sink.publish(new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE,
+          SecuredVisibility.reasonWithTarget(reason, targetRef)));
     } catch (RuntimeException auditFailure) {
       logger().warn("session-management: AccessDenied audit for a refused revoke failed: {}",
           auditFailure.getClass().getName());

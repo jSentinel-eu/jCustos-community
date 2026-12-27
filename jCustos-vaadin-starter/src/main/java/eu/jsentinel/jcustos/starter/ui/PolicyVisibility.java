@@ -19,8 +19,8 @@ import eu.jsentinel.jcustos.components.SecuredBindingRegistry;
 import eu.jsentinel.jcustos.components.SecuredVisibilityMode;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.policy.api.Policy;
-import eu.jsentinel.jcustos.policy.api.PolicyContext;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
+import eu.jsentinel.jcustos.policy.impl.RequiresPolicyEvaluator;
 import eu.jsentinel.jcustos.policy.spi.PolicyRegistry;
 import eu.jsentinel.jcustos.starter.stepup.StepUpGuard;
 import com.vaadin.flow.component.Component;
@@ -31,7 +31,7 @@ import java.util.Optional;
  * V00.73 policy-aware visibility helper for {@link SecuredUi}.
  *
  * <p>Adds an attach listener that resolves the current
- * {@link JCustosSubject}, builds a {@link PolicyContext}, and asks
+ * {@link JCustosSubject}, builds a {@code PolicyContext}, and asks
  * the configured {@link PolicyRegistry} how to render the component.
  * The same instance is re-evaluated on every attach so navigation
  * between routes refreshes the decision (mirrors V00.71
@@ -53,6 +53,15 @@ import java.util.Optional;
  * the {@code ResourcePredicates}. Components that depend on a concrete
  * resource are guarded with {@code JCustosEnforcer.requirePolicy(.., ResourceRef)}.
  *
+ * <p>SL218 (CWE-778, since 00.87.00): the policy is evaluated through
+ * {@link RequiresPolicyEvaluator}, the path of {@code @RequiresPolicy} (the policy instance read
+ * once, SL024). The evaluation of the visibility - on attach, on refresh and for the step-up
+ * look-ahead - writes no audit event, so attaching and refreshing controls does not flood the
+ * audit trail; it sees the operation {@value #OPERATION_EVALUATE}. The decision on a click
+ * ({@link #isClickAllowed(String)}) writes one {@code PolicyEvaluated} event and sees the
+ * operation {@value #OPERATION_CLICK}, so that a policy can tell the two apart. Up to 00.86.00
+ * the click saw {@code evaluate} as well and was not audited as a policy decision.
+ *
  * <p>00.86.00 (S5b): the step-up hook. A binding installed as step-up capable - only
  * {@code SecuredUi.action(...)}, which evaluates the policy again at the click - stays usable
  * while the policy answers {@code StepUpRequired} with a {@code StepUpRequirement} and the UI
@@ -63,6 +72,13 @@ import java.util.Optional;
  * @since 00.73.00
  */
 final class PolicyVisibility {
+
+  /** Resource type of the access context a control's policy sees. */
+  static final String RESOURCE_TYPE = "ui-component";
+  /** Operation of the visibility evaluation (attach, refresh, step-up look-ahead). */
+  static final String OPERATION_EVALUATE = "evaluate";
+  /** Operation of the decision on a click (SL218, since 00.87.00). */
+  static final String OPERATION_CLICK = "click";
 
   private PolicyVisibility() {
     throw new AssertionError("no instances");
@@ -95,13 +111,16 @@ final class PolicyVisibility {
   }
 
   /**
-   * Evaluates {@code policyName} for the current subject, as {@link #install} does for the
-   * visibility; used where an event has to be refused, not only a control hidden.
+   * The decision of a click on a control bound with {@code requiresPolicy(..)} (SL218, CWE-778):
+   * the policy for the current subject, as {@link #install} evaluates it for the visibility,
+   * through the evaluation path of {@code @RequiresPolicy}, with
+   * the operation {@value #OPERATION_CLICK}, and with one {@code PolicyEvaluated} event per click
+   * - also when no subject is bound ({@code no-subject}) or the policy is unknown.
    *
    * @return {@code true} only when the policy allows the current subject
    */
-  static boolean isAllowed(String policyName) {
-    return evaluate(policyName).verdict() == Verdict.Allowed;
+  static boolean isClickAllowed(String policyName) {
+    return evaluate(policyName, OPERATION_CLICK, true).verdict() == Verdict.Allowed;
   }
 
   /**
@@ -165,23 +184,42 @@ final class PolicyVisibility {
   }
 
   private static Evaluation evaluate(String policyName) {
+    return evaluate(policyName, OPERATION_EVALUATE, false);
+  }
+
+  /**
+   * SL218: one evaluation path for visibility and click - the one of {@code @RequiresPolicy}
+   * ({@link RequiresPolicyEvaluator}); {@code audit} writes the {@code PolicyEvaluated} event,
+   * which only a click does. Without a subject the policy is not asked, whatever it allows.
+   */
+  private static Evaluation evaluate(String policyName, String operation, boolean audit) {
     JCustosSubject subject = resolveSubject().orElse(null);
+    AccessContext ac = new AccessContext(
+        Optional.ofNullable(subject),
+        RESOURCE_TYPE,
+        policyName,
+        operation,
+        java.util.Map.of());
     if (subject == null) {
+      if (audit) {
+        RequiresPolicyEvaluator.publishDecision(ac, policyName,
+            PolicyDecision.denied(RequiresPolicyEvaluator.REASON_NO_SUBJECT));
+      }
       return new Evaluation(Verdict.DeniedNoSubject, Optional.empty());
     }
     PolicyRegistry registry = JCustosServiceResolver.policyRegistry();
     Optional<Policy> known = registry.find(policyName);
-    if (known.isEmpty()) {
+    if (known == null || known.isEmpty()) {
+      if (audit) {
+        RequiresPolicyEvaluator.publishDecision(ac, policyName,
+            PolicyDecision.denied("unknown policy: " + policyName));
+      }
       return new Evaluation(Verdict.UnknownPolicy, Optional.empty());
     }
-    AccessContext ac = new AccessContext(
-        Optional.of(subject),
-        "ui-component",
-        policyName,
-        "evaluate",
-        java.util.Map.of());
-    PolicyContext pc = new PolicyContext(ac, policyName);
-    PolicyDecision decision = registry.evaluate(policyName, pc);
+    RequiresPolicyEvaluator evaluator = new RequiresPolicyEvaluator();
+    PolicyDecision decision = audit
+        ? evaluator.evaluateDecision(ac, policyName)
+        : evaluator.previewDecision(ac, policyName);
     if (decision instanceof PolicyDecision.Allowed) {
       return new Evaluation(Verdict.Allowed, Optional.empty());
     }

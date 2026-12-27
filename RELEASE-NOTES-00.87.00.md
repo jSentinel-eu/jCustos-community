@@ -1556,6 +1556,48 @@ deploy.
 | Migration | Both `SKILL.md` files describe the change for projects rendered earlier. |
 | Tests | `OidcErrorTargetSkillTemplateTest` (3): the callback's error target is the error page, not the route of the view that starts the flow; the error page is public and starts no flow; the registry ends sessions through `VaadinSessionRevocation` and swallows nothing. |
 
+### A throwing `onTokens` ends the session of the OAuth2 callback (SL214)
+
+| Area | Change |
+|---|---|
+| `AbstractOAuth2CallbackView` (`jCustos-oauth2-vaadin`), CWE-384, CWE-460 | A `RuntimeException` from `onTokens` - `validateIdToken(...).getOrThrow()` included - reached Vaadin's error view and left a subject that `onTokens` had already bound on the pre-login session id, outside rotation, audit and policy. Now the view ends the session as for a refused ID token (`VaadinSessionRevocation`, `SessionInvalidated` with the new constant `REASON_ON_TOKENS_FAILED` = `OnTokensFailed`; if that fails, the HTTP session is invalidated), logs the exception class only, audits `LoginFailed` with the new `FederatedLoginAudit.REASON_ON_TOKENS_FAILED` (`oauth2/on-tokens-failed`) and forwards to `errorTarget()`. |
+| Tests | `OAuth2CallbackSessionRotationTest`: a throwing `onTokens` after and before binding a subject and `getOrThrow()` on a refused ID token - session ended, no subject, no rotation, error target, no message in the log. |
+
+### Refused session revocations and unlocks name actor and target (SL216)
+
+| Area | Change |
+|---|---|
+| `SessionManagementView`, `LockoutManagementView` (`jCustos-vaadin`), `TotpAdministrationView`, `SecurityKeyAdministrationView`, CWE-778 | The `AccessDenied` of a refused revocation or unlock named neither who tried it nor what it was aimed at. The subject id is now the acting subject (new `SecuredVisibility.actingSubjectId()`: the bound subject of the assurance, otherwise the resolved id of the current subject; a failing resolver gives none and still refuses), and the reason carries the target: `<reason> target=<SessionRef>` for a session, `<reason> target=<path>/<tenant>/account:<user>` or `.../address:<address>` for a lockout, scrubbed with `LogFieldScrubber`. The raw session id never appears. |
+| Tests | `SessionManagementViewTest`, `LockoutManagementViewTest` and the tenant-scope tests: actor and target of each refusal, a forged line in a user name, a throwing `SubjectIdResolver`. |
+
+### `@SecureRoute(policy)` and `SecuredUi` policy clicks are audited as `PolicyEvaluated` (SL218)
+
+| Area | Change |
+|---|---|
+| `RequiresPolicyEvaluator` (`jCustos-core`), CWE-778 | New experimental `evaluateDecision(context, policy)` returns the raw `PolicyDecision` (with the `StepUpRequirement` of a fresh-proof policy) and writes the `PolicyEvaluated` event, on the path of `@RequiresPolicy` (subject check, resource resolution, policy read once); `previewDecision(..)` decides alike without the event; `publishDecision(..)` writes the event of a decision an adapter took itself. `evaluate(..)` delegates to the same path. The lookup of the audit sink fails as quietly as the sink. |
+| `SecureRouteEvaluator` (`jCustos-vaadin-starter`) | `@SecureRoute(policy = ...)` ran the registry itself and wrote no `PolicyEvaluated`; now each evaluation writes one, an unknown policy as `Denied`. New experimental `preview(..)` returns a `Preview` whose `publishAudit()` writes the event of the decision taken, without running the policy again. |
+| `StepUpGuard`, `SecuredUi`, `PolicyVisibility` | The step-up guard evaluates through `preview(..)` and writes the event only when it holds the navigation for the step-up itself, so a navigation is audited once. The click of `SecuredUi.action(..).requiresPolicy(..)` writes one `PolicyEvaluated` (also without a subject, `no-subject`, and for an unknown policy) and the policy sees the operation `click`; the visibility evaluation on attach and refresh writes none and keeps the operation `evaluate`. |
+| Tests | `SecureRouteEvaluatorAuditTest` (6): one event per evaluation, unknown policy, deferred and once-only `publishAudit`, parity with `@RequiresPolicy`, a throwing sink. `StepUpGuardBrowserlessTest`: one event per navigation with and without the guard. `SecuredUiActionBrowserlessTest`: click audited with operation `click`, no event from rendering, no subject, unknown policy. `RequiresPolicyEvaluatorTest.RawDecision` (4). |
+
+### The Vaadin OAuth2 callback binds `state` to a `__Host-` cookie (SL220, decision SL220-D1)
+
+| Area | Change |
+|---|---|
+| `VaadinCallbackBinding` (`jCustos-oauth2-vaadin`, new, experimental), CWE-352, CWE-565 | The pending `state` lived in the `VaadinSession` only, and the session follows the container's session cookie, which a sibling subdomain can plant: the attacker's own pending login completed in the victim's browser (login CSRF), as JS-SEC-120 had shown for REST. The new class writes `__Host-JCustosOAuth2State` (base64url SHA-256 of `state`; `Secure; HttpOnly; SameSite=Lax; Path=/`, no `Domain`, `Max-Age` = state TTL), checks it (exactly one cookie, constant-time comparison) and deletes it. |
+| `VaadinSessionStateStore` | `bind(..)` writes the binding cookie to the current response (decision SL220-D1), so the standard wiring and `FederatedStepUp` need no code; without an HTTP response it logs `oauth2/state-binding-unavailable`. |
+| `AbstractOAuth2CallbackView` | Refuses a callback without exactly one matching cookie before the step-up is taken and before the flow consumes the state: WARN `oauth2/state-unbound` (no state or cookie value), `LoginFailed` with `oauth2/binding-mismatch`, forward to `errorTarget()`; the state stays usable for the browser that started the login. Deletes the cookie once the flow accepted the callback. New `protected boolean userAgentBindingRequired()` (default `true`) switches the check off for a binding of one's own and logs `oauth2/state-unbound` once a minute. |
+| Documentation | Javadoc of `OAuth2CallbackHandler` (claimed the session binding was enough), `docs/security/csrf.md` (new row for the Vaadin callback), skills `jcustos-vaadin-oidc` and `jcustos-vaadin-oidc-hardening`. Not done: a bootstrap diagnostic for a view that switches the binding off (the runtime WARN covers it). |
+| Tests | `OAuth2CallbackSessionRotationTest` (6 new, real flow, real store, `StubIdentityProvider` on loopback): the session without the cookie is refused and the state still completes afterwards; the matching cookie completes and is deleted; two cookies in either order and the cookie of another state are refused; the opt-out completes and warns at most once; the attributes of the `Set-Cookie`. The callback tests of `jCustos-oauth2-vaadin` and `jCustos-identity-oidc-vaadin` carry the cookie like a browser (`BrowserCookieJar`, a decorator of the real store). |
+
+### The default logout target lives below context path and servlet prefix (SL221)
+
+| Area | Change |
+|---|---|
+| `VaadinLoginRoute` (`jCustos-vaadin`, new, experimental), CWE-601 | `loginLocation()`: `contextPath + servletPrefix + "/" + loginRouteName()` for the current request (the prefix of a path mapping such as `/ui/*`), the bare route name without a request. |
+| `VaadinLogoutService`, `AbstractOidcLogoutView` | The convenience constructors of `VaadinLogoutService` sent the browser to `"/" + loginRouteName()`, which leaves the application when it is deployed under a context path or a servlet prefix; they and `AbstractOidcLogoutView.localLogoutTarget()` now use `VaadinLoginRoute.loginLocation()`, and the OIDC view resolves the target before it tears the session down. An explicit target is passed on unchanged. |
+| Demos | `demo-vaadin` and `demo-vaadin-rest-client` pass the route name instead of `"/" + route`. |
+| Tests | `VaadinLogoutServiceContextPathTest` (new): context path, servlet prefix, root, default mapping, both scopes, explicit target, through the real gateway. `OidcLogoutViewTest`: the servlet prefix and parity with `VaadinLogoutService`. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1699,6 +1741,7 @@ maintainer's confirmation:
 | SL211-D1 (`6ee7c7a0`) | How are views that only receive push held to the session limits? | (a) The heartbeat is checked but is no activity; no server-side timer |
 | SL212-D1 (`8f8e856a`) | What happens when the security-version snapshot of a login cannot be recorded? | (a) Fail closed: the login is refused and the session ended; the drift check records a missing snapshot or ends the session; the bridge ends a session without a snapshot on a version change |
 | SL213-D1 (`c1af9117`) | How does the starter keep exception messages of the navigation out of the page? | (a) `JCustosInternalErrorView`, registered in place of Vaadin's `InternalServerError` only; `Part.ERROR_VIEW` and `Options.withoutErrorView()` |
+| SL220-D1 (`b6da0f34`) | Where does the Vaadin adapter set the binding cookie, and is the binding required by default? | (a) Automatically in `VaadinSessionStateStore.bind(..)`, required by default; opt-out `userAgentBindingRequired()` |
 
 ## Upgrading
 
@@ -2948,3 +2991,29 @@ deploying, check:
   render `OidcLoginErrorView` and return `OidcLoginErrorView.ROUTE` from `errorTarget()`; projects
   rendered from `jcustos-vaadin-oidc-hardening` take the new `terminate(...)` of
   `VaadinBackChannelSessionRegistry`. Both `SKILL.md` files describe the change.
+- **A throwing `onTokens` ends the session (SL214).** An `onTokens` that throws to abandon a
+  login no longer reaches Vaadin's error view: the session is ended and the browser forwarded to
+  `errorTarget()`. Alerts on the `SessionInvalidated` reason look for `OnTokensFailed`, those on
+  `LoginFailed` for `oauth2/on-tokens-failed`.
+- **Refused revocations and unlocks carry actor and target (SL216).** The reason of the
+  `AccessDenied` is now `<reason> target=<...>`; evaluations that compared it with
+  `REASON_REQUIREMENT_NOT_MET` or `REASON_TENANT_MISMATCH` compare the prefix. The subject id is
+  set where it used to be empty.
+- **More `PolicyEvaluated` events (SL218).** `@SecureRoute(policy = ...)` writes one per
+  navigation and the click of a `SecuredUi` policy action one per click; dashboards that count
+  policy decisions see these paths for the first time. A policy that distinguishes operations sees
+  `click` for the click and `evaluate` for the visibility. `SecureRouteEvaluator.preview(..)` is
+  new; the guard writes the event only when it holds the navigation.
+- **The Vaadin OAuth2 callback requires the `__Host-JCustosOAuth2State` cookie (SL220).**
+  Applications with `VaadinSessionStateStore` need no change; logins in progress during the update
+  fail once and can be restarted. Serve the login over HTTPS (browsers accept the `Secure` cookie
+  over plain HTTP only on `localhost`) and start it from a request with an HTTP response (not over
+  a pure WebSocket transport). A `StateStore` of one's own calls
+  `VaadinCallbackBinding.bind(state, ttl)` after `startRequest(..)`. Tests that drive the callback
+  without a browser carry the cookie from the response into the next request. A deliberately
+  different binding overrides `userAgentBindingRequired()` with `false`.
+- **The default logout target carries context path and servlet prefix (SL221).** Applications
+  under a context path or a servlet prefix such as `/ui/*` land on their own login route after a
+  logout. Without a current request the convenience constructors of `VaadinLogoutService` pass the
+  bare route name (`login`, not `/login`). Explicit targets are unchanged; a target written as
+  `"/" + route` still ignores the context path and is better passed as the route name.

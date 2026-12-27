@@ -22,6 +22,7 @@ import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.html.Paragraph;
 import eu.jsentinel.jcustos.audit.AccessDenied;
+import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
@@ -172,7 +173,9 @@ class SessionManagementViewTenantScopeTest extends BrowserlessTest {
     assertEquals(SessionStatus.ACTIVE, store.findById(betaCeo.sessionId()).orElseThrow().status());
     AccessDenied denied = audit.single(AccessDenied.class);
     assertEquals(SessionManagementView.AUDIT_ROUTE, denied.route());
-    assertEquals(SessionManagementView.REASON_TENANT_MISMATCH, denied.reason());
+    // SL216: the reason starts with the constant and carries the reference of the target
+    assertEquals(SessionManagementView.REASON_TENANT_MISMATCH
+        + " target=" + SessionRef.of(betaCeo.sessionId().value()), denied.reason());
     assertEquals("acme-admin", denied.subjectId(), "the refusal names the acting administrator");
   }
 
@@ -245,8 +248,8 @@ class SessionManagementViewTenantScopeTest extends BrowserlessTest {
         notice(view).getText());
     assertFalse(view.revokeIfAllowed(acmeUser));
     assertTrue(revoked.isEmpty());
-    assertEquals(SessionManagementView.REASON_TENANT_MISMATCH,
-        audit.single(AccessDenied.class).reason());
+    assertTrue(audit.single(AccessDenied.class).reason()
+        .startsWith(SessionManagementView.REASON_TENANT_MISMATCH));
   }
 
   @Test

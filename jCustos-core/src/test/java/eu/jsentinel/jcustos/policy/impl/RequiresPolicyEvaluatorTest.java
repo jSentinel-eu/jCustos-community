@@ -883,6 +883,78 @@ class RequiresPolicyEvaluatorTest {
     assertInstanceOf(AuthorizationDecision.Granted.class, decision);
   }
 
+  @Nested
+  @DisplayName("SL218 - the raw decision for adapters: evaluateDecision, previewDecision, publishDecision")
+  class RawDecision {
+
+    @Test
+    @DisplayName("evaluateDecision keeps the requirement of a fresh-proof step-up and writes one event")
+    void evaluateDecisionKeepsTheRequirement() {
+      var requirement = eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement
+          .securityKey(java.time.Duration.ofMinutes(5));
+      registry.register(JCustosPolicies.requireFreshProof("key-only", requirement));
+      JCustosSubject user = new JCustosSubject("u-1", "u-1", Set.of(), Set.of());
+
+      PolicyDecision decision = new RequiresPolicyEvaluator()
+          .evaluateDecision(ctxWithSubject(user), "key-only");
+
+      PolicyDecision.StepUpRequired stepUp = assertInstanceOf(PolicyDecision.StepUpRequired.class, decision);
+      assertEquals(Optional.of(requirement), stepUp.requirement());
+      PolicyEvaluated event = auditSink.singlePolicyEvent();
+      assertEquals("StepUpRequired", event.decision());
+      assertEquals("u-1", event.subjectId());
+      assertEquals(PolicyDecisions.toAuthorizationDecision(decision),
+          new RequiresPolicyEvaluator().evaluate(ctxWithSubject(user), "key-only"),
+          "evaluate bridges the same decision");
+    }
+
+    @Test
+    @DisplayName("without a subject evaluateDecision answers Denied(no-subject) without asking the policy")
+    void evaluateDecisionWithoutSubject() {
+      AtomicInteger asked = new AtomicInteger();
+      registry.register(Policy.named("p").allowIf(c -> asked.incrementAndGet() > 0).build());
+
+      PolicyDecision decision = new RequiresPolicyEvaluator().evaluateDecision(anonymousCtx(), "p");
+
+      assertEquals(PolicyDecision.denied(RequiresPolicyEvaluator.REASON_NO_SUBJECT), decision);
+      assertEquals(0, asked.get());
+      assertEquals(RequiresPolicyEvaluator.REASON_NO_SUBJECT, auditSink.singlePolicyEvent().reason());
+      assertInstanceOf(AuthorizationDecision.Unauthenticated.class,
+          new RequiresPolicyEvaluator().evaluate(anonymousCtx(), "p"),
+          "the bridged evaluate keeps Unauthenticated");
+    }
+
+    @Test
+    @DisplayName("previewDecision decides alike and writes no event")
+    void previewDecisionWritesNoEvent() {
+      registry.register(Policy.named("p").allowIf(c -> false).deny("closed").build());
+      JCustosSubject user = new JCustosSubject("u-1", "u-1", Set.of(), Set.of());
+
+      PolicyDecision decision = new RequiresPolicyEvaluator().previewDecision(ctxWithSubject(user), "p");
+
+      assertEquals(PolicyDecision.denied("closed"), decision);
+      assertTrue(auditSink.events.isEmpty(), auditSink.events.toString());
+    }
+
+    @Test
+    @DisplayName("publishDecision writes the event an adapter decided itself; a throwing sink is swallowed")
+    void publishDecisionWritesTheEvent() {
+      JCustosSubject user = new JCustosSubject("u-1", "u-1", Set.of(), Set.of());
+
+      RequiresPolicyEvaluator.publishDecision(ctxWithSubject(user), "unknown",
+          PolicyDecision.denied("unknown policy"));
+
+      PolicyEvaluated event = auditSink.singlePolicyEvent();
+      assertEquals("unknown", event.policyName());
+      assertEquals("Denied", event.decision());
+      assertEquals("unknown policy", event.reason());
+
+      JCustosServiceResolver.setJCustosAuditService(new ThrowingAuditSink());
+      RequiresPolicyEvaluator.publishDecision(ctxWithSubject(user), "unknown",
+          PolicyDecision.denied("unknown policy"));
+    }
+  }
+
   private static final class RecordingAuditSink implements JCustosAuditService {
     private final List<AuditEvent> events = new ArrayList<>();
 

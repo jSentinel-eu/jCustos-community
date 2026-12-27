@@ -17,6 +17,8 @@
 package eu.jsentinel.jcustos.components;
 
 import eu.jsentinel.jcustos.audit.AccessDenied;
+import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
@@ -43,6 +45,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -206,7 +209,72 @@ class SessionManagementViewTest {
     assertEquals(1, store.findAll().size(), "the store must stay untouched");
     AccessDenied denied = audit.single(AccessDenied.class);
     assertEquals(SessionManagementView.AUDIT_ROUTE, denied.route());
-    assertEquals(SessionManagementView.REASON_REQUIREMENT_NOT_MET, denied.reason());
+    assertTrue(denied.reason().startsWith(SessionManagementView.REASON_REQUIREMENT_NOT_MET),
+        denied.reason());
+    // SL216: nobody to name, but the target is still referenced
+    assertNull(denied.subjectId());
+    assertTrue(denied.reason().endsWith(" target=" + SessionRef.of("s1")), denied.reason());
+  }
+
+  // ── SL216 (CWE-778): a refused revoke names the actor and the target session ──
+
+  @Test
+  @DisplayName("SL216: a refused revoke is audited under the acting subject and with the reference of the target session")
+  void refusedRevokeNamesActorAndTarget() {
+    bindSubject("mallory", Set.of());
+    JCustosServiceResolver.<String>setSubjectIdResolver(SubjectId::of);
+    RecordingAuditSink audit = new RecordingAuditSink();
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    InMemorySessionStore store = new InMemorySessionStore();
+    SessionRecord alicesSession = recordFor("raw-session-id-of-alice", ALICE, SessionStatus.ACTIVE);
+    store.save(alicesSession);
+    List<SessionRecord> revoked = new ArrayList<>();
+    SessionManagementView view = new SessionManagementView(store, revoked::add,
+        SecuredVisibility.Requirement.permission(ADMIN_SESSIONS));
+
+    assertFalse(view.revokeIfAllowed(alicesSession));
+
+    assertTrue(revoked.isEmpty(), "the callback did not run");
+    assertEquals(List.of(alicesSession), store.findAll(), "the store is unchanged");
+    AccessDenied denied = audit.single(AccessDenied.class);
+    assertEquals("mallory", denied.subjectId(), "until 00.87.00 the subject was always null");
+    assertEquals(SessionManagementView.AUDIT_ROUTE, denied.route());
+    assertEquals(SessionManagementView.REASON_REQUIREMENT_NOT_MET
+        + " target=" + SessionRef.of("raw-session-id-of-alice"), denied.reason());
+    assertFalse(denied.reason().contains("raw-session-id-of-alice"), "never the raw session id");
+  }
+
+  @Test
+  @DisplayName("SL216: a failing SubjectIdResolver never prevents the refusal - the event is written without a subject")
+  void refusedRevokeWithFailingResolverStillRefuses() {
+    bindSubject("mallory", Set.of());
+    JCustosServiceResolver.<String>setSubjectIdResolver(new FailingResolver());
+    RecordingAuditSink audit = new RecordingAuditSink();
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    InMemorySessionStore store = new InMemorySessionStore();
+    SessionRecord record = recordFor("s1", ALICE, SessionStatus.ACTIVE);
+    store.save(record);
+    List<SessionRecord> revoked = new ArrayList<>();
+    SessionManagementView view = new SessionManagementView(store, revoked::add,
+        SecuredVisibility.Requirement.permission(ADMIN_SESSIONS));
+
+    assertFalse(view.revokeIfAllowed(record));
+
+    assertTrue(revoked.isEmpty());
+    AccessDenied denied = audit.single(AccessDenied.class);
+    assertNull(denied.subjectId());
+    assertTrue(denied.reason().startsWith(SessionManagementView.REASON_REQUIREMENT_NOT_MET));
+  }
+
+  /** A directory that is down: neither the id nor the tenant of a subject can be read. */
+  private static final class FailingResolver implements SubjectIdResolver<String> {
+    @Override public SubjectId resolve(String subject) {
+      throw new IllegalStateException("directory unavailable");
+    }
+
+    @Override public TenantId tenantFor(String subject) {
+      throw new IllegalStateException("directory unavailable");
+    }
   }
 
   @Test
@@ -269,7 +337,7 @@ class SessionManagementViewTest {
     assertEquals(0, view.grid().getListDataView().getItemCount());
     assertFalse(view.revokeIfAllowed(record));
     assertTrue(revoked.isEmpty());
-    assertEquals(SessionManagementView.REASON_TENANT_MISMATCH,
-        audit.single(AccessDenied.class).reason());
+    assertTrue(audit.single(AccessDenied.class).reason()
+        .startsWith(SessionManagementView.REASON_TENANT_MISMATCH));
   }
 }

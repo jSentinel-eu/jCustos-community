@@ -22,12 +22,21 @@ import java.util.Objects;
 /**
  * A named {@code Policy} was evaluated against a {@code PolicyContext}.
  * <p>
- * Emitted by {@code RequiresPolicyEvaluator} (or any code that runs the
- * registry directly) <em>in addition to</em> the access-level
- * {@link AccessGranted} / {@link AccessDenied} events from the adapter
- * pipelines. {@code PolicyEvaluated} carries the policy name plus a
+ * Emitted by {@code RequiresPolicyEvaluator} <em>in addition to</em> the
+ * access-level {@link AccessGranted} / {@link AccessDenied} events from the
+ * adapter pipelines. {@code PolicyEvaluated} carries the policy name plus a
  * coarse decision label so consumers can build per-policy dashboards
  * without re-implementing the decision mapping.
+ * <p>
+ * The decisions audited (SL218, since 00.87.00): {@code @RequiresPolicy},
+ * {@code JCustosEnforcer.requirePolicy(..)}, {@code @SecureRoute(policy = ...)}
+ * of the Vaadin starter - one event per navigation, also for a policy the
+ * registry does not know - and the click of a {@code SecuredUi} action bound
+ * with {@code requiresPolicy(..)}. Not audited: the evaluation that decides
+ * whether a control is shown or enabled, which runs on every attach and
+ * refresh, and the look-ahead of the step-up guard. Up to 00.86.00 the starter
+ * evaluated {@code @SecureRoute(policy = ...)} and the click without this
+ * event.
  *
  * @param timestamp UTC creation time, never {@code null}
  * @param subjectId subject identifier, or {@code null} for anonymous
