@@ -28,7 +28,11 @@ import java.util.Objects;
  * <p>{@link #storeBacked(SessionStore)} accepts {@code null} so the
  * install-time validator can emit the stable
  * {@code sessions/missing-store} code for both "null store" and
- * "timeout without store" cases.
+ * "timeout without store" cases. The call is recorded as requested, so
+ * {@code .storeBacked(null)} is reported as an ERROR on its own; only the store
+ * is skipped, while a policy, a version store and a subject id resolver of the
+ * same configuration are still wired (SL126, since 00.87.00; until then it
+ * passed as an empty selection).
  *
  * @since 00.73.00
  */

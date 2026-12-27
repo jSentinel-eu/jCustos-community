@@ -182,6 +182,8 @@ public final class DemoApp {
     out.println("Welcome, " + user.displayName() + ". Roles: " + user.roles());
     printHelp();
     loop();
+    // SL178: reaches the registered LogoutService (listeners, LogoutPerformed), then clears
+    // the subject binding and the token slot
     loginFlow.logout();
     out.println("Logged out. Bye.");
   }

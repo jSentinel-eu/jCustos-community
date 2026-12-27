@@ -1069,8 +1069,13 @@ shipped policies, and the flow publishes it itself only for a login the
 policy refuses after the check (the key was locked meanwhile). A
 verification the KDF limiter shed is no verdict: the flow gives the
 attempt back and lets `CredentialVerificationUnavailableException` reach
-the caller, who answers "try again later". `flow.logout()` clears the
-SubjectStore for the current thread. A login run on a background thread
+the caller, who answers "try again later". `flow.logout()` hands the
+logout of the bound subject to the registered `LogoutService` (scope
+`CurrentSession`), so its `LogoutListener`s run and `LogoutPerformed` is
+audited - without a service the flow publishes `LogoutPerformed` itself -
+and then clears the SubjectStore and the token slot for the current
+thread, also when the service throws (SL178, since 00.87.00). Do not call
+`logoutService().logout(...)` after it as well. A login run on a background thread
 (to keep the UI responsive during the password check) binds the subject
 on that thread only: take the subject from `LoginResult.Success` and bind
 it on the UI thread, which `logout()` later clears.

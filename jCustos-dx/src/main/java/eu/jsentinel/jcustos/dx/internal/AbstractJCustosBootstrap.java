@@ -1555,6 +1555,21 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       return;
     }
 
+    // SL126 (CWE-636, CWE-613): .storeBacked(null) used to count as no selection at all and
+    // passed every mode, STRICT included, while no adapter wired the revocation check of
+    // JS-SEC-131 - the same gap as audit/store-backed-without-store. Only the missing store is
+    // skipped: a custom .policy(...), the version store of .securityVersion(...) and the
+    // .subjectIdResolver(...) are still wired below, so PRODUCTION, COMMUNITY_DEFAULTS and
+    // DEVELOPMENT - which start despite the ERROR - keep these protections (decision SL126-D1).
+    // Do not return here.
+    boolean nullStoreReported = false;
+    if (session.storeBackedRequested() && session.sessionStore() == null) {
+      report(warnings, FindingCode.SESSIONS_MISSING_STORE,
+          ".storeBacked(null) is not a valid session configuration.",
+          "Pass a non-null SessionStore to .storeBacked(...).");
+      nullStoreReported = true;
+    }
+
     // Validate timeout/lifetime up front
     if (session.timeoutConfigured() && !isValidDuration(session.idleTimeout())) {
       report(warnings, FindingCode.SESSIONS_INVALID_TIMEOUT,
@@ -1574,9 +1589,13 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         && session.sessionStore() == null
         && session.policy() == null;
     if (timeoutWithoutHome) {
-      report(warnings, FindingCode.SESSIONS_MISSING_STORE,
-          ".timeout(...) / .absoluteLifetime(...) were configured without a SessionStore or SessionPolicy.",
-          "Pair the timeout with .storeBacked(...) or .policy(...).");
+      // SL126: a .storeBacked(null) next to the timeout has already been reported with the same
+      // code; one sessions/missing-store per configuration
+      if (!nullStoreReported) {
+        report(warnings, FindingCode.SESSIONS_MISSING_STORE,
+            ".timeout(...) / .absoluteLifetime(...) were configured without a SessionStore or SessionPolicy.",
+            "Pair the timeout with .storeBacked(...) or .policy(...).");
+      }
       return;
     }
 
@@ -1765,12 +1784,13 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     TimeoutSessionPolicy.Config config = new TimeoutSessionPolicy.Config(
         idle, absolute, defaults.rotateSessionAfterLogin(),
         "/" + JCustosServiceResolver.loginRouteName());
-    // ER32: an ambiguous audit registration is reported as ambiguous-audit-service, which
-    // refuses the start once the configuration pass is complete
-    JCustosAuditService audit = registration(JCustosServiceResolver::findJCustosAuditService)
-        .getOrElse(Optional.empty())
-        .orElseGet(NoopJCustosAuditService::new);
-    return new TimeoutSessionPolicy<>(config, Clock.systemUTC(), audit);
+    // SL127 (CWE-778, follows JS-SEC-080): no audit service is captured here. A null service
+    // makes the policy resolve JCustosServiceResolver.securityAuditService() on every event,
+    // exactly like TimeoutSessionPolicy.secureDefault(...), so a service set or replaced after
+    // install() (a hash-chain wrapper, a store opened late) receives the session events, and a
+    // missing one is announced by the resolver instead of ending in a private no-op. Do not
+    // replace this by a lookup at install time.
+    return new TimeoutSessionPolicy<>(config, Clock.systemUTC(), null);
   }
 
   @SuppressWarnings({"unchecked", "rawtypes"})
@@ -2429,6 +2449,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    *       {@link ResourceResolverRegistry#register(ResourceResolver)}.</li>
    * </ul>
    *
+   * <p>SL124 (since 00.87.00): every policy and resolver of {@code .policies(...)} in force
+   * after the install is listed in the runtime report with its implementation class, the
+   * source {@code bootstrap-policy:<name>} or {@code bootstrap-resolver:<resourceType>}, so the
+   * report names the rule that decides a name. Collisions are refused as described below.
+   *
    * <p>Empty {@code .policies(p -> {})} is silently allowed (Konzept §13
    * marks the diagnostic as optional INFO; V00.73 drops it to avoid
    * noise).
@@ -2474,12 +2499,20 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // - exchanges nothing and is skipped silently.
     boolean refused = false;
     List<Policy> policiesToRegister = new ArrayList<>();
+    // SL124: the policies and resolvers of .policies(...) in force after this install - listed
+    // in the report with their implementation, so that it names the rule that decides a name
+    List<Policy> policiesInForce = new ArrayList<>();
+    List<ResourceResolver<?>> resolversInForce = new ArrayList<>();
     if (activePolicyRegistry != null) {
       Map<String, Policy> configured = new java.util.HashMap<>();
       for (Policy policy : policies.policies()) {
         Policy first = configured.putIfAbsent(policy.name(), policy);
         Policy held = found(activePolicyRegistry.find(policy.name()));
-        if (first == policy || (first == null && held == policy)) {
+        if (first == policy) {
+          continue;
+        }
+        if (first == null && held == policy) {
+          policiesInForce.add(policy);
           continue;
         }
         boolean twice = first != null;
@@ -2496,6 +2529,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
           continue;
         }
         policiesToRegister.add(policy);
+        policiesInForce.add(policy);
       }
     }
     List<ResourceResolver<?>> resolversToRegister = new ArrayList<>();
@@ -2505,7 +2539,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         String type = resolver.resourceType();
         ResourceResolver<?> first = type == null ? null : configured.putIfAbsent(type, resolver);
         ResourceResolver<?> held = type == null ? null : found(activeResourceRegistry.find(type));
-        if (type != null && (first == resolver || (first == null && held == resolver))) {
+        if (type != null && first == resolver) {
+          continue;
+        }
+        if (type != null && first == null && held == resolver) {
+          resolversInForce.add(resolver);
           continue;
         }
         boolean twice = first != null;
@@ -2521,6 +2559,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
           continue;
         }
         resolversToRegister.add(resolver);
+        resolversInForce.add(resolver);
       }
     }
     if (refused) {
@@ -2532,6 +2571,14 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     }
     for (ResourceResolver<?> resolver : resolversToRegister) {
       activeResourceRegistry.register(resolver);
+    }
+    for (Policy policy : policiesInForce) {
+      services.add(new RegisteredJCustosService(Policy.class, policy.getClass(),
+          ServiceSource.POLICY.value(policy.name()), false));
+    }
+    for (ResourceResolver<?> resolver : resolversInForce) {
+      services.add(new RegisteredJCustosService(ResourceResolver.class, resolver.getClass(),
+          ServiceSource.RESOURCE_RESOLVER.value(String.valueOf(resolver.resourceType())), false));
     }
   }
 

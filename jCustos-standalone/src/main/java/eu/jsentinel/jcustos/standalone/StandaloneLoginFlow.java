@@ -19,8 +19,11 @@ package eu.jsentinel.jcustos.standalone;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.LoginSucceeded;
+import eu.jsentinel.jcustos.audit.LogoutIncomplete;
+import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
+import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
@@ -30,11 +33,15 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredential;
+import eu.jsentinel.jcustos.logout.LogoutScope;
+import eu.jsentinel.jcustos.logout.LogoutService;
+import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Drives the login lifecycle for standalone applications without any
@@ -133,6 +140,26 @@ public final class StandaloneLoginFlow<T, U> {
    * @since 00.84.00
    */
   public static final String REASON_CHECK_FAILED = "Credential check failed";
+
+  /**
+   * Key of the warning logged when {@link #logout()} cannot resolve the registered
+   * {@code LogoutService} or the service throws (SL178, CWE-778). The local session is ended
+   * in either case.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String LOGOUT_SERVICE_FAILED = "standalone/logout-service-failed";
+
+  /**
+   * Key of the warning logged when {@link #logout()} cannot read the subject bound to the
+   * current thread because the {@code SubjectStore} throws (SL178). The logout is then treated
+   * as one without a bound subject; the local state is cleared all the same.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String LOGOUT_SUBJECT_LOOKUP_FAILED = "standalone/logout-subject-lookup-failed";
 
   private final AuthenticationService<T, U> authenticationService;
   private final Clock clock;
@@ -285,19 +312,96 @@ public final class StandaloneLoginFlow<T, U> {
   }
 
   /**
-   * Removes the current subject from the {@link eu.jsentinel.jcustos.authorization.api.SubjectStore}.
-   * Does not emit an audit event — that is the {@code LogoutService}'s
-   * responsibility, which standalone applications wire up explicitly
-   * when they need it.
+   * Ends the session of the subject bound to the current thread.
+   *
+   * <p>SL178 (CWE-778, since 00.87.00): when a subject is bound, the registered
+   * {@link LogoutService} ({@code .logout(...)} of the bootstrap or {@code META-INF/services})
+   * is called with {@link LogoutScope#CurrentSession}, so its {@code LogoutListener}s run and
+   * it publishes {@link LogoutPerformed} - the bootstrap requires that service in
+   * {@code STRICT} and {@code PRODUCTION} ({@code logout/missing-service}). Without a
+   * registered service the flow publishes {@link LogoutPerformed} itself, like
+   * {@link LoginSucceeded} in {@link #login}. Until 00.87.00 this method bypassed the service:
+   * neither the listeners ran nor was the logout audited. Do not call
+   * {@code JCustosServiceResolver.logoutService().logout(...)} after this method as well; the
+   * logout would be audited twice.
+   *
+   * <p>When the service throws, the exception is logged with its class and
+   * {@link LogoutIncomplete} is published for the subject (the failed service counts as one
+   * failed listener), so the audit trail shows that the application-side teardown may be
+   * incomplete; the service may or may not have published an event of its own before it threw.
+   *
+   * <p>Afterwards - whatever the service did - the subject is removed from the
+   * {@link eu.jsentinel.jcustos.authorization.api.SubjectStore} and the token credential slot
+   * is cleared. This also holds when reading the bound subject fails: the failure is logged as
+   * {@link #LOGOUT_SUBJECT_LOOKUP_FAILED} and treated as "no bound subject". Without a bound
+   * subject nothing is called or audited, so a second {@code logout()} produces no second
+   * event.
    */
   public void logout() {
-    SubjectStores.subjectStore().deleteCurrentSubject(authenticationService.subjectType());
-    // V00.74: clear the propagation slot so a subsequent thread (or a
-    // re-login in the same thread) starts without a stale credential.
-    // Best-effort: the SPI store may not be registered in setups that
-    // do not opt into V00.74 propagation.
-    JCustosServiceResolver.findTokenCredentialStore()
-        .ifPresent(eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore::clear);
+    Class<U> subjectType = authenticationService.subjectType();
+    try {
+      boundSubject(subjectType).ifPresent(this::endSession);
+    } finally {
+      clearLocalState(subjectType);
+    }
+  }
+
+  /**
+   * SL178: the subject bound to the current thread; a failing {@code SubjectStore} is logged
+   * and counts as no bound subject, so that {@link #logout()} still clears the local state.
+   */
+  private Optional<U> boundSubject(Class<U> subjectType) {
+    try {
+      return SubjectStores.subjectStore().currentSubject(subjectType);
+    } catch (RuntimeException failed) {
+      HasLogger.staticLogger().warn("{}: the bound subject could not be read ({}); the local "
+          + "session is ended without calling the LogoutService", LOGOUT_SUBJECT_LOOKUP_FAILED,
+          failed.getClass().getName());
+      return Optional.empty();
+    }
+  }
+
+  /** SL178: hands the logout to the registered {@link LogoutService}, or audits it. */
+  private void endSession(U subject) {
+    SubjectId subjectId = SubjectId.of(CurrentSubject.subjectIdOf(subject));
+    Optional<LogoutService> service;
+    try {
+      service = JCustosServiceResolver.findLogoutService();
+    } catch (RuntimeException ambiguous) {
+      // ER32: several services through META-INF/services - the bootstrap refuses that start;
+      // here the logout is audited by the flow rather than dropped
+      HasLogger.staticLogger().warn("{}: the LogoutService could not be resolved ({}); the "
+          + "logout is audited by the login flow", LOGOUT_SERVICE_FAILED,
+          ambiguous.getClass().getName());
+      service = Optional.empty();
+    }
+    if (service.isEmpty()) {
+      audit(new LogoutPerformed(now(), subjectId.value(), null, LogoutScope.CurrentSession));
+      return;
+    }
+    try {
+      service.get().logout(subjectId, LogoutScope.CurrentSession);
+    } catch (RuntimeException failed) {
+      // the local logout below must not depend on a faulty service implementation; the audit
+      // trail records that the teardown may be incomplete (CWE-778)
+      HasLogger.staticLogger().warn("{}: {} failed with {}; the local session is ended anyway",
+          LOGOUT_SERVICE_FAILED, service.get().getClass().getName(), failed.getClass().getName());
+      audit(new LogoutIncomplete(now(), subjectId.value(), null, LogoutScope.CurrentSession, 1));
+    }
+  }
+
+  private void clearLocalState(Class<U> subjectType) {
+    try {
+      SubjectStores.subjectStore().deleteCurrentSubject(subjectType);
+    } finally {
+      // V00.74: clear the propagation slot so a subsequent thread (or a
+      // re-login in the same thread) starts without a stale credential.
+      // Best-effort: the SPI store may not be registered in setups that
+      // do not opt into V00.74 propagation. SL178: also when removing the
+      // binding failed.
+      JCustosServiceResolver.findTokenCredentialStore()
+          .ifPresent(eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore::clear);
+    }
   }
 
   /**

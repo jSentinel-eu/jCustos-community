@@ -1,5 +1,8 @@
 package eu.jsentinel.jcustos.demo.skill.standalone;
 
+import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.LogoutPerformed;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
 import eu.jsentinel.jcustos.credential.password.limiter.KdfExecutionLimiter;
 import eu.jsentinel.jcustos.credential.password.limiter.KdfResourceBudget;
@@ -55,6 +58,19 @@ class StandaloneSkillDemoTest {
     String out = run("user\nuser\nlist\ncreate notes\nquit\n");
     assertTrue(out.contains("Welcome, Regular User"), out);
     assertTrue(out.contains("DENIED"), "user lacks doc:create: " + out);
+  }
+
+  @Test
+  @DisplayName("SL178: the audit contains LogoutPerformed after loginFlow.logout() on quit")
+  void logoutIsAudited() throws IOException {
+    long before = logoutEvents();
+    String out = run("user\nuser\nquit\n");
+    assertTrue(out.contains("Welcome, Regular User"), out);
+    assertEquals(before + 1, logoutEvents(), "one LogoutPerformed per logout");
+
+    long afterLogout = logoutEvents();
+    run("nobody-logout\nguess\n");
+    assertEquals(afterLogout, logoutEvents(), "a failed login ends without a logout event");
   }
 
   @Test
@@ -134,6 +150,12 @@ class StandaloneSkillDemoTest {
     } finally {
       UserDirectoryProvider.setDirectory(directory);
     }
+  }
+
+  /** SL178: the {@code LogoutPerformed} events the installed audit service retains. */
+  private static long logoutEvents() {
+    return JCustosServiceResolver.securityAuditService()
+        .query(AuditQuery.ofType(LogoutPerformed.class)).size();
   }
 
   private static String wrongPrompts(String username, int prompts) {

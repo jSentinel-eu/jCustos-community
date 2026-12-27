@@ -58,6 +58,12 @@ public enum ServiceSource {
   SECURITY_KEYS("bootstrap-security-keys"),
   /** The {@code .denyByDefault(...)} switch; detail: the configured value. */
   DENY_BY_DEFAULT("bootstrap-deny-by-default", "="),
+  /** A policy of {@code .policies(...)} in force; detail: the policy name (SL124). */
+  POLICY("bootstrap-policy", ":"),
+  /**
+   * A resource resolver of {@code .policies(...)} in force; detail: the resource type (SL124).
+   */
+  RESOURCE_RESOLVER("bootstrap-resolver", ":"),
 
   // ---- REST adapter --------------------------------------------------------------------------
 

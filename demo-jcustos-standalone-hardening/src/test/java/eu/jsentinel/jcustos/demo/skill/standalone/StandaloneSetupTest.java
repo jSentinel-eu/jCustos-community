@@ -1,5 +1,8 @@
 package eu.jsentinel.jcustos.demo.skill.standalone;
 
+import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.LogoutPerformed;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.bootstrap.BootstrapConfiguration;
 import eu.jsentinel.jcustos.bootstrap.BootstrapMode;
 import eu.jsentinel.jcustos.bootstrap.InMemoryBootstrapTokenStore;
@@ -27,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -48,6 +52,8 @@ class StandaloneSetupTest {
   private static String setupOutput;
   private static String loginOutput;
   private static String adminHashAfterSetup;
+  private static long logoutEventsBeforeLogin;
+  private static long logoutEventsAfterLogin;
 
   @BeforeAll
   static void setUp() throws IOException {
@@ -68,7 +74,9 @@ class StandaloneSetupTest {
     setupOutput = run(token.get() + "\n" + ADMIN + "\n" + ADMIN_PASSWORD + "\n");
     // Before the first login: a login would replace an outdated hash.
     adminHashAfterSetup = directory.storedPasswordHash(ADMIN).orElseThrow();
+    logoutEventsBeforeLogin = logoutEvents();
     loginOutput = run(ADMIN + "\n" + ADMIN_PASSWORD + "\nwhoami\nquit\n");
+    logoutEventsAfterLogin = logoutEvents();
   }
 
   @AfterAll
@@ -98,6 +106,20 @@ class StandaloneSetupTest {
   @DisplayName("JS-SEC-134: the first administrator is hashed with Argon2id")
   void firstAdministratorUsesThePipeline() {
     assertTrue(adminHashAfterSetup.contains("alg=Argon2id"), adminHashAfterSetup.substring(0, 40));
+  }
+
+  @Test
+  @DisplayName("SL178: the audit contains LogoutPerformed after loginFlow.logout() on quit")
+  void logoutIsAudited() {
+    assertTrue(loginOutput.contains("Welcome, " + ADMIN), loginOutput);
+    assertEquals(logoutEventsBeforeLogin + 1, logoutEventsAfterLogin,
+        "one LogoutPerformed for the session that ended with quit");
+  }
+
+  /** SL178: the {@code LogoutPerformed} events the installed audit service retains. */
+  private static long logoutEvents() {
+    return JCustosServiceResolver.securityAuditService()
+        .query(AuditQuery.ofType(LogoutPerformed.class)).size();
   }
 
   private static String run(String input) throws IOException {

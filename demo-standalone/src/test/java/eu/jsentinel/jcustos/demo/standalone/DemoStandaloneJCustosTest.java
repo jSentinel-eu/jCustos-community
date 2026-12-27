@@ -16,10 +16,15 @@
  */
 package eu.jsentinel.jcustos.demo.standalone;
 
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.standalone.SecuredProxy;
+import eu.jsentinel.jcustos.logout.LogoutScope;
 import eu.jsentinel.jcustos.standalone.StandaloneLoginFlow;
+import eu.jsentinel.jcustos.test.RecordingAuditSink;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -90,6 +95,28 @@ class DemoStandaloneJCustosTest {
 
     assertFalse(SubjectStores.subjectStore().currentSubject(User.class).isPresent(),
         "logout must remove the subject from the store");
+  }
+
+  @Test
+  @DisplayName("SL178: the audit contains LogoutPerformed after loginFlow.logout(), once per session")
+  void logoutIsAudited() {
+    JCustosAuditService previous = JCustosServiceResolver.findJCustosAuditService().orElse(null);
+    RecordingAuditSink audit = new RecordingAuditSink();
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    try {
+      assertInstanceOf(StandaloneLoginFlow.LoginResult.Success.class,
+          flow.login(new Credentials("alice", "alice"), "alice"));
+      flow.logout();
+      LogoutPerformed logout = audit.single(LogoutPerformed.class);
+      assertEquals(LogoutScope.CurrentSession, logout.scope());
+      assertFalse(SubjectStores.subjectStore().currentSubject(User.class).isPresent());
+
+      flow.logout();
+      assertEquals(1, audit.all(LogoutPerformed.class).size(),
+          "a second logout has no session to end: " + audit.events());
+    } finally {
+      JCustosServiceResolver.setJCustosAuditService(previous);
+    }
   }
 
   // ── Proxy-enforced access decisions ────────────────────────────

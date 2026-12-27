@@ -30,6 +30,7 @@ import java.time.Duration;
 public final class SessionState {
 
   private SessionStore sessionStore;
+  private boolean storeBackedRequested;
   private JCustosVersionStore securityVersionStore;
   private SubjectIdResolver<?> subjectIdResolver;
   private Duration idleTimeout;
@@ -45,6 +46,16 @@ public final class SessionState {
 
   public void sessionStore(SessionStore store) {
     this.sessionStore = store;
+    this.storeBackedRequested = true;
+  }
+
+  /**
+   * @return whether {@code .storeBacked(...)} was called at all, with or without a store -
+   *         {@code .storeBacked(null)} is reported as {@code sessions/missing-store} (SL126,
+   *         since 00.87.00) instead of passing as an empty selection
+   */
+  public boolean storeBackedRequested() {
+    return storeBackedRequested;
   }
 
   public JCustosVersionStore securityVersionStore() {
@@ -114,7 +125,7 @@ public final class SessionState {
    *         {@code .sessions(s -> {})} returns {@code false} here
    */
   public boolean hasAnySelection() {
-    return sessionStore != null
+    return storeBackedRequested
         || securityVersionStore != null
         || subjectIdResolver != null
         || timeoutConfigured

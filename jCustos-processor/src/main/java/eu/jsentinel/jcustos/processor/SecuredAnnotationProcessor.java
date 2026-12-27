@@ -249,7 +249,9 @@ import java.util.stream.Stream;
  * and before the wrapper index is written: a public, overridable instance method whose erased
  * signature the wrapper does not override fails the compilation with
  * {@code processing/method-added-after-wrapper}, or with {@code processing/method-not-wrapped}
- * when it was present but left out by the base processor; such a class gets no index row. Put
+ * when it was present but left out by the base processor; such a class gets no index row. A
+ * method left out by the base processor is found before the wrapper source is created, and
+ * then no wrapper is written at all (SL125). Put
  * {@code lombok} before {@code jCustos-processor} in {@code <annotationProcessorPaths>}, and do
  * not use {@code @Delegate} on a {@code @Secured} class - write the delegating methods out, or
  * protect an interface through {@code SecuredProxy.wrap(...)}.
@@ -555,6 +557,9 @@ public final class SecuredAnnotationProcessor
     if (conflict.isPresent()) {
       return wrapperNotWritten(wrapperFqn, source, conflict.get());
     }
+    if (source != null && !coversBeforeWrite(wrapperFqn, source)) {
+      return Optional.empty();
+    }
     try {
       JavaFileObject file = source == null
           ? filer.createSourceFile(wrapperFqn)
@@ -577,6 +582,32 @@ public final class SecuredAnnotationProcessor
           Set.copyOf(currentWrappedSignatures), memberKeys(source)));
     }
     return Optional.of(typeSpec);
+  }
+
+  /**
+   * SL125 (CWE-862, CWE-697): checks, before the wrapper source is created, that the wrapper
+   * about to be written overrides every public, overridable method of the type closure of
+   * {@code source}. The comparison runs on the erased signatures of the methods actually
+   * passed to {@code defineMethodImplementation}, independent of the method filter of the
+   * proxybuilder base processor: its duplicate detection compares printed parameter types, so
+   * {@code <T extends Number> T pick(T)} and {@code <T extends CharSequence> T pick(T)} count as
+   * one method and the second overload is left out. Each such method is reported as
+   * {@code processing/method-not-wrapped}, and the wrapper is not written, so no class that
+   * leaves a restricted overload unguarded is ever generated. The members found here count as
+   * checked for the later SC021 rounds.
+   *
+   * @return {@code true} when the wrapper covers every member and may be written
+   */
+  private boolean coversBeforeWrite(String wrapperFqn, TypeElement source) {
+    String sourceFqn = source.getQualifiedName().toString();
+    WrittenWrapper candidate = new WrittenWrapper(wrapperFqn,
+        Set.copyOf(currentWrappedSignatures), memberKeys(source));
+    if (coversCurrentMembers(sourceFqn, source, candidate)) {
+      return true;
+    }
+    indexBySource.remove(sourceFqn);
+    unwrittenSources.add(sourceFqn);
+    return false;
   }
 
   /**
@@ -1384,8 +1415,13 @@ public final class SecuredAnnotationProcessor
   }
 
   /**
-   * Why the wrapper does not override {@code method}; empty when it does. Mirrors
-   * the method filter of the proxybuilder base processor.
+   * Why the wrapper does not override {@code method} by design; empty when it should. Mirrors
+   * the modifier, {@code Object}-method, {@code @SkipProxy} and {@code excludeMethodNames}
+   * steps of the method filter of the proxybuilder base processor - not its duplicate
+   * detection, which compares printed parameter types and can drop an overload whose type
+   * variables differ only in their bounds. An empty result therefore does not prove that the
+   * wrapper overrides the method; {@link #coversBeforeWrite} and the SC021 rounds compare the
+   * methods actually generated (SL125).
    */
   private Optional<String> notWrappedBecause(ExecutableElement method,
                                              Set<String> excludedNames) {

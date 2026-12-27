@@ -16,7 +16,12 @@
  */
 package eu.jsentinel.jcustos.demo.standalone;
 
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogoutPerformed;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.logout.LogoutScope;
+import eu.jsentinel.jcustos.test.RecordingAuditSink;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -28,6 +33,7 @@ import java.io.PrintStream;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -172,6 +178,25 @@ class DemoAppCliTest {
         "password prompt must be printed: " + out);
     assertTrue(out.contains("> "),
         "command prompt '> ' must be printed: " + out);
+  }
+
+  @Test
+  @DisplayName("SL178: after quit the audit contains LogoutPerformed from loginFlow.logout()")
+  void quitIsAudited() throws Exception {
+    JCustosAuditService previous = JCustosServiceResolver.findJCustosAuditService().orElse(null);
+    RecordingAuditSink audit = new RecordingAuditSink();
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    try {
+      runWith("alice\nalice\nquit\n");
+      LogoutPerformed logout = audit.single(LogoutPerformed.class);
+      assertEquals(LogoutScope.CurrentSession, logout.scope());
+
+      runWith("nobody\nbad-password\n");
+      assertEquals(1, audit.all(LogoutPerformed.class).size(),
+          "a failed login ends without a logout event: " + audit.events());
+    } finally {
+      JCustosServiceResolver.setJCustosAuditService(previous);
+    }
   }
 
   @Test

@@ -31,6 +31,7 @@ import javax.tools.StandardJavaFileManager;
 import javax.tools.StandardLocation;
 import javax.tools.ToolProvider;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -322,7 +323,113 @@ class SecuredLateMemberProcessorTest {
         outcome.toString());
     assertFalse(outcome.hasError(NOT_WRAPPED + ": Picker#pick(java.lang.Number)"), outcome.toString());
     assertFalse(outcome.hasError(ADDED), outcome.toString());
+    assertEquals(1, outcome.errorCount(NOT_WRAPPED), outcome.toString());
     assertEquals(List.of(), indexRows("Picker"));
+    assertFalse(Files.exists(work.resolve("generated/p/PickerSecured.java")),
+        "SL125: a wrapper that leaves an overload out must not be written at all");
+  }
+
+  // ── SL125: overloads the base processor merges ────────────────────
+
+  /** SL125 case 2: the colliding overload is declared in a superclass. */
+  private static final String PICKER_BASE = """
+      package p;
+      import eu.jsentinel.jcustos.authorization.annotations.RequiresRole;
+      public class PickerBase {
+        @RequiresRole("ADMIN") public <T extends CharSequence> T pick(T value) { return value; }
+      }
+      """;
+
+  private static final String PICKER_WITH_BASE = """
+      package p;
+      import eu.jsentinel.jcustos.authorization.annotations.RequiresRole;
+      import eu.jsentinel.jcustos.authorization.annotations.Secured;
+      @Secured public class Picker extends PickerBase {
+        @RequiresRole("ADMIN") public <T extends Number> T pick(T value) { return value; }
+      }
+      """;
+
+  /** SL125 case 3: the colliding overload carries no annotation (deny-by-default applies). */
+  private static final String PICKER_UNANNOTATED = """
+      package p;
+      import eu.jsentinel.jcustos.authorization.annotations.RequiresRole;
+      import eu.jsentinel.jcustos.authorization.annotations.Secured;
+      @Secured public class Picker {
+        @RequiresRole("ADMIN") public <T extends Number> T pick(T value) { return value; }
+        public <T extends CharSequence> T pick(T value) { return value; }
+      }
+      """;
+
+  /** SL125 case 4: overloads with distinct concrete parameter types. */
+  private static final String PICKER_CONCRETE = """
+      package p;
+      import eu.jsentinel.jcustos.authorization.annotations.RequiresRole;
+      import eu.jsentinel.jcustos.authorization.annotations.Secured;
+      @Secured public class Picker {
+        @RequiresRole("ADMIN") public Integer pick(Integer value) { return value; }
+        @RequiresRole("ADMIN") public String pick(String value) { return value; }
+      }
+      """;
+
+  @Test
+  @DisplayName("SL125 case 2: an overload in a superclass that the base processor merges fails the build")
+  void overloadInSuperclass_failsTheBuild() throws IOException {
+    Outcome outcome = compile(Order.JCUSTOS_FIRST,
+        source("PickerBase", PICKER_BASE), source("Picker", PICKER_WITH_BASE));
+
+    assertFalse(outcome.success(), outcome.toString());
+    assertEquals(1, outcome.errorCount(NOT_WRAPPED + ": Picker#pick("), outcome.toString());
+    assertFalse(outcome.hasError(ADDED), outcome.toString());
+    assertEquals(List.of(), indexRows("Picker"));
+    assertFalse(Files.exists(work.resolve("generated/p/PickerSecured.java")), outcome.toString());
+  }
+
+  @Test
+  @DisplayName("SL125 case 3: an unannotated overload the base processor merges fails the build")
+  void unannotatedOverload_failsTheBuild() throws IOException {
+    Outcome outcome = compile(Order.JCUSTOS_FIRST, source("Picker", PICKER_UNANNOTATED));
+
+    assertFalse(outcome.success(), outcome.toString());
+    assertTrue(outcome.hasError(NOT_WRAPPED + ": Picker#pick(java.lang.CharSequence)"),
+        "deny-by-default cannot reach an overload the wrapper does not override: " + outcome);
+    assertEquals(List.of(), indexRows("Picker"));
+    assertFalse(Files.exists(work.resolve("generated/p/PickerSecured.java")), outcome.toString());
+  }
+
+  @Test
+  @DisplayName("SL125 case 4: overloads with distinct parameter types compile and are both guarded")
+  void overloadsWithDistinctParameterTypes_areBothGuarded() throws Throwable {
+    Outcome outcome = compile(Order.JCUSTOS_FIRST, source("Picker", PICKER_CONCRETE));
+
+    assertTrue(outcome.success(), outcome.toString());
+    assertFalse(outcome.hasError(NOT_WRAPPED), outcome.toString());
+    assertEquals(List.of(row("Picker", "pick")), indexRows("Picker"));
+
+    GeneratedWrapperHarness.installServices();
+    try (URLClassLoader loader = classesLoader()) {
+      Class<?> wrapperType = Class.forName("p.PickerSecured", true, loader);
+      Object picker = wrapperType.getDeclaredConstructor().newInstance();
+      Method pickInteger = wrapperType.getMethod("pick", Integer.class);
+      Method pickString = wrapperType.getMethod("pick", String.class);
+      assertEquals(wrapperType, pickInteger.getDeclaringClass());
+      assertEquals(wrapperType, pickString.getDeclaringClass());
+
+      unbindSubject();
+      assertThrows(AccessDeniedException.class, () -> invoke(picker, pickInteger, 7));
+      assertThrows(AccessDeniedException.class, () -> invoke(picker, pickString, "text"));
+
+      bindSubject("admin", Set.of("ADMIN"), Set.of());
+      assertEquals(7, invoke(picker, pickInteger, 7));
+      assertEquals("text", invoke(picker, pickString, "text"));
+    }
+  }
+
+  private static Object invoke(Object target, Method method, Object argument) throws Throwable {
+    try {
+      return method.invoke(target, argument);
+    } catch (InvocationTargetException e) {
+      throw e.getCause();
+    }
   }
 
   // ── helpers ──────────────────────────────────────────────────────

@@ -38,6 +38,9 @@ import eu.jsentinel.jcustos.policy.spi.ResourceResolverRegistry;
  *       resolver to whatever registry is active; a second resolver of a
  *       resource type is handled alike and reported as
  *       {@code policies/duplicate-resource-resolver}.</li>
+ *   <li>The runtime report lists every policy and resolver in force with its
+ *       implementation class, as {@code bootstrap-policy:<name>} and
+ *       {@code bootstrap-resolver:<resourceType>} (SL124, since 00.87.00).</li>
  *   <li>{@link #registry(PolicyRegistry)} — replaces the active
  *       policy registry via
  *       {@code JCustosServiceResolver.setPolicyRegistry(...)}.</li>

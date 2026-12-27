@@ -116,6 +116,8 @@ public final class Main implements HasLogger {
     out.println("Welcome, " + subject.name() + " — roles=" + subject.roles());
     printHelp();
     loop(subject);
+    // SL178: reaches the registered LogoutService (listeners, LogoutPerformed), then clears
+    // the subject binding and the token slot
     loginFlow.logout();
     out.println("Bye.");
   }

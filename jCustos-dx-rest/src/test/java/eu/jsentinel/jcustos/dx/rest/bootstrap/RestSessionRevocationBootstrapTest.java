@@ -18,6 +18,8 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
+import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
 import eu.jsentinel.jcustos.dx.runtime.Severity;
@@ -39,6 +41,7 @@ import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SessionStore;
+import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 import eu.jsentinel.jcustos.test.FakeAuthenticationService;
 import eu.jsentinel.jcustos.test.FakeAuthorizationService;
 import eu.jsentinel.jcustos.test.InMemorySubjectStore;
@@ -59,6 +62,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -158,6 +162,43 @@ class RestSessionRevocationBootstrapTest {
     assertFalse(withoutStore.warnings().stream().anyMatch(
             w -> RestJCustosBootstrapImpl.CODE_SESSION_REVOCATION_INERT.equals(w.code())),
         "without a store there is no revocation check to be inert: " + withoutStore.warnings());
+  }
+
+  @Test
+  @DisplayName("SL126: .storeBacked(null) is the ERROR sessions/missing-store, STRICT refuses, no revocation is wired, the policy stays")
+  void nullStore_isReportedAndNothingIsWired() {
+    JCustosRuntime runtime = bootstrap()
+        .mode(JCustosBootstrapMode.PRODUCTION)
+        .sessions(s -> s.storeBacked(null))
+        .install();
+
+    assertTrue(runtime.warnings().stream().anyMatch(w -> "sessions/missing-store".equals(w.code())
+            && w.severity() == Severity.ERROR), runtime.warnings().toString());
+    assertTrue(RestSessionRevocation.findSessionStore().isEmpty());
+    assertFalse(runtime.services().stream().anyMatch(s -> s.spi() == RestSessionRevocation.class),
+        "no revocation wiring without a store: " + runtime.services());
+
+    resetGlobals();
+    TimeoutSessionPolicy<Object> custom = new TimeoutSessionPolicy<>();
+    JCustosRuntime withPolicy = bootstrap()
+        .mode(JCustosBootstrapMode.PRODUCTION)
+        .sessions(s -> s.storeBacked(null).policy(custom))
+        .install();
+    assertTrue(withPolicy.warnings().stream().anyMatch(w -> "sessions/missing-store".equals(w.code())),
+        withPolicy.warnings().toString());
+    assertSame(custom, JCustosServiceResolver.findSessionPolicy().orElseThrow(),
+        "only the store is skipped, the application's own policy stays in force");
+    assertTrue(RestSessionRevocation.findSessionStore().isEmpty());
+
+    resetGlobals();
+    JCustosBootstrapException refused = assertThrows(
+        JCustosBootstrapException.class,
+        () -> bootstrap()
+            .mode(JCustosBootstrapMode.STRICT)
+            .sessions(s -> s.storeBacked(null))
+            .install());
+    assertTrue(refused.warnings().stream().anyMatch(w -> "sessions/missing-store".equals(w.code())),
+        refused.warnings().toString());
   }
 
   @Test

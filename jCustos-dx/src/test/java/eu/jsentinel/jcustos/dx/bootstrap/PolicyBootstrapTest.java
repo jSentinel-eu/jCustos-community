@@ -235,6 +235,72 @@ class PolicyBootstrapTest {
         .find("document").orElseThrow());
   }
 
+  // ── SL124: the report names the policy and resolver in force ─────
+
+  private static List<RegisteredJCustosService> listed(
+      JCustosRuntime runtime, String sourcePrefix) {
+    return runtime.services().stream()
+        .filter(s -> s.source().startsWith(sourcePrefix))
+        .toList();
+  }
+
+  @Test
+  @DisplayName("SL124: each policy and resolver in force is listed once, with its implementation")
+  void policiesAndResolversInForceAreListed() {
+    Policy viewer = Policy.named("docs.viewer")
+        .allowIf(SubjectPredicates.hasRole("ROLE_USER")).deny("not a user").build();
+    Policy owner = ownerOrAdminFor("ROLE_ADMIN");
+    StringResourceResolver resolver = new StringResourceResolver();
+
+    JCustosRuntime runtime = new TestBootstrap()
+        .mode(JCustosBootstrapMode.PRODUCTION)
+        .policies(p -> p.register(viewer).register(owner).resourceResolver(resolver))
+        .install();
+
+    var policies = listed(runtime, "bootstrap-policy:");
+    assertEquals(List.of("bootstrap-policy:docs.viewer", "bootstrap-policy:document.owner-or-admin"),
+        policies.stream().map(s -> s.source()).toList());
+    assertEquals(viewer.getClass(), policies.getFirst().impl());
+    assertEquals(owner.getClass(), policies.get(1).impl());
+    assertTrue(policies.stream().allMatch(s -> s.spi() == Policy.class && !s.defaulted()));
+    var resolvers = listed(runtime, "bootstrap-resolver:");
+    assertEquals(1, resolvers.size(), runtime.services()::toString);
+    assertEquals("bootstrap-resolver:document", resolvers.getFirst().source());
+    assertEquals(StringResourceResolver.class, resolvers.getFirst().impl());
+  }
+
+  @Test
+  @DisplayName("SL124: a colliding second policy is not listed; the first, which stays in force, is")
+  void collidingPolicyIsNotListed() {
+    Policy first = ownerOrAdminFor("ROLE_ADMIN");
+    Policy second = Policy.named("document.owner-or-admin")
+        .allowIf(SubjectPredicates.hasRole("ROLE_SUPPORT")).deny("lenient copy").build();
+
+    JCustosRuntime runtime = new TestBootstrap()
+        .mode(JCustosBootstrapMode.DEVELOPMENT)
+        .policies(p -> p.register(first).register(second))
+        .install();
+
+    var policies = listed(runtime, "bootstrap-policy:");
+    assertEquals(1, policies.size(), runtime.services()::toString);
+    assertEquals(first.getClass(), policies.getFirst().impl());
+    single(runtime.warnings(), "policies/duplicate-policy");
+  }
+
+  @Test
+  @DisplayName("SL124: installing the same instances again lists each once, not twice")
+  void reInstalledPolicyIsListedOnce() {
+    Policy policy = ownerOrAdminFor("ROLE_ADMIN");
+    new TestBootstrap().policies(p -> p.register(policy)).install();
+
+    JCustosRuntime second = new TestBootstrap()
+        .policies(p -> p.register(policy).register(policy))
+        .install();
+
+    assertEquals(List.of("bootstrap-policy:document.owner-or-admin"),
+        listed(second, "bootstrap-policy:").stream().map(s -> s.source()).toList());
+  }
+
   // ── helpers ──────────────────────────────────────────────────────
 
   private static final class TestBootstrap

@@ -10,6 +10,11 @@
  */
 package eu.jsentinel.jcustos.dx.bootstrap;
 
+import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.CompositeAuditService;
+import eu.jsentinel.jcustos.audit.RingBufferAuditSink;
+import eu.jsentinel.jcustos.audit.SessionCreated;
+import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.dx.internal.AbstractJCustosBootstrap;
@@ -23,6 +28,7 @@ import eu.jsentinel.jcustos.session.InMemorySessionStore;
 import eu.jsentinel.jcustos.session.JCustosVersion;
 import eu.jsentinel.jcustos.session.JCustosVersionKey;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
+import eu.jsentinel.jcustos.session.SessionContext;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
@@ -37,6 +43,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -243,6 +250,183 @@ class SessionBootstrapTest {
               && w.severity() == Severity.ERROR), lenient.warnings().toString());
       JCustosServiceResolver.resetAll();
     }
+  }
+
+  // ── SL126: .storeBacked(null) is reported ─────────────────────────
+
+  @Test
+  @DisplayName("SL126: STRICT .storeBacked(null) throws sessions/missing-store")
+  void strictNullStoreThrows() {
+    JCustosBootstrapException ex = assertThrows(
+        JCustosBootstrapException.class,
+        () -> new VaadinTestBootstrap()
+            .mode(JCustosBootstrapMode.STRICT)
+            .sessions(s -> s.storeBacked(null))
+            .install());
+    assertTrue(ex.warnings().stream()
+        .anyMatch(w -> "sessions/missing-store".equals(w.code()) && w.severity() == Severity.ERROR),
+        ex.warnings().toString());
+  }
+
+  @Test
+  @DisplayName("SL126: PRODUCTION .storeBacked(null) next to a timeout reports one ERROR and wires no store or policy")
+  void productionNullStoreWithTimeoutReportsOnce() {
+    for (BaseTestBootstrap<?> bootstrap
+        : List.<BaseTestBootstrap<?>>of(new VaadinTestBootstrap(), new RestTestBootstrap())) {
+      JCustosServiceResolver.resetAll();
+      JCustosRuntime runtime = bootstrap
+          .mode(JCustosBootstrapMode.PRODUCTION)
+          .sessions(s -> s.storeBacked(null).timeout(Duration.ofMinutes(15)))
+          .install();
+      List<JCustosBootstrapWarning> missing = runtime.warnings().stream()
+          .filter(w -> "sessions/missing-store".equals(w.code()))
+          .toList();
+      assertEquals(1, missing.size(),
+          "one sessions/missing-store per configuration: " + runtime.warnings());
+      assertEquals(Severity.ERROR, missing.getFirst().severity());
+      assertEquals(".storeBacked(null) is not a valid session configuration.",
+          missing.getFirst().message());
+      // a timeout without a store or policy has no home - as in 00.86 nothing is composed
+      assertFalse(runtime.services().stream()
+          .anyMatch(s -> SessionPolicy.class.equals(s.spi()) || SessionStore.class.equals(s.spi())),
+          "no store and no composed policy: " + runtime.services());
+    }
+  }
+
+  @Test
+  @DisplayName("SL126: .storeBacked(null) skips only the store - policy, version store and subject id resolver stay wired")
+  void nullStoreKeepsPolicyVersionStoreAndResolver() {
+    for (JCustosBootstrapMode mode : List.of(JCustosBootstrapMode.PRODUCTION,
+        JCustosBootstrapMode.COMMUNITY_DEFAULTS, JCustosBootstrapMode.DEVELOPMENT)) {
+      for (BaseTestBootstrap<?> bootstrap
+          : List.<BaseTestBootstrap<?>>of(new VaadinTestBootstrap(), new RestTestBootstrap())) {
+        JCustosServiceResolver.resetAll();
+        TimeoutSessionPolicy<Object> custom = new TimeoutSessionPolicy<>();
+        JCustosVersionStore versions = new RecordingVersionStore();
+        SubjectIdResolver<String> resolver = subject -> SubjectId.of(subject);
+        JCustosRuntime runtime = bootstrap
+            .mode(mode)
+            .sessions(s -> s.storeBacked(null).policy(custom).securityVersion(versions)
+                .subjectIdResolver(resolver))
+            .install();
+
+        String context = mode + " " + bootstrap.getClass().getSimpleName() + ": ";
+        assertEquals(1, runtime.warnings().stream()
+                .filter(w -> "sessions/missing-store".equals(w.code())
+                    && w.severity() == Severity.ERROR)
+                .count(),
+            context + runtime.warnings());
+        assertSame(custom, JCustosServiceResolver.findSessionPolicy().orElseThrow(),
+            context + "the application's own policy stays in force");
+        assertSame(versions, JCustosServiceResolver.findJCustosVersionStore().orElseThrow(),
+            context + "drift detection stays wired");
+        assertTrue(JCustosServiceResolver.findSubjectIdResolver().isPresent(),
+            context + "the subject id resolver stays registered");
+        assertTrue(runtime.services().stream().anyMatch(s -> SessionPolicy.class.equals(s.spi())),
+            context + runtime.services());
+        assertFalse(runtime.services().stream().anyMatch(s -> SessionStore.class.equals(s.spi())),
+            context + "a null store is not listed: " + runtime.services());
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("SL126: .storeBacked(null) next to .securityVersion(...) alone is reported and the version store is set")
+  void nullStoreNextToVersionIsReported() {
+    JCustosVersionStore versions = new RecordingVersionStore();
+    JCustosRuntime withVersion = new VaadinTestBootstrap()
+        .sessions(s -> s.storeBacked(null).securityVersion(versions))
+        .install();
+    assertTrue(withVersion.warnings().stream()
+        .anyMatch(w -> "sessions/missing-store".equals(w.code())), withVersion.warnings().toString());
+    assertSame(versions, JCustosServiceResolver.findJCustosVersionStore().orElseThrow());
+  }
+
+  @Test
+  @DisplayName("SL126: a real store and an empty .sessions(s -> {}) report no sessions/missing-store")
+  void realStoreAndEmptySelectionAreNoFinding() {
+    JCustosRuntime withStore = new VaadinTestBootstrap()
+        .sessions(s -> s.storeBacked(new InMemorySessionStore()))
+        .install();
+    assertFalse(withStore.warnings().stream()
+        .anyMatch(w -> "sessions/missing-store".equals(w.code())), withStore.warnings().toString());
+    JCustosServiceResolver.resetAll();
+
+    JCustosRuntime empty = new VaadinTestBootstrap().sessions(s -> { }).install();
+    assertFalse(empty.warnings().stream()
+        .anyMatch(w -> w.code().startsWith("sessions/")), empty.warnings().toString());
+  }
+
+  // ── SL127: the bootstrap-built policy resolves the audit service per event ──
+
+  @Test
+  @DisplayName("SL127: an audit service set after install() receives the events of the .timeout(...) policy")
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  void lateAuditServiceReceivesSessionEvents() {
+    new VaadinTestBootstrap()
+        .sessions(s -> s.storeBacked(new InMemorySessionStore()).timeout(Duration.ofMinutes(15)))
+        .install();
+    SessionPolicy policy = JCustosServiceResolver.findSessionPolicy().orElseThrow();
+    assertInstanceOf(TimeoutSessionPolicy.class, policy);
+
+    RingBufferAuditSink first = new RingBufferAuditSink(16);
+    JCustosServiceResolver.setJCustosAuditService(new CompositeAuditService(first));
+    policy.onLogin(sessionContext("s-1"));
+    assertEquals(1, first.query(AuditQuery.ofType(SessionCreated.class)).size(),
+        "the service set after install() must receive SessionCreated");
+
+    RingBufferAuditSink second = new RingBufferAuditSink(16);
+    JCustosServiceResolver.setJCustosAuditService(new CompositeAuditService(second));
+    policy.onLogout(sessionContext("s-1"));
+    assertEquals(1, second.query(AuditQuery.ofType(SessionInvalidated.class)).size(),
+        "a replaced service receives the next event");
+    assertEquals(0, first.query(AuditQuery.ofType(SessionInvalidated.class)).size(),
+        "the replaced service receives nothing more");
+  }
+
+  @Test
+  @DisplayName("SL127: with .audit(...) the configured service receives the events, as before")
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  void configuredAuditServiceReceivesSessionEvents() {
+    RingBufferAuditSink ring = new RingBufferAuditSink(16);
+    new VaadinTestBootstrap()
+        .audit(a -> a.securityAuditService(new CompositeAuditService(ring)))
+        .sessions(s -> s.storeBacked(new InMemorySessionStore()).timeout(Duration.ofMinutes(15)))
+        .install();
+    SessionPolicy policy = JCustosServiceResolver.findSessionPolicy().orElseThrow();
+    policy.onLogin(sessionContext("s-2"));
+    assertEquals(1, ring.query(AuditQuery.ofType(SessionCreated.class)).size());
+  }
+
+  @Test
+  @DisplayName("SL127: the .timeout(...) policy and the resolver default publish the same events")
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  void bootstrapPolicyMatchesResolverDefault() {
+    new VaadinTestBootstrap()
+        .sessions(s -> s.storeBacked(new InMemorySessionStore()).timeout(Duration.ofMinutes(15)))
+        .install();
+    SessionPolicy built = JCustosServiceResolver.findSessionPolicy().orElseThrow();
+    RingBufferAuditSink builtRing = new RingBufferAuditSink(16);
+    JCustosServiceResolver.setJCustosAuditService(new CompositeAuditService(builtRing));
+    built.onLogin(sessionContext("s-3"));
+    built.onLogout(sessionContext("s-3"));
+    JCustosServiceResolver.resetAll();
+
+    new VaadinTestBootstrap()
+        .sessions(s -> s.storeBacked(new InMemorySessionStore()))
+        .install();
+    SessionPolicy secureDefault = JCustosServiceResolver.sessionPolicy();
+    RingBufferAuditSink defaultRing = new RingBufferAuditSink(16);
+    JCustosServiceResolver.setJCustosAuditService(new CompositeAuditService(defaultRing));
+    secureDefault.onLogin(sessionContext("s-3"));
+    secureDefault.onLogout(sessionContext("s-3"));
+
+    assertEquals(2, builtRing.query(AuditQuery.all()).size(), builtRing.query(AuditQuery.all()).toString());
+    assertEquals(defaultRing.query(AuditQuery.all()).size(), builtRing.query(AuditQuery.all()).size());
+  }
+
+  private static SessionContext<Object> sessionContext(String sessionId) {
+    return new SessionContext<>("alice", sessionId, Instant.now(), null, null, Map.of());
   }
 
   @Test

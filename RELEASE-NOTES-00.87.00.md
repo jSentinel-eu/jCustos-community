@@ -1645,6 +1645,47 @@ deploy.
 | `docs/dx/5-minute-setup-rest.md`, `decision-table.md`, Vaadin and standalone guides | The REST guide shows two handlers: `/health` with `@PublicRoute` writing `toStatusJson()`, and `/health/details` with `@RequiresPermission("ops:health")` writing `toJson()`. The guide's handler now uses the real `RestResponse` API (`status`, `header`, `body`). |
 | Tests | `PublicHealthStatusViewTest` (new, `jCustos-dx`): a runtime from a real configuration pass with findings of all three severities, `bruteforce/noop-policy` among them; the status JSON contains no class name, code, message, suggested fix or mode. `RestHealthEndpointGuideHttpTest` (new, `jCustos-dx-rest`): the guide's handlers behind the real `RestAuthorizationFilter` on a JDK `HttpServer` on loopback, with deny-by-default and with allow-by-omission - anonymous `/health` gets the status only, `/health/details` answers 401 anonymously, 403 without and 200 with the permission. |
 
+### Policies and resolvers in force are listed in the report (SL124, follows SL024)
+
+| Area | Change |
+|---|---|
+| `JCustosRuntime.services()` (`jCustos-dx`), CWE-694, CWE-863 | Every policy and resource resolver of `.policies(...)` in force after `install()` is listed with its implementation class, the source `bootstrap-policy:<name>` or `bootstrap-resolver:<resourceType>` (new `ServiceSource.POLICY` and `RESOURCE_RESOLVER`). Until now only external registries appeared, so the report did not say which rule decides a name. A colliding second registration - refused since SL024 as `policies/duplicate-policy` / `policies/duplicate-resource-resolver` - is not listed; the same instance installed again is listed once. |
+| `PolicyBootstrap`, `applyPolicyConfiguration` | Javadoc names the new report entries. The duplicate detection, the refusal in `STRICT` and `PRODUCTION`, and the deliberate exchange through `InMemoryPolicyRegistry.replace(...)` are those of SL024 (decisions SL024-D1, SL024-D2); a `PolicyBootstrap.replace(...)` is not added. A `JCustosBootstrapExtension` cannot register policies, so the cross-extension case of the finding is the "already held in the active registry" case. |
+| Tests | `PolicyBootstrapTest`: policies and resolver in force are listed once with their implementation; a colliding second policy is not listed; a re-installed instance is listed once. `ServiceSourceTest` with the two new sources. |
+
+### An overload the proxybuilder base processor merges stops the wrapper from being written (SL125, follows SC021-D3, decision SL125-D1)
+
+| Area | Change |
+|---|---|
+| `SecuredAnnotationProcessor` (`jCustos-processor`), CWE-862, CWE-697 | Before the wrapper source is created, the methods actually generated are compared with every public, overridable method of the type closure (erased signatures). An overload the base processor drops - its duplicate detection compares printed parameter types, so `<T extends Number> T pick(T)` and `<T extends CharSequence> T pick(T)` look alike - is `processing/method-not-wrapped`, and no `<Type>Secured` is written at all; since SC021 the error came after the wrapper had been written. Covers a colliding overload in a superclass and an unannotated overload, which deny-by-default cannot reach when it is not overridden. |
+| Javadoc of `notWrappedBecause` | No longer claims to mirror the whole base filter: the duplicate detection is not mirrored, the coverage check compares the generated methods. |
+| Not changed (SL125-D1, option b) | The wrapper index keeps method names; a signature-based index is planned with the DX reader of SC021-D1. The root cause lies in proxybuilder 00.11.01 (`MethodIdentifier`); the `proxyBuilderVersion` of `@GeneratedByProxyBuilder` is set by the base processor and stays `00.11.00` there, the index already carries the real version. |
+| Tests | `SecuredLateMemberProcessorTest`: the sibling overloads fail with one `processing/method-not-wrapped` and leave no `PickerSecured.java`; an overload in a superclass and an unannotated overload fail alike; overloads with distinct parameter types (`pick(Integer)`, `pick(String)`) compile, both are overridden by the wrapper and both refuse an anonymous caller with `AccessDeniedException`. |
+
+### `.storeBacked(null)` is reported as `sessions/missing-store` (SL126, decision SL126-D1)
+
+| Area | Change |
+|---|---|
+| `SessionState`, `applySessionConfiguration` (`jCustos-dx`), CWE-636, CWE-613 | `.sessions(s -> s.storeBacked(null))` is recorded as requested and reported as the ERROR `sessions/missing-store` (".storeBacked(null) is not a valid session configuration."), and `STRICT` refuses the start. Until now a `null` store counted as no selection at all and passed every mode, while neither `RestSessionRevocation` nor `VaadinSessionRevocation` received a store - the revocation check of JS-SEC-131 stayed unwired without a word. A `null` store next to `.policy(...)` or `.securityVersion(...)` is reported too. |
+| Only the store is skipped (decision SL126-D1) | `PRODUCTION`, `COMMUNITY_DEFAULTS` and `DEVELOPMENT` start despite the ERROR. There a custom `.policy(...)`, the `JCustosVersionStore` of `.securityVersion(...)` (security-version drift detection) and the `.subjectIdResolver(...)` of the same configuration are still wired, as in 00.86, so the application does not fall back to the resolver default policy or lose drift detection. A `.timeout(...)` next to `.storeBacked(null)` without a policy has nothing to be composed into, as in 00.86, and gives a single `sessions/missing-store`. |
+| `SessionBootstrap.storeBacked(SessionStore)`, `SessionBootstrapImpl` | Javadoc states the finding and what is still wired. |
+| Tests | `SessionBootstrapTest`: `STRICT` throws; `PRODUCTION` with `.storeBacked(null).timeout(...)` reports exactly one ERROR and composes neither store nor policy (Vaadin and REST kinds); in `PRODUCTION`, `COMMUNITY_DEFAULTS` and `DEVELOPMENT` a `null` store next to a policy, a version store and a subject id resolver is reported once while all three stay wired and no store is listed; a `null` store next to a version store alone is reported and the version store is set; a real store and an empty `.sessions(s -> {})` are no finding. `RestSessionRevocationBootstrapTest`: through `RestSecurity.bootstrap()`, `PRODUCTION` reports the ERROR and wires no `RestSessionRevocation`, a policy next to the `null` store stays in force, `STRICT` refuses. |
+
+### The `.timeout(...)` session policy resolves the audit service per event (SL127, follows JS-SEC-080)
+
+| Area | Change |
+|---|---|
+| `AbstractJCustosBootstrap.buildTimeoutSessionPolicy` (`jCustos-dx`), CWE-778 | The `TimeoutSessionPolicy` built for `.timeout(...)` / `.absoluteLifetime(...)` no longer captures the audit service found at `install()` - or a private `NoopJCustosAuditService` when none was visible. It resolves `JCustosServiceResolver.securityAuditService()` on every event, like `TimeoutSessionPolicy.secureDefault(...)`. An audit service set or replaced after `install()` (a hash-chain wrapper, a store opened late) now receives `SessionCreated`, `SessionExpired` and `SessionInvalidated`; a missing one is announced by the resolver. With `.audit(...)` in the same bootstrap nothing changes. |
+| Tests | `SessionBootstrapTest`: an audit service set after `install()` receives `SessionCreated`, a second one replacing it receives the next event and the first none; `.audit(...)` unchanged; the built policy and the resolver default publish the same events. |
+
+### `StandaloneLoginFlow.logout()` reaches the `LogoutService` and is audited (SL178)
+
+| Area | Change |
+|---|---|
+| `StandaloneLoginFlow.logout()` (`jCustos-standalone`), CWE-778 | With a bound subject the flow calls the registered `LogoutService` with `LogoutScope.CurrentSession` - the service the bootstrap requires in `STRICT` and `PRODUCTION` (`logout/missing-service`) - so its `LogoutListener`s run and `LogoutPerformed` is published. Without a service the flow publishes `LogoutPerformed` itself. A service that throws is logged with its class as `standalone/logout-service-failed` (new constant `LOGOUT_SERVICE_FAILED`, experimental), and the flow publishes `LogoutIncomplete` (the failed service counts as one failed listener), so the audit trail shows that the teardown may be incomplete. In every case the subject binding and the token slot are cleared afterwards - also when reading the bound subject throws (logged as `standalone/logout-subject-lookup-failed`, new constant `LOGOUT_SUBJECT_LOOKUP_FAILED`, experimental, and treated as no bound subject) and the token slot also when removing the binding throws. Without a bound subject nothing is called or audited, so a second `logout()` writes no second event. Until now the flow bypassed the service: no listener ran and no logout was audited, while the report named the service as configured. |
+| README, `FEATURES.md`, standalone demos, skill templates | README describes the new flow; `FEATURES.md` names `StandaloneLoginFlow` as a source of `LogoutPerformed`; the four standalone demos and the `Main.java.tmpl` templates of the `jcustos-standalone` and `jcustos-standalone-persistence` skills note what `loginFlow.logout()` triggers. |
+| Tests | `StandaloneLoginFlowLogoutAuditTest` (new): with a `SubjectClearingLogoutService` one `LogoutPerformed` (subject, `CurrentSession`), the listener once, store and token slot empty; without a service the flow's own event; no event without a login and none for a second logout; a throwing service leaves no binding and no token and is audited as `LogoutIncomplete`, not as `LogoutPerformed`; a `SubjectStore` whose lookup throws still has its binding removed and the token slot cleared. `StandaloneLogoutAuditBootstrapTest` (new, `jCustos-dx-standalone`): through `StandaloneSecurity.bootstrap().logout(...)`, login and `loginFlow.logout()` give one `LoginSucceeded`, one `LogoutPerformed` and one listener call. Demo tests: `DemoAppCliTest` and `DemoStandaloneJCustosTest` (`demo-standalone`), `StandaloneSkillDemoTest` (`demo-jcustos-standalone`) and `StandaloneSetupTest` (`demo-jcustos-standalone-hardening`, `demo-jcustos-standalone-persistence`) check that the audit contains `LogoutPerformed` after `loginFlow.logout()`. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1793,6 +1834,8 @@ maintainer's confirmation:
 | SL120-D1 (`946ddc6a`) | Which findings does `COMMUNITY_DEFAULTS` rate like `PRODUCTION`? | (a) The departures from secure defaults only: development-only relaxations, allow-by-omission, an insecure security-key origin; plus `bootstrap/mode-defaulted` |
 | SL121-D1 (`d726a467`) | Does `sessions/noop-policy` apply to the standalone adapter? | (a) No, to Vaadin and REST only; the standalone adapter has no session model |
 | SL123-D1 (`49df6090`) | What does the public status view of the bootstrap report contain? | (a) The overall status only, no counts |
+| SL125-D1 (`b05a2e40`) | Does the wrapper index list guarded methods with erased parameter types in 00.87.00? | (b) No, planned with the DX reader of SC021-D1; the compile-time coverage check already refuses a merged overload |
+| SL126-D1 (`f8353163`) | What does the bootstrap wire next to `sessions/missing-store` for `.storeBacked(null)`? | (a) Only the store is skipped; policy, version store and subject id resolver stay wired |
 | SL220-D1 (`b6da0f34`) | Where does the Vaadin adapter set the binding cookie, and is the binding required by default? | (a) Automatically in `VaadinSessionStateStore.bind(..)`, required by default; opt-out `userAgentBindingRequired()` |
 
 ## Upgrading
@@ -3095,3 +3138,15 @@ deploying, check:
   `runtime.toJson()`, `toMap()` or `healthCheck().findings()` to unauthenticated callers discloses
   the security configuration. Write `runtime.toStatusJson()` there and move the full report behind
   `@RequiresPermission(...)`, as `docs/dx/5-minute-setup-rest.md` shows.
+- **`.storeBacked(null)` is refused (SL126), breaking for applications that pass a `null` session
+  store.** `sessions/missing-store` is an ERROR: `STRICT` refuses the start; the other modes start,
+  skip the store and wire the policy, version store and subject id resolver of `.sessions(...)` as
+  before. Pass the real `SessionStore`, opened before the bootstrap runs.
+- **Standalone logout calls the `LogoutService` (SL178), behaviour change.** `loginFlow.logout()`
+  now calls the registered `LogoutService` and its listeners, or audits `LogoutPerformed` itself.
+  Remove an own `JCustosServiceResolver.logoutService().logout(...)` after `flow.logout()`; it
+  would audit the logout twice. A `LogoutService` that throws is audited as `LogoutIncomplete`;
+  audit consumers that only know `LogoutPerformed` should handle that type as well.
+- **A merged `@Secured` overload writes no wrapper (SL125).** A build that already failed with
+  `processing/method-not-wrapped` since SC021 now also leaves no `<Type>Secured` source; rename
+  one overload or guard the call through `JCustosEnforcer`.

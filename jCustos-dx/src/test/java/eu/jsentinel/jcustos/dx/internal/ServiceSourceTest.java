@@ -47,6 +47,9 @@ class ServiceSourceTest {
     GOLDEN.put(ServiceSource.JWKS, new Golden("bootstrap-jwks", null));
     GOLDEN.put(ServiceSource.SECURITY_KEYS, new Golden("bootstrap-security-keys", null));
     GOLDEN.put(ServiceSource.DENY_BY_DEFAULT, new Golden("bootstrap-deny-by-default", "="));
+    // SL124 (00.87.00): new sources, one entry per policy and resolver of .policies(...)
+    GOLDEN.put(ServiceSource.POLICY, new Golden("bootstrap-policy", ":"));
+    GOLDEN.put(ServiceSource.RESOURCE_RESOLVER, new Golden("bootstrap-resolver", ":"));
     GOLDEN.put(ServiceSource.ORIGIN_GUARD, new Golden("bootstrap-origin-guard", null));
     GOLDEN.put(ServiceSource.SESSION_REVOCATION, new Golden("bootstrap-session-revocation", null));
     GOLDEN.put(ServiceSource.CORS, new Golden("bootstrap-cors", null));

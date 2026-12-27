@@ -72,6 +72,22 @@ import java.time.Duration;
  */
 public interface SessionBootstrap {
 
+  /**
+   * Keeps the sessions in {@code store}, which the adapters also read to refuse revoked
+   * sessions (JS-SEC-131).
+   *
+   * <p>{@code null} is reported as the ERROR {@code sessions/missing-store} - in
+   * {@code STRICT} the start is refused (SL126, since 00.87.00; until then a {@code null} store
+   * passed without a finding and the revocation check stayed unwired). In the modes that start
+   * despite the ERROR only the store is skipped: a {@link #policy(SessionPolicy) policy}, the
+   * {@link #securityVersion(JCustosVersionStore) version store} and the
+   * {@link #subjectIdResolver(SubjectIdResolver) subject id resolver} of the same configuration
+   * are still wired. A {@code .timeout(...)} without a store or policy still has nothing to be
+   * composed into and is reported once.
+   *
+   * @param store the session store; never {@code null} in a valid configuration
+   * @return this sub-builder
+   */
   SessionBootstrap storeBacked(SessionStore store);
 
   SessionBootstrap securityVersion(JCustosVersionStore store);
