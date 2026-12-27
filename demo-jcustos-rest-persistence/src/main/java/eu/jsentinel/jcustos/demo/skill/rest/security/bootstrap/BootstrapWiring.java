@@ -11,7 +11,6 @@ import eu.jsentinel.jcustos.bootstrap.BootstrapTokenStore;
 import eu.jsentinel.jcustos.bootstrap.FileBootstrapTokenOutput;
 import eu.jsentinel.jcustos.bootstrap.FileBootstrapTokenStore;
 import eu.jsentinel.jcustos.bootstrap.InitialAdminBootstrapService;
-import eu.jsentinel.jcustos.bootstrap.MinimumLengthPasswordPolicy;
 import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
@@ -42,8 +41,13 @@ import java.util.Objects;
  *       closed, even when no administrator is left later (ER38).</li>
  *   <li>{@link BootstrapStartup#initializeIfRequired} generates a
  *       one-time token on first start, persists it to
- *       {@code ./data/jcustos-rest-persistence/bootstrap.token} and prints both the path and
- *       the token to stdout.</li>
+ *       {@code AppStoragePaths.bootstrapTokenFile()} - in the framework
+ *       sub-directory of the storage, owner-only on a POSIX file system -
+ *       and prints the path of that file, never the token, to stdout
+ *       ({@code FileBootstrapTokenOutput}).
+ *       {@code ConsoleBootstrapTokenOutput} would print the token itself,
+ *       into every log that collects stdout; it is meant for local
+ *       development only (SL100).</li>
  *   <li>{@link InitialAdminBootstrapService} validates the token from
  *       the {@code POST /api/setup} request and creates the admin via the
  *       {@link AdministratorAccountStoreImpl} adapter.</li>
@@ -73,8 +77,11 @@ public final class BootstrapWiring {
   public static final Path DEFAULT_TOKEN_FILE =
       AppStoragePaths.bootstrapTokenFile();
 
-  /** Minimum length of the first administrator's password. */
-  public static final int MIN_ADMIN_PASSWORD_LENGTH = 12;
+  /**
+   * Minimum length of the first administrator's password: the one of every
+   * account, {@link BootstrapBuilder#MIN_PASSWORD_LENGTH} (SL091).
+   */
+  public static final int MIN_ADMIN_PASSWORD_LENGTH = BootstrapBuilder.MIN_PASSWORD_LENGTH;
 
   private static volatile BootstrapWiring current;
 
@@ -125,8 +132,7 @@ public final class BootstrapWiring {
         TenantId.DEFAULT, Clock.systemUTC());
     BootstrapStartup.initializeIfRequired(
         state, tokenStore, new BootstrapTokenGenerator(), output, config);
-    PasswordPolicy policy = BootstrapBuilder.initialAdminPasswordPolicy(
-        new MinimumLengthPasswordPolicy(MIN_ADMIN_PASSWORD_LENGTH));
+    PasswordPolicy policy = BootstrapBuilder.firstAdministratorPasswordPolicy();
     InitialAdminBootstrapService service = new InitialAdminBootstrapService(
         state, tokenStore, adminStore,
         directoryHashing(directory),

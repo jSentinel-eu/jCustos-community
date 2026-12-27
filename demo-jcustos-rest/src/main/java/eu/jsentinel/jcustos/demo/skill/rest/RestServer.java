@@ -12,6 +12,7 @@ import eu.jsentinel.jcustos.demo.skill.rest.handlers.AuthHandler;
 import eu.jsentinel.jcustos.demo.skill.rest.handlers.SessionsHandler;
 import eu.jsentinel.jcustos.demo.skill.rest.handlers.UsersHandler;
 import eu.jsentinel.jcustos.demo.skill.rest.security.MyRestSubjectResolver;
+import eu.jsentinel.jcustos.demo.skill.rest.security.TokenLogoutService;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.InMemoryUserDirectory;
 import eu.jsentinel.jcustos.demo.skill.rest.security.services.MyAuthenticationService;
 import eu.jsentinel.jcustos.demo.skill.rest.security.services.MyAuthorizationService;
@@ -177,6 +178,7 @@ public final class RestServer implements HasLogger {
     // SB37: chosen before anything is installed or bound - an invalid proxy list refuses the start
     ClientAddressResolver clientAddress = clientAddressResolver();
     MyRestSubjectResolver resolver = new MyRestSubjectResolver();
+    List<Router.Route> routes = routes();
 
     JCustosRuntime runtime = BootstrapBuilder.apply(
         RestSecurity.bootstrap()
@@ -186,12 +188,16 @@ public final class RestServer implements HasLogger {
             .authorization(new MyAuthorizationService())
             .subjectResolver(resolver)
             .clientAddress(clientAddress)
+            // SL099: the logout runs through a LogoutService, so PRODUCTION and STRICT start
+            .logout(new TokenLogoutService())
+            // SL099: the deny-by-default check sees the route table
+            .discoverHandlers(Router.handlerDiscovery(routes))
     ).install();
     HasLogger.staticLogger().info("{}", runtime.log());
 
     // SB78 (CWE-400, CWE-770): a budget for every blocking step of a handler on its connection
     ScheduledExecutorService deadlineTimer = deadlineTimer();
-    Router router = new Router(resolver, routes(),
+    Router router = new Router(resolver, routes,
         RequestDeadline.of(deadlineTimer, requestDeadline));
 
     HttpServer server = HttpServer.create(

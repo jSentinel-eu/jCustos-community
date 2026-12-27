@@ -20,8 +20,8 @@ import eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosStorage;
  *
  * <p>The static initialiser eagerly opens the storage backend and
  * triggers {@link BootstrapWiring#instance()} so the bootstrap
- * token lands on stdout / the token file before the first request
- * arrives.
+ * token is written to the token file before the first request
+ * arrives; stdout shows the path of that file, never the token (SL100).
  */
 public final class PersistenceBootstrapExtension implements BootstrapExtension {
 

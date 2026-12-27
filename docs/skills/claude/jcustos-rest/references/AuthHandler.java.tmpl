@@ -6,7 +6,6 @@ import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.LoginSucceeded;
-import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
@@ -19,6 +18,7 @@ import eu.jsentinel.jcustos.bruteforce.CredentialCheckGate;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 import eu.jsentinel.jcustos.logout.LogoutScope;
+import eu.jsentinel.jcustos.logout.LogoutService;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.ratelimiting.InMemoryRateLimitPolicy;
 import eu.jsentinel.jcustos.ratelimiting.InMemoryRateLimitStore;
@@ -38,6 +38,7 @@ import com.sun.net.httpserver.HttpExchange;
 import {{BASE_PACKAGE}}.Json;
 import {{BASE_PACKAGE}}.Router;
 import {{BASE_PACKAGE}}.security.SessionStoreProvider;
+import {{BASE_PACKAGE}}.security.TokenLogoutService;
 import {{BASE_PACKAGE}}.security.TokenStore;
 import {{BASE_PACKAGE}}.security.model.Credentials;
 import {{BASE_PACKAGE}}.security.model.{{SUBJECT_TYPE}};
@@ -60,7 +61,8 @@ import java.util.Optional;
  *       {@code {"username":"...","password":"..."}} returns
  *       {@code {"token":"..."}}. The only response that ever carries
  *       a token.</li>
- *   <li>{@code POST /api/auth/logout} — Bearer token revoked.</li>
+ *   <li>{@code POST /api/auth/logout} — Bearer token revoked through the
+ *       registered {@link LogoutService} (SL099).</li>
  *   <li>{@code GET  /api/whoami} — subject summary as JSON.</li>
  * </ul>
  *
@@ -86,6 +88,12 @@ import java.util.Optional;
  * {@link #CREDENTIALS_CHANGED_REASON} and answers 401. A change that comes
  * after that question ends the token through {@code TokenStore.revokeAllOf}
  * in {@code UsersHandler}.
+ *
+ * <p>The {@link TokenStore} is bounded (SL110, since 00.87.00): an account
+ * holds at most {@link TokenStore#MAX_SESSIONS_PER_USER} sessions, and the
+ * login that would exceed it ends the account's oldest one. A login while the
+ * store holds {@link TokenStore#MAX_SESSIONS} live sessions is answered with
+ * 503 and {@code Retry-After}.
  *
  * <p>A user name longer than {@link Json#MAX_FIELD_LENGTH} characters or
  * with a control character is a {@code 400} before anything else of the
@@ -225,7 +233,17 @@ public final class AuthHandler {
     JCustosVersion snapshot = JCustosServiceResolver.findJCustosVersionStore()
         .map(store -> store.current(versionKey))
         .orElse(null);
-    String token = TokenStore.INSTANCE.issue(u.id(), snapshot);
+    String token;
+    try {
+      token = TokenStore.INSTANCE.issue(u.id(), snapshot);
+    } catch (IllegalStateException full) {
+      // SL110 (CWE-770): the token store holds TokenStore.MAX_SESSIONS live sessions
+      exchange.getResponseHeaders().set(RestThrottleResponses.RETRY_AFTER,
+          RestThrottleResponses.retryAfterValue(VERIFICATION_RETRY_AFTER));
+      Router.respondJson(exchange, HttpStatus.SERVICE_UNAVAILABLE.code(),
+          Json.encode(Map.of("error", "temporarily unavailable, try again later")));
+      return;
+    }
     TokenStore.Session session = TokenStore.INSTANCE.resolve(token).orElseThrow();
     // JS-SEC-131: the record the REST filters consult on every request - keyed by the
     // session reference, never by the token (JS-SEC-117).
@@ -252,16 +270,34 @@ public final class AuthHandler {
         "user", u.name())));
   }
 
+  /**
+   * Ends the session of the request's bearer token through the registered
+   * {@link LogoutService} (SL099): {@code RestServer} registers a
+   * {@link TokenLogoutService}, which revokes the token, deletes the session
+   * record and audits {@code LogoutPerformed}. Without a registered service a
+   * {@code TokenLogoutService} does it. Whatever the registered service does,
+   * the token is revoked here as well, in a {@code finally} block: a service
+   * that throws fails the logout ({@code 500}), yet never leaves the token
+   * valid.
+   */
   @PublicRoute
   public static void logout(HttpExchange exchange, JCustosSubject subject) throws IOException {
     Optional<String> token = BEARER.extract(Router.restRequest(exchange));
-    Optional<TokenStore.Session> session = token.flatMap(TokenStore.INSTANCE::resolve);
-    token.ifPresent(TokenStore.INSTANCE::revoke);
-    session.ifPresent(s -> {
-      SessionStoreProvider.sessionStore().delete(SessionId.of(s.reference()));
-      audit(new LogoutPerformed(now(), String.valueOf(s.userId()), s.reference(),
-          LogoutScope.CurrentSession));
-    });
+    try {
+      Optional<TokenStore.Session> session = token.flatMap(TokenStore.INSTANCE::resolve);
+      if (session.isPresent()) {
+        LogoutService service = JCustosServiceResolver.findLogoutService()
+            .orElseGet(TokenLogoutService::new);
+        SubjectId subjectId = SubjectId.of(String.valueOf(session.get().userId()));
+        TokenLogoutService.inSessionOf(token.get(), () -> {
+          service.logout(subjectId, LogoutScope.CurrentSession);
+          return null;
+        });
+      }
+    } finally {
+      // fail closed whatever the registered service does, a throw included: this token ends here
+      token.ifPresent(TokenStore.INSTANCE::revoke);
+    }
     Router.respondJson(exchange, HttpStatus.OK.code(), "{\"ok\":true}");
   }
 

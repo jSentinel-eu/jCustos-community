@@ -10,6 +10,7 @@ import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.demo.skill.rest.security.TokenStore;
+import eu.jsentinel.jcustos.dx.rest.handlers.RestHandlerDiscovery;
 import eu.jsentinel.jcustos.rest.BearerTokenExtractor;
 import eu.jsentinel.jcustos.rest.RestAuditCorrelation;
 import eu.jsentinel.jcustos.rest.RestAuthorizationFilter;
@@ -42,6 +43,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Stream;
 
 /**
  * Composite {@link HttpHandler} that dispatches requests to handler
@@ -65,10 +67,16 @@ import java.util.Set;
  *       This demo authenticates with bearer tokens, which a browser
  *       never sends on its own, and installs none; an application whose
  *       session rides on a cookie does.</li>
- *   <li>For a route that is not {@link PublicRoute @PublicRoute}, the
+ *   <li>For a route that is not public, the
  *       {@link RestJCustosVersionFilter} refuses a session whose
  *       security version drifted (only when a version store is
- *       registered).</li>
+ *       registered). A route is public only when no restriction applies
+ *       to its handler method and {@link PublicRoute @PublicRoute} marks
+ *       the method, its declaring class or the handler class - the rule
+ *       {@link RestAuthorizationFilter} decides with. A {@code @PublicRoute}
+ *       on a handler class therefore does not open a method of that class
+ *       that carries a restriction (SL105, CWE-613, since 00.87.00): the
+ *       restriction wins, and the drift filter runs for it.</li>
  *   <li>{@link RestAuthorizationFilter} evaluates the restriction
  *       annotation of the handler method <em>as it runs on the handler
  *       class</em> (JS-SEC-114), refuses revoked sessions (JS-SEC-131)
@@ -315,6 +323,41 @@ public final class Router implements HttpHandler, HasLogger {
     return (RestRequest) exchange.getAttribute(REST_REQUEST_ATTRIBUTE);
   }
 
+  /**
+   * The deny-by-default start-up check over a route table (SL099, CWE-862): the
+   * handler methods no restriction applies to and no {@link PublicRoute} opens,
+   * as {@code Class#method}. Pass it to {@code .discoverHandlers(...)}: with
+   * deny-by-default on, the bootstrap reports each of them as an ERROR, which
+   * {@code STRICT} refuses to start with, and without a discovery it reports
+   * {@code deny-by-default/discovery-disabled}. The library's
+   * {@code ClassScanningRestHandlerDiscovery} looks at instance methods only, and
+   * the handlers of this router are {@code static}.
+   *
+   * @param routes the route table the router serves
+   * @return the discovery; its answer is computed when it is asked
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static RestHandlerDiscovery handlerDiscovery(List<Route> routes) {
+    List<Route> table = List.copyOf(routes);
+    return new RestHandlerDiscovery() {
+      @Override
+      public Stream<String> discoverUnannotatedHandlerNames() {
+        return table.stream()
+            .filter(route -> route.access() == Access.OPEN_BY_OMISSION)
+            .map(route -> route.handlerClass().getName() + "#" + route.method().getName())
+            .distinct()
+            .toList()
+            .stream();
+      }
+
+      @Override
+      public boolean handlersAvailable() {
+        return !table.isEmpty();
+      }
+    };
+  }
+
   // ── Builder ────────────────────────────────────────────────────
 
   /** Accumulates {@link Route} entries; {@link #build()} refuses duplicate keys. */
@@ -347,8 +390,32 @@ public final class Router implements HttpHandler, HasLogger {
     }
   }
 
-  /** Route: HTTP method + path pattern + the handler method that carries the restriction. */
-  public record Route(String httpMethod, PathPattern pattern, Class<?> handlerClass, Method method) {
+  /**
+   * How the authorisation filter treats a route (SL105), decided once when the
+   * route is built.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public enum Access {
+
+    /** A restriction applies to the handler method; it wins over {@link PublicRoute}. */
+    RESTRICTED,
+
+    /** No restriction applies, and {@link PublicRoute} opts the route out. */
+    PUBLIC,
+
+    /** Neither: deny-by-default refuses the route, allow-by-omission serves it to everybody. */
+    OPEN_BY_OMISSION
+  }
+
+  /**
+   * Route: HTTP method + path pattern + the handler method that carries the
+   * restriction, and the {@link Access} the authorisation filter decides for
+   * it (SL105, since 00.87.00).
+   */
+  public record Route(String httpMethod, PathPattern pattern, Class<?> handlerClass, Method method,
+                      Access access) {
 
     static Route of(String httpMethod, String pathPattern, Class<?> handlerClass, String methodName) {
       Method method;
@@ -361,21 +428,39 @@ public final class Router implements HttpHandler, HasLogger {
       if (!Modifier.isStatic(method.getModifiers())) {
         throw new IllegalStateException("Handler method must be static: " + method);
       }
-      return new Route(httpMethod, PathPattern.parse(pathPattern), handlerClass, method);
+      return new Route(httpMethod, PathPattern.parse(pathPattern), handlerClass, method,
+          accessOf(method, handlerClass));
     }
 
+    /**
+     * SL105 (CWE-613, CWE-285): the verdict of {@link RestAuthorizationFilter}, from its own
+     * lookups (JS-SEC-114). A restriction that applies to the method as it runs on
+     * {@code handlerClass} wins; only without one does {@link PublicRoute} count, on the method,
+     * its declaring class or the handler class. Until 00.87.00 the router counted
+     * {@code @PublicRoute} first and skipped the drift filter for a restricted method of a
+     * {@code @PublicRoute} class.
+     */
+    static Access accessOf(Method method, Class<?> handlerClass) {
+      if (RestAuthorizationFilter.isRestricted(method, handlerClass)) {
+        return Access.RESTRICTED;
+      }
+      return RestAuthorizationFilter.isDeclaredPublic(method, handlerClass)
+          ? Access.PUBLIC
+          : Access.OPEN_BY_OMISSION;
+    }
+
+    /** Whether the route opts out: no restriction applies, and {@link PublicRoute} marks it. */
     boolean isPublic() {
-      return method.isAnnotationPresent(PublicRoute.class)
-          || handlerClass.isAnnotationPresent(PublicRoute.class);
+      return access == Access.PUBLIC;
     }
 
     /**
      * Whether the authorisation filter checks the session of a request
-     * to this route: a restriction annotation, no {@link PublicRoute}.
-     * Only such a request records session activity (SB39).
+     * to this route: a restriction applies. Only such a request records
+     * session activity (SB39), whatever {@link PublicRoute} says (SL105).
      */
     boolean checksSession() {
-      return !isPublic() && !RestAuthorizationFilter.isOpenByOmission(method, handlerClass);
+      return access == Access.RESTRICTED;
     }
 
     void invoke(HttpExchange exchange, JCustosSubject subject) {

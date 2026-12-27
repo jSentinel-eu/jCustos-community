@@ -43,6 +43,32 @@ class HardeningSkillTemplateParityTest {
   }
 
   /**
+   * SL099: the hardening layer takes {@code RestServer} and the bootstrap pieces of
+   * {@code jcustos-rest-persistence} unchanged, rendered with {@code {{REST_PORT}}=8083} and
+   * {@code {{BOOTSTRAP_PROFILE}}=STRICT}. The test fails when the template and this demo drift
+   * apart, the mode included.
+   */
+  @ParameterizedTest(name = "{0} = {1}")
+  @CsvSource({
+      "RestServer.java.tmpl, RestServer.java",
+      "PersistenceBootstrapExtension.java.tmpl, security/bootstrap/PersistenceBootstrapExtension.java",
+      "SessionStoreProvider.java.tmpl, security/SessionStoreProvider.java",
+      "BootstrapWiring.java.tmpl, security/bootstrap/BootstrapWiring.java"
+  })
+  void persistenceTemplateRendersToTheDemoSource(String template, String source)
+      throws IOException {
+    String rendered = Files.readString(skillsDirectory().resolve("jcustos-rest-persistence")
+            .resolve("references").resolve(template))
+        .replace("{{BASE_PACKAGE}}", "eu.jsentinel.jcustos.demo.skill.rest")
+        .replace("{{SUBJECT_PREFIX}}", "My")
+        .replace("{{REST_PORT}}", "8083")
+        .replace("{{BOOTSTRAP_PROFILE}}", "STRICT")
+        .replace("{{BOOTSTRAP_TOKEN_FILE}}", "./data/jcustos-rest-persistence/bootstrap.token");
+    assertEquals(rendered, Files.readString(SOURCES.resolve(source)),
+        template + " and the demo's " + source + " differ - regenerate the template from the demo");
+  }
+
+  /**
    * The skill sources of the repository: the module's tests run in the module directory. Outside
    * a checkout of the repository the test is skipped.
    */

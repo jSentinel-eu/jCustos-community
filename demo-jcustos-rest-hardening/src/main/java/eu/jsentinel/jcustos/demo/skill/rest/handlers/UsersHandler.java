@@ -4,19 +4,21 @@ import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
+import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
 import com.sun.net.httpserver.HttpExchange;
 import eu.jsentinel.jcustos.demo.skill.rest.Json;
 import eu.jsentinel.jcustos.demo.skill.rest.Router;
 import eu.jsentinel.jcustos.demo.skill.rest.security.TokenStore;
+import eu.jsentinel.jcustos.demo.skill.rest.security.bootstrap.BootstrapBuilder;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.User;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.UserDirectory;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.UserDirectoryError;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.UserDirectoryProvider;
 import eu.jsentinel.jcustos.demo.skill.rest.security.roles.AuthorizationRole;
-import eu.jsentinel.jcustos.demo.skill.rest.security.services.PasswordPreflight;
 import eu.jsentinel.jcustos.demo.skill.rest.security.services.VersionBumper;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -45,7 +47,15 @@ import java.util.Optional;
  * token is refused with {@code 401 + WWW-Authenticate: SessionStale} on
  * the next request by the drift filter the {@code Router} runs.
  * {@code create} bumps nothing: the new account has a fresh id and no
- * session yet. New passwords pass through {@link PasswordPreflight}.
+ * session yet.
+ *
+ * <p>The password of a new account and of a password change has to pass
+ * {@link BootstrapBuilder#accountPasswordPolicy()} (SL091, CWE-521, since
+ * 00.87.00): at least {@link BootstrapBuilder#MIN_PASSWORD_LENGTH} code
+ * points - the rule the first administrator is held to - and, in this layer,
+ * the {@code PasswordPreflight}. A refused password answers {@code 422} with
+ * the reason, and nothing is changed. Until 00.87.00 only the preflight ran,
+ * and an empty or short password was accepted.
  *
  * <p>Creating a user never replaces an account (SB38): a user name in
  * use answers {@code 409 {"error":"user already exists"}}, and the
@@ -99,9 +109,7 @@ public final class UsersHandler {
           Json.encode(Map.of("error", "invalid username or name")));
       return;
     }
-    if (!PasswordPreflight.isAcceptable(password)) {
-      Router.respondJson(exchange, HttpStatus.UNPROCESSABLE_CONTENT.code(), Json.encode(Map.of(
-          "error", PasswordPreflight.REJECTION_REASON)));
+    if (refusedPassword(exchange, password)) {
       return;
     }
     AuthorizationRole role;
@@ -133,9 +141,7 @@ public final class UsersHandler {
           Json.encode(Map.of("error", "password required")));
       return;
     }
-    if (!PasswordPreflight.isAcceptable(password)) {
-      Router.respondJson(exchange, HttpStatus.UNPROCESSABLE_CONTENT.code(), Json.encode(Map.of(
-          "error", PasswordPreflight.REJECTION_REASON)));
+    if (refusedPassword(exchange, password)) {
       return;
     }
     Result<User, UserDirectoryError> changed = UserDirectoryProvider.directory()
@@ -273,5 +279,38 @@ public final class UsersHandler {
     } catch (IllegalArgumentException e) {
       return Optional.empty();
     }
+  }
+
+  /**
+   * SL091 (CWE-521, since 00.87.00): the reason the password of a new account
+   * or a password change is refused, empty when it passes
+   * {@link BootstrapBuilder#accountPasswordPolicy()} - at least
+   * {@link BootstrapBuilder#MIN_PASSWORD_LENGTH} code points and the checks
+   * every bootstrap extension adds. The copy of the password the check sees
+   * is wiped afterwards.
+   */
+  private static Optional<String> passwordRefusal(String password) {
+    char[] candidate = password.toCharArray();
+    try {
+      PasswordPolicy.PasswordPolicyResult verdict =
+          BootstrapBuilder.accountPasswordPolicy().validate(candidate);
+      return verdict instanceof PasswordPolicy.PasswordPolicyResult.Violation violation
+          ? Optional.of(violation.reason())
+          : Optional.empty();
+    } finally {
+      Arrays.fill(candidate, '\0');
+    }
+  }
+
+  /** Answers {@code 422} with the reason when the password is refused (SL091). */
+  private static boolean refusedPassword(HttpExchange exchange, String password)
+      throws IOException {
+    Optional<String> refusal = passwordRefusal(password);
+    if (refusal.isEmpty()) {
+      return false;
+    }
+    Router.respondJson(exchange, HttpStatus.UNPROCESSABLE_CONTENT.code(),
+        Json.encode(Map.of("error", refusal.get())));
+    return true;
   }
 }

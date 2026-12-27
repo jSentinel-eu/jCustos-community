@@ -172,7 +172,7 @@ class RestSkillDemoSecurityTest {
   void knownBadPasswordIsRefusedOnCreate() throws Exception {
     String admin = http.login(ADMIN, ADMIN_PASSWORD);
     DemoHttp.Response refused = http.post("/api/users",
-        "{\"username\":\"lea-weak\",\"password\":\"password123\",\"role\":\"USER\"}", admin);
+        "{\"username\":\"lea-weak\",\"password\":\"password1234\",\"role\":\"USER\"}", admin);
     assertEquals(422, refused.status());
   }
 

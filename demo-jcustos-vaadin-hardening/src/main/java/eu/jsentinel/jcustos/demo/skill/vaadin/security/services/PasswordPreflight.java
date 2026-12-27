@@ -26,7 +26,7 @@ import java.util.stream.Stream;
  *   <li>A local blocklist for the top-N most-common passwords —
  *       fast, offline, always on. A password it lists never reaches
  *       the network.</li>
- *   <li>(if true=true) an online k-anonymity range
+ *   <li>(online check enabled: true) an online k-anonymity range
  *       query against the HaveIBeenPwned API — the plain candidate
  *       never leaves the JVM, only the first 5 SHA-1 hex chars.</li>
  * </ol>
@@ -95,7 +95,7 @@ public final class PasswordPreflight {
    */
   public static final String HIBP_ENDPOINT_PROPERTY = "jcustos.demo.hibpEndpoint";
 
-  // true=true → activate; false → leave null (lambda skip)
+  // online check enabled: true - true activates it, false leaves it null (lambda skip)
   private static final Function<URI, CompromisedPasswordChecker> HIBP =
       endpoint -> eu.jsentinel.jcustos.credential.compromised.hibp.HaveIBeenPwnedCompromisedPasswordChecker
           .usingJdkHttpClient(endpoint != null ? endpoint

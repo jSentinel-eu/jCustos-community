@@ -4,10 +4,12 @@ import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
+import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
 import com.sun.net.httpserver.HttpExchange;
 import eu.jsentinel.jcustos.demo.skill.rest.Json;
 import eu.jsentinel.jcustos.demo.skill.rest.Router;
 import eu.jsentinel.jcustos.demo.skill.rest.security.TokenStore;
+import eu.jsentinel.jcustos.demo.skill.rest.security.bootstrap.BootstrapBuilder;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.User;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.UserDirectory;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.UserDirectoryError;
@@ -15,6 +17,7 @@ import eu.jsentinel.jcustos.demo.skill.rest.security.model.UserDirectoryProvider
 import eu.jsentinel.jcustos.demo.skill.rest.security.roles.AuthorizationRole;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -36,6 +39,14 @@ import java.util.Optional;
  * (JS-SEC-132). The last administrator can neither be deleted nor lose
  * the {@code ADMIN} role. A change takes effect for the user's open
  * tokens on their next request: the resolver loads the user per request.
+ *
+ * <p>The password of a new account and of a password change has to pass
+ * {@link BootstrapBuilder#accountPasswordPolicy()} (SL091, CWE-521, since
+ * 00.87.00): at least {@link BootstrapBuilder#MIN_PASSWORD_LENGTH} code
+ * points - the rule the first administrator is held to - and every check a
+ * bootstrap extension adds. A refused password answers {@code 422} with the
+ * reason, and nothing is changed. Until 00.87.00 any password was accepted,
+ * the empty one included.
  *
  * <p>Creating a user never replaces an account (SB38): a user name in
  * use answers {@code 409 {"error":"user already exists"}}, and the
@@ -89,6 +100,9 @@ public final class UsersHandler {
           Json.encode(Map.of("error", "invalid username or name")));
       return;
     }
+    if (refusedPassword(exchange, password)) {
+      return;
+    }
     AuthorizationRole role;
     try {
       role = AuthorizationRole.valueOf(roleName);
@@ -116,6 +130,9 @@ public final class UsersHandler {
     if (password == null) {
       Router.respondJson(exchange, HttpStatus.BAD_REQUEST.code(),
           Json.encode(Map.of("error", "password required")));
+      return;
+    }
+    if (refusedPassword(exchange, password)) {
       return;
     }
     Result<User, UserDirectoryError> changed = UserDirectoryProvider.directory()
@@ -248,5 +265,38 @@ public final class UsersHandler {
     } catch (IllegalArgumentException e) {
       return Optional.empty();
     }
+  }
+
+  /**
+   * SL091 (CWE-521, since 00.87.00): the reason the password of a new account
+   * or a password change is refused, empty when it passes
+   * {@link BootstrapBuilder#accountPasswordPolicy()} - at least
+   * {@link BootstrapBuilder#MIN_PASSWORD_LENGTH} code points and the checks
+   * every bootstrap extension adds. The copy of the password the check sees
+   * is wiped afterwards.
+   */
+  private static Optional<String> passwordRefusal(String password) {
+    char[] candidate = password.toCharArray();
+    try {
+      PasswordPolicy.PasswordPolicyResult verdict =
+          BootstrapBuilder.accountPasswordPolicy().validate(candidate);
+      return verdict instanceof PasswordPolicy.PasswordPolicyResult.Violation violation
+          ? Optional.of(violation.reason())
+          : Optional.empty();
+    } finally {
+      Arrays.fill(candidate, '\0');
+    }
+  }
+
+  /** Answers {@code 422} with the reason when the password is refused (SL091). */
+  private static boolean refusedPassword(HttpExchange exchange, String password)
+      throws IOException {
+    Optional<String> refusal = passwordRefusal(password);
+    if (refusal.isEmpty()) {
+      return false;
+    }
+    Router.respondJson(exchange, HttpStatus.UNPROCESSABLE_CONTENT.code(),
+        Json.encode(Map.of("error", refusal.get())));
+    return true;
   }
 }

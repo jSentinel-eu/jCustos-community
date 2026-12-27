@@ -37,8 +37,12 @@ import java.util.ServiceLoader;
  *       closed, even when no administrator is left later (ER38).</li>
  *   <li>{@link BootstrapStartup#initializeIfRequired} generates a
  *       one-time token on first start, persists it to
- *       {@code ./data/jcustos-vaadin-persistence/bootstrap.token} and prints both the path and
- *       the token to stdout.</li>
+ *       {@code ./data/jcustos-vaadin-persistence/bootstrap.token} (owner-only on a
+ *       POSIX file system) and prints the path of that file, never the
+ *       token, to stdout ({@code FileBootstrapTokenOutput}).
+ *       {@code ConsoleBootstrapTokenOutput} would print the token itself,
+ *       into every log that collects stdout; it is meant for local
+ *       development only (SL100).</li>
  *   <li>{@link InitialAdminBootstrapService} validates the token from
  *       the {@code SetupView} form and creates the admin via the
  *       {@link AdministratorAccountStoreImpl} adapter.</li>

@@ -2,9 +2,12 @@ package eu.jsentinel.jcustos.demo.skill.rest;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.dx.rest.bootstrap.RestSecurity;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
+import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
+import eu.jsentinel.jcustos.dx.runtime.Severity;
 import eu.jsentinel.jcustos.net.ClientAddressResolver;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
@@ -14,17 +17,21 @@ import eu.jsentinel.jcustos.demo.skill.rest.handlers.BootstrapHandler;
 import eu.jsentinel.jcustos.demo.skill.rest.handlers.SessionsHandler;
 import eu.jsentinel.jcustos.demo.skill.rest.handlers.UsersHandler;
 import eu.jsentinel.jcustos.demo.skill.rest.security.MyRestSubjectResolver;
+import eu.jsentinel.jcustos.demo.skill.rest.security.TokenLogoutService;
+import eu.jsentinel.jcustos.demo.skill.rest.security.TokenStore;
 import eu.jsentinel.jcustos.demo.skill.rest.security.bootstrap.BootstrapBuilder;
 import eu.jsentinel.jcustos.demo.skill.rest.security.bootstrap.BootstrapWiring;
 import eu.jsentinel.jcustos.demo.skill.rest.security.services.MyAuthenticationService;
 import eu.jsentinel.jcustos.demo.skill.rest.security.services.MyAuthorizationService;
 
 import java.io.IOException;
+import java.io.PrintStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ExecutorService;
@@ -93,18 +100,76 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
  * bootstrap guard in front of the router answers its {@code 503} within
  * the same step budget.
  *
+ * <p>Bootstrap mode (SL099, CWE-1188, since 00.87.00): {@link #MODE}, and
+ * {@link #requireNoErrors(JCustosRuntime)} refuses a start with an ERROR
+ * finding in it and in every other mode. The chain is ready for it: {@link TokenLogoutService} is the
+ * {@code LogoutService}, the login throttle keeps its counters in the
+ * framework storage ({@code PersistenceBootstrapExtension}), the session
+ * lifetimes are set explicitly ({@code DefaultBootstrapExtension}), and the
+ * route table is handed to the deny-by-default check
+ * ({@link Router#handlerDiscovery(List)}). A weaker mode for a local try-out
+ * is only chosen explicitly, with {@code -D}{@value #BOOTSTRAP_MODE_PROPERTY}.
+ * Until 00.87.00 the mode was {@code DEVELOPMENT}, where those findings are
+ * warnings.
+ *
  * <p>Start with {@code mvn exec:java} or {@code java -cp ... RestServer}.
- * The user directory starts empty; for a local try-out start with
- * {@code -Djcustos.demo.insecure-seed-accounts=true} to get the
- * fixed-password accounts {@code admin/admin} and {@code user/user}
- * (refused outside {@code DEVELOPMENT} mode).
+ * The user directory starts empty and stays so until the first
+ * administrator is set up: the server writes a one-time bootstrap token to
+ * the file whose path it logs, and {@code POST /api/setup} with that token
+ * creates the administrator ({@code BootstrapWiring}). This layer has no
+ * seed accounts.
  */
 public final class RestServer implements HasLogger {
 
   public static final int DEFAULT_PORT = 8083;
 
-  /** Bootstrap mode of this server. */
-  public static final JCustosBootstrapMode MODE = JCustosBootstrapMode.DEVELOPMENT;
+  /**
+   * Bootstrap mode of this server unless {@value #BOOTSTRAP_MODE_PROPERTY}
+   * names another (SL099). {@code PRODUCTION} and {@code STRICT} report a
+   * missing protection as an ERROR, and {@link #requireNoErrors(JCustosRuntime)}
+   * refuses to start with one. Until 00.87.00 {@code DEVELOPMENT}.
+   */
+  public static final JCustosBootstrapMode MODE = JCustosBootstrapMode.STRICT;
+
+  /**
+   * System property choosing another bootstrap mode than {@link #MODE}, for a
+   * local try-out only (SL099): {@value}. The value is the name of a
+   * {@link JCustosBootstrapMode} constant, case ignored; any other value
+   * refuses the start. Unset, the server runs in {@link #MODE}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String BOOTSTRAP_MODE_PROPERTY = "jcustos.demo.bootstrap-mode";
+
+  /**
+   * Message of {@link #requireNoErrors(JCustosRuntime)}, followed by the
+   * codes of the ERROR findings (SL099).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String STARTUP_REFUSED =
+      "security bootstrap reported ERROR findings, start refused: ";
+
+  /**
+   * First line {@link #main} prints after the address (SL100): where the
+   * bootstrap token is. The token itself is never printed.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String FIRST_START_HINT = "First start? The bootstrap token is in the "
+      + "file named above (readable by the service user only).";
+
+  /**
+   * Second line {@link #main} prints after the address (SL100).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String SETUP_HINT =
+      "POST its value to /api/setup with the admin's chosen username/password.";
 
   /**
    * System property naming the reverse proxies whose {@code X-Forwarded-For}
@@ -156,13 +221,15 @@ public final class RestServer implements HasLogger {
   private final int port;
   private final ExecutorService requestThreads;
   private final ScheduledExecutorService deadlineTimer;
+  private final JCustosRuntime runtime;
 
   private RestServer(HttpServer http, int port, ExecutorService requestThreads,
-                     ScheduledExecutorService deadlineTimer) {
+                     ScheduledExecutorService deadlineTimer, JCustosRuntime runtime) {
     this.http = http;
     this.port = port;
     this.requestThreads = requestThreads;
     this.deadlineTimer = deadlineTimer;
+    this.runtime = runtime;
   }
 
   /**
@@ -190,23 +257,39 @@ public final class RestServer implements HasLogger {
     ClientAddressResolver clientAddress = clientAddressResolver();
     MyRestSubjectResolver resolver = new MyRestSubjectResolver();
 
+    // SL099: MODE unless another mode is asked for by name; an unknown name refuses the start
+    JCustosBootstrapMode mode = bootstrapMode(System.getProperties());
+    List<Router.Route> routes = routes();
+
     JCustosRuntime runtime = BootstrapBuilder.apply(
         RestSecurity.bootstrap()
-            .mode(MODE)
+            .mode(mode)
             .denyByDefault(true)
             .authentication(new MyAuthenticationService())
             .authorization(new MyAuthorizationService())
             .subjectResolver(resolver)
             .clientAddress(clientAddress)
+            // SL099: logout/missing-service is gone, and POST /api/auth/logout runs through it
+            .logout(new TokenLogoutService())
+            // SL099: the deny-by-default check sees the route table
+            .discoverHandlers(Router.handlerDiscovery(routes))
     ).install();
     HasLogger.staticLogger().info("{}", runtime.log());
+    // SL099: an ERROR refuses the start in every mode, not only where install() throws
+    requireNoErrors(runtime);
+    // SL110: the records of the sessions of an earlier run end with it
+    int orphaned = TokenStore.INSTANCE.expireOrphanedRecords();
+    if (orphaned > 0) {
+      HasLogger.staticLogger().info("Marked {} session record(s) of an earlier run EXPIRED",
+          orphaned);
+    }
     // After install(): the first administrator is hashed with the configured pipeline.
     BootstrapWiring.instance();
 
     // SB78 (CWE-400, CWE-770): a budget for every blocking step of a handler on its connection
     ScheduledExecutorService deadlineTimer = deadlineTimer();
     RequestDeadline deadline = RequestDeadline.of(deadlineTimer, requestDeadline);
-    Router router = new Router(resolver, routes(), deadline);
+    Router router = new Router(resolver, routes, deadline);
     HttpHandler guarded = exchange -> {
       // SB78: the 503 below is written within the step budget as well
       deadline.attachTo(exchange);
@@ -234,7 +317,55 @@ public final class RestServer implements HasLogger {
     server.setExecutor(requestThreads);
     server.createContext("/api", guarded);
     server.start();
-    return new RestServer(server, server.getAddress().getPort(), requestThreads, deadlineTimer);
+    return new RestServer(server, server.getAddress().getPort(), requestThreads, deadlineTimer,
+        runtime);
+  }
+
+  /**
+   * The bootstrap mode (SL099): {@link #MODE}, or the constant
+   * {@value #BOOTSTRAP_MODE_PROPERTY} names.
+   *
+   * @param properties the system properties
+   * @return the mode to install with
+   * @throws IllegalArgumentException when the property names no mode; the
+   *                                  server does not start
+   */
+  static JCustosBootstrapMode bootstrapMode(Properties properties) {
+    String requested = properties.getProperty(BOOTSTRAP_MODE_PROPERTY);
+    if (requested == null || requested.isBlank()) {
+      return MODE;
+    }
+    try {
+      JCustosBootstrapMode mode = JCustosBootstrapMode.valueOf(
+          requested.strip().toUpperCase(Locale.ROOT));
+      if (mode != MODE) {
+        HasLogger.staticLogger().warn("Bootstrap mode {} instead of {} (-D{}): for a local "
+            + "try-out only", mode, MODE, BOOTSTRAP_MODE_PROPERTY);
+      }
+      return mode;
+    } catch (IllegalArgumentException unknown) {
+      // fail closed: a typo never falls back to a weaker mode
+      throw new IllegalArgumentException("-D" + BOOTSTRAP_MODE_PROPERTY + " names no bootstrap "
+          + "mode; use one of " + Arrays.toString(JCustosBootstrapMode.values()), unknown);
+    }
+  }
+
+  /**
+   * Refuses a start with an ERROR finding (SL099). The bootstrap throws in
+   * {@code STRICT} on its own; in {@code PRODUCTION} it returns a runtime in
+   * the state {@code FAILED}, which must not serve requests either.
+   *
+   * @param runtime the installed runtime
+   * @throws IllegalStateException naming the codes of the ERROR findings
+   */
+  static void requireNoErrors(JCustosRuntime runtime) {
+    List<String> errors = runtime.warnings().stream()
+        .filter(warning -> warning.severity() == Severity.ERROR)
+        .map(JCustosBootstrapWarning::code)
+        .toList();
+    if (!errors.isEmpty() || runtime.healthCheck().hasErrors()) {
+      throw new IllegalStateException(STARTUP_REFUSED + errors);
+    }
   }
 
   /** SB78: one daemon thread that fires the step deadlines; a finished step's task is removed. */
@@ -332,6 +463,17 @@ public final class RestServer implements HasLogger {
     return port;
   }
 
+  /**
+   * The installed security runtime, with the findings of the bootstrap
+   * (SL099).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public JCustosRuntime runtime() {
+    return runtime;
+  }
+
   public InetSocketAddress address() {
     return http.getAddress();
   }
@@ -355,11 +497,25 @@ public final class RestServer implements HasLogger {
     int port = args.length > 0 ? Integer.parseInt(args[0]) : DEFAULT_PORT;
     // SB78: bound the request header too - before the first HttpServer reads the property
     defaultJdkRequestTimeLimit(System.getProperties());
-    RestServer server = start(port);
-    System.out.println("REST server listening on http://" + server.address().getHostString()
-        + ":" + server.port() + " (loopback only)");
-    System.out.println("First start? Look on stdout for the bootstrap token,");
-    System.out.println("then POST it to /api/setup with the admin's chosen username/password.");
+    RestServer server = launch(port, System.out);
     Runtime.getRuntime().addShutdownHook(new Thread(server::stop));
+  }
+
+  /**
+   * Starts the server and prints the start banner to {@code out} (SL100): the
+   * address, then where the bootstrap token is - in the file whose path the
+   * bootstrap printed above, never on stdout.
+   *
+   * @param port the port, {@code 0} for any free one
+   * @param out  where the banner goes; {@link #main} passes {@code System.out}
+   * @return the running server
+   */
+  static RestServer launch(int port, PrintStream out) throws IOException {
+    RestServer server = start(port);
+    out.println("REST server listening on http://" + server.address().getHostString()
+        + ":" + server.port() + " (loopback only)");
+    out.println(FIRST_START_HINT);
+    out.println(SETUP_HINT);
+    return server;
   }
 }

@@ -3,6 +3,8 @@ package eu.jsentinel.jcustos.demo.skill.rest;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -35,7 +37,7 @@ class PersistenceSkillTemplateParityTest {
         .replace("{{BASE_PACKAGE}}", "eu.jsentinel.jcustos.demo.skill.rest")
         .replace("{{SUBJECT_PREFIX}}", "My")
         .replace("{{REST_PORT}}", "8082")
-        .replace("{{BOOTSTRAP_PROFILE}}", "DEVELOPMENT");
+        .replace("{{BOOTSTRAP_PROFILE}}", "PRODUCTION");
     assertEquals(rendered, Files.readString(SOURCE),
         "RestServer.java.tmpl and the demo's RestServer.java differ - regenerate the template from the demo");
   }
@@ -49,6 +51,25 @@ class PersistenceSkillTemplateParityTest {
     assertEquals(rendered, Files.readString(DIRECTORY_SOURCE),
         "PersistentUserDirectory.java.tmpl and the demo's PersistentUserDirectory.java differ"
             + " - regenerate the template from the demo");
+  }
+
+  /**
+   * SL099, SL100, SL110: the layer's bootstrap pieces - the store-backed login throttle, the
+   * sweeping session store, the Javadoc on where the bootstrap token goes - render to the demo.
+   */
+  @ParameterizedTest(name = "{0}")
+  @CsvSource({
+      "PersistenceBootstrapExtension.java.tmpl, security/bootstrap/PersistenceBootstrapExtension.java",
+      "SessionStoreProvider.java.tmpl, security/SessionStoreProvider.java",
+      "BootstrapWiring.java.tmpl, security/bootstrap/BootstrapWiring.java"
+  })
+  void layerTemplateRendersToTheDemoSource(String template, String source) throws IOException {
+    String rendered = Files.readString(skillsDirectory().resolve("jcustos-rest-persistence")
+            .resolve("references").resolve(template))
+        .replace("{{BASE_PACKAGE}}", "eu.jsentinel.jcustos.demo.skill.rest")
+        .replace("{{BOOTSTRAP_TOKEN_FILE}}", "./data/jcustos-rest-persistence/bootstrap.token");
+    assertEquals(rendered, Files.readString(SOURCE.resolveSibling(source)),
+        template + " and the demo's " + source + " differ - regenerate the template from the demo");
   }
 
   /**

@@ -1,9 +1,13 @@
 package {{BASE_PACKAGE}}.security.bootstrap;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.dx.bootstrap.AuditBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.CredentialBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
+
+import java.util.Optional;
 
 /**
  * Project-local SPI for additive bootstrap configuration.
@@ -20,9 +24,12 @@ import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
  * inside a single {@code .audit(...)} / {@code .sessions(...)}
  * / {@code .credentials(...)} call on the fluent
  * {@code RestSecurity.bootstrap()} chain — so multiple layers can
- * configure the same sub-aspect without overwriting each other.
+ * configure the same sub-aspect without overwriting each other. The
+ * login throttle is a single object, not a sub-builder:
+ * {@link #loginAttemptPolicy()} answers with one, and the answer of the
+ * extension with the highest {@link #order()} wins (SL099).
  *
- * <p>All three hooks have an empty default — a layer overrides only
+ * <p>No hook adds anything by default — a layer overrides only
  * the sub-aspects it cares about.
  */
 public interface BootstrapExtension {
@@ -45,12 +52,47 @@ public interface BootstrapExtension {
   /**
    * Adds checks to the password policy of the first administrator — the
    * account the bootstrap-token flow of the persistence layer creates.
-   * Return {@code base} combined with further checks; the default keeps
-   * {@code base}. Applied in {@link #order()} by
+   * Return {@code base} combined with further checks. The default applies
+   * {@link #accountPasswordPolicy(PasswordPolicy)} (since 00.87.00, SL091),
+   * so a layer that adds checks for every account adds them for the first
+   * administrator too; override it only to hold the first administrator to a
+   * stricter rule. Applied in {@link #order()} by
    * {@link BootstrapBuilder#initialAdminPasswordPolicy(PasswordPolicy)}.
    */
   default PasswordPolicy initialAdminPasswordPolicy(PasswordPolicy base) {
+    return accountPasswordPolicy(base);
+  }
+
+  /**
+   * Adds checks to the password policy of every account the user API creates
+   * or changes (SL091, CWE-521): {@code POST /api/users} and
+   * {@code PUT /api/users/{id}/password}. Return {@code base} combined with
+   * further checks; the default keeps {@code base}. Applied in
+   * {@link #order()} by {@link BootstrapBuilder#accountPasswordPolicy()}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default PasswordPolicy accountPasswordPolicy(PasswordPolicy base) {
     return base;
+  }
+
+  /**
+   * Contributes the login throttle (SL099); the highest-order non-empty
+   * answer wins and goes to {@code .bruteForce(...)}. Without any answer the
+   * resolver default applies: an {@code InMemoryLoginAttemptPolicy} whose
+   * counters live in the heap and end with the process. A layer that keeps
+   * accounts and sessions across restarts contributes a policy over a
+   * persistent {@code LoginAttemptStore} here; otherwise every restart
+   * forgets every lockout ({@code bruteforce/in-memory-with-shared-sessions}).
+   *
+   * @return the login throttle of this layer, or empty to leave the decision
+   *         to other layers
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<LoginAttemptPolicy> loginAttemptPolicy() {
+    return Optional.empty();
   }
 
   /**

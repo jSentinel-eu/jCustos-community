@@ -54,6 +54,21 @@ Do this before anything else, and stop when it fails:
 | Slot | Default |
 |---|---|
 | `{{HIBP_ENABLED}}` | `false` |
+| `{{BOOTSTRAP_PROFILE}}` | `STRICT` (never `DEVELOPMENT`) |
+
+Render `RestServer.java` of the persistence layer with
+`{{BOOTSTRAP_PROFILE}}` = `STRICT` (SL099, CWE-1188, since 00.87.00): an
+ERROR finding refuses the start with `JCustosBootstrapException`, and
+`RestServer.requireNoErrors` refuses it in every other mode, too. The
+tested reference `demo-jcustos-rest-hardening` is that rendering, with
+`{{REST_PORT}}` = `8083`; `HardeningSkillTemplateParityTest` keeps both
+equal. The chain the persistence layer renders is `STRICT`-ready:
+`.logout(new TokenLogoutService())`, a store-backed login throttle
+(`PersistenceBootstrapExtension.loginAttemptPolicy()`), explicit session
+lifetimes and `.discoverHandlers(Router.handlerDiscovery(routes))`. Up to
+00.86.00 the hardening layer inherited `DEVELOPMENT`, where the missing
+logout service and the in-memory throttle are only warnings, and the same
+wiring did not start in `STRICT`.
 
 ## Templates
 
@@ -63,16 +78,17 @@ Do this before anything else, and stop when it fails:
 | `SubjectIdResolverImpl.java.tmpl` | `security/services/` | shared |
 | `VersionBumper.java.tmpl` | `security/services/` | shared |
 | `PasswordPreflight.java.tmpl` | `security/services/` | shared |
-| `HardeningBootstrapExtension.java.tmpl` | `security/bootstrap/` | NEW (Argon2id + securityVersion + preflight for the first admin) |
-| `UsersHandler.java.tmpl` | OVERWRITE | NEW (VersionBumper.bump after every change to an existing account; PasswordPreflight on create and password change) |
+| `HardeningBootstrapExtension.java.tmpl` | `security/bootstrap/` | NEW (Argon2id + securityVersion + preflight for the first admin and, through `accountPasswordPolicy`, for every account) |
+| `UsersHandler.java.tmpl` | OVERWRITE | NEW (VersionBumper.bump after every change to an existing account; `BootstrapBuilder.accountPasswordPolicy()` - length rule and preflight - on create and password change) |
 | `services-JCustosVersionStore.tmpl` | META-INF/services | shared |
 | `services-SubjectIdResolver.tmpl` | META-INF/services | shared |
 
 ## Breach check unavailable (SL095)
 
 `PasswordPreflight` decides a failed HIBP query per path (since 00.87.00):
-`isAcceptable(...)` (account creation and password change in
-`UsersHandler`) and `policy(...)` use `CheckFailurePolicy.WARN` - the
+`policy(...)` - the account policy `HardeningBootstrapExtension` contributes,
+which `UsersHandler` applies on account creation and password change - and
+`isAcceptable(...)` use `CheckFailurePolicy.WARN` - the
 recommended default; the password counts as not listed and every failure is
 logged at WARN as `credential/compromised-check-failed`. The first
 administrator goes through `firstAdministratorPolicy(...)` with
@@ -104,7 +120,8 @@ and leaves the existing account, its hash and its tokens alone; the
 directory assigns the id and refuses to drop the last administrator.
 `create` bumps no version - the new account has a fresh id and no
 session. `PUT /api/users/{id}/password` runs the password through
-`PasswordPreflight` (422 on refusal), keeps the id, then calls
+`BootstrapBuilder.accountPasswordPolicy()` - at least twelve code points,
+then `PasswordPreflight` (422 on refusal, SL091) - keeps the id, then calls
 `VersionBumper.bump(user)` and `TokenStore.INSTANCE.revokeAllOf(id)`:
 the account's open token is gone and answers 401 on its next request.
 A login that was checking the old password at that moment gets no
@@ -361,3 +378,18 @@ metadata. Layer-1's `TokenStore` records the snapshot at login time
 whenever a `JCustosVersionStore` is registered, and the layer-1
 `Router` runs the filter when one is — layer 3 only registers the
 store (`services-JSentinelVersionStore.tmpl`, `.securityVersion(...)`).
+
+## One length rule for every account (SL091)
+
+Up to 00.86.00 the hardening `UsersHandler` ran only the preflight: an
+empty password, or one of eleven characters that no list names, was
+accepted for every account the user API created or changed, while the
+first administrator had to have twelve. Since 00.87.00 both paths start
+from `BootstrapBuilder.MIN_PASSWORD_LENGTH` (12 code points): the user API
+through `BootstrapBuilder.accountPasswordPolicy()`, the first administrator
+through `BootstrapBuilder.firstAdministratorPasswordPolicy()`. The length
+rule holds while the breach check is unavailable; only the breach check
+itself follows `CheckFailurePolicy.WARN` for accounts and `BLOCK` for the
+first administrator (decision SL095-D1). Applications rendered before
+00.87.00 take over `UsersHandler`, `BootstrapBuilder`, `BootstrapExtension`
+and `HardeningBootstrapExtension`.

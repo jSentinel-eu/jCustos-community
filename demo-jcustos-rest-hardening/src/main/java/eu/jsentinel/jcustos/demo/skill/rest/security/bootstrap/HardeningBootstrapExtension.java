@@ -14,7 +14,8 @@ import java.util.Optional;
 /**
  * Hardening-layer extension. Contributes Argon2id hashing,
  * Phase-4c drift-detection wiring and the password preflight for the
- * first administrator to the layer-1 bootstrap chain.
+ * first administrator and every account of the user API to the layer-1
+ * bootstrap chain.
  *
  * <p>The Argon2id pipeline set with {@code .hashing(...)} is the one
  * the user directory and the first-admin bootstrap hash with — they
@@ -55,6 +56,19 @@ public final class HardeningBootstrapExtension implements BootstrapExtension {
   public PasswordPolicy initialAdminPasswordPolicy(PasswordPolicy base) {
     // SL095: BLOCK - refused with "try again later" while the breach check is unavailable
     return PasswordPreflight.firstAdministratorPolicy(base);
+  }
+
+  /**
+   * Every account the user API creates or changes passes
+   * {@link PasswordPreflight#policy(PasswordPolicy)} on top of the length rule
+   * (SL091): the block list and the breach check with
+   * {@link eu.jsentinel.jcustos.credential.compromised.CheckFailurePolicy#WARN}
+   * (decision SL095-D1, option a). Until 00.87.00 {@code UsersHandler} ran
+   * only the preflight and no length rule at all.
+   */
+  @Override
+  public PasswordPolicy accountPasswordPolicy(PasswordPolicy base) {
+    return PasswordPreflight.policy(base);
   }
 
   @Override

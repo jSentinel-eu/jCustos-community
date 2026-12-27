@@ -58,8 +58,9 @@ BootstrapExtension`:
 - `order()`: `10` (after layer 1, before hardening)
 
 Plus a static initialiser that opens the Eclipse-Store backend and
-triggers `BootstrapWiring.instance()` so the bootstrap token lands
-on stdout / token file on first start.
+triggers `BootstrapWiring.instance()` so the bootstrap token is
+written to the token file on first start; stdout shows the path of
+that file, never the token (SL100).
 
 ## Slots
 
@@ -136,8 +137,9 @@ the same file.
    storage (`pair.app()`); both shut down together via the pair's
    two-phase `close()`.
 3. `BootstrapStartup.initializeIfRequired(...)` generates a fresh
-   token, persists it to `{{BOOTSTRAP_TOKEN_FILE}}`, prints it on
-   stdout.
+   token, persists it to `{{BOOTSTRAP_TOKEN_FILE}}` and prints the
+   path of that file - never the token - on stdout
+   (`FileBootstrapTokenOutput`, SL100).
 4. User visits `/login`; the layer-2 `MyLoginView` template's
    `BeforeEnterObserver` forwards them to `/setup`.
 5. User pastes the token + picks a username/password →
@@ -192,7 +194,8 @@ BootstrapStateService state = new BootstrapStateService(
 
 ```bash
 ./mvnw -pl <module> -am compile -DskipTests   # must be green
-./mvnw -pl <module> jetty:run                  # bootstrap token on stdout
+./mvnw -pl <module> jetty:run                  # prints the path of the token file
+# read the bootstrap token from that file (owner-only), never from the log
 # open http://localhost:8080/login → redirected to /setup
 # paste token, pick admin/<real-password> → can log in
 ```

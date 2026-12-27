@@ -11,7 +11,7 @@
 
   <artifactId>demo-jcustos-rest-hardening</artifactId>
   <name>jCustos - Skill Demo: rest + persistence + hardening</name>
-  <description>Reference output of the jcustos-rest skill applied to a fresh REST module. Layer 1 — in-memory admin/admin + user/user, Bearer-token sessions, JDK HttpServer.</description>
+  <description>Reference output of the jcustos-rest, jcustos-rest-persistence and jcustos-rest-hardening skills. Layer 3 — layer 2 plus Argon2id hashing, password preflight and security-version drift detection; no default accounts, the first administrator is set up with a one-time bootstrap token from a file; STRICT bootstrap.</description>
 
   <properties>
     <maven.deploy.skip>true</maven.deploy.skip>

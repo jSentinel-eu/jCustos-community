@@ -32,7 +32,7 @@ import java.util.stream.Stream;
  *   <li>A local blocklist for the top-N most-common passwords —
  *       fast, offline, always on. A password it lists never reaches
  *       the network.</li>
- *   <li>(if true=true) an online k-anonymity range
+ *   <li>(online check enabled: true) an online k-anonymity range
  *       query against the HaveIBeenPwned API — the plain candidate
  *       never leaves the JVM, only the first 5 SHA-1 hex chars.</li>
  * </ol>
@@ -222,7 +222,7 @@ public final class PasswordPreflight {
         : CompositeCompromisedPasswordChecker.of(onFailure, LOCAL, online);
   }
 
-  // true=true → return the HIBP checker; false → return null (online check skipped)
+  // online check enabled: true - true returns the HIBP checker, false returns null
   private static CompromisedPasswordChecker defaultOnlineChecker() {
     return eu.jsentinel.jcustos.credential.compromised.hibp.HaveIBeenPwnedCompromisedPasswordChecker
         .usingJdkHttpClient(

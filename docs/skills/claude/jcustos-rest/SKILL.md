@@ -99,6 +99,7 @@ Do this before anything else, and stop when it fails:
 | `AuthenticationService.java.tmpl` | `{{BASE_PATH}}/security/services/{{SUBJECT_PREFIX}}AuthenticationService.java` |
 | `AuthorizationService.java.tmpl` | `{{BASE_PATH}}/security/services/{{SUBJECT_PREFIX}}AuthorizationService.java` |
 | `TokenStore.java.tmpl` | `{{BASE_PATH}}/security/TokenStore.java` |
+| `TokenLogoutService.java.tmpl` | `{{BASE_PATH}}/security/TokenLogoutService.java` |
 | `SessionStoreProvider.java.tmpl` | `{{BASE_PATH}}/security/SessionStoreProvider.java` |
 | `MyRestSubjectResolver.java.tmpl` | `{{BASE_PATH}}/security/{{SUBJECT_PREFIX}}RestSubjectResolver.java` |
 | `Json.java.tmpl` | `{{BASE_PATH}}/Json.java` |
@@ -184,6 +185,29 @@ Do this before anything else, and stop when it fails:
   Logout removes the mapping. Every session is named by
   `SessionRef.of(token)` — audit events, session records, the admin
   endpoint — never by the token (JS-SEC-117).
+- **A bounded token store (SL110, 00.87.00).** The `TokenStore` sweeps
+  itself at most once a minute at login and on every `GET /api/sessions`:
+  a token past its 12-hour lifetime or one the session policy no longer
+  rates active is removed even when it is never presented again. An
+  account holds at most `MAX_SESSIONS_PER_USER` (10) sessions - the next
+  login ends the oldest - and the store at most `MAX_SESSIONS` (100 000);
+  a login beyond that answers 503 with `Retry-After`. Every removal ends
+  the `SessionRecord` of the login: an expiry marks it `EXPIRED`, a
+  revocation `REVOKED`. `SessionStoreProvider` wraps the store in a
+  `SweepingSessionStore`, and `RestServer` of the persistence layer marks
+  the `ACTIVE` records of an earlier run `EXPIRED` at start-up
+  (`expireOrphanedRecords()`). `GET /api/sessions` lists only live
+  sessions. Applications rendered before 00.87.00 take over `TokenStore`,
+  `SessionStoreProvider` and `AuthHandler`.
+- **One password rule for every account (SL091, 00.87.00).**
+  `UsersHandler.create` and `changePassword` validate the password with
+  `BootstrapBuilder.accountPasswordPolicy()`: at least
+  `BootstrapBuilder.MIN_PASSWORD_LENGTH` (12) code points, plus every
+  check a `BootstrapExtension` adds through `accountPasswordPolicy(base)`.
+  A refused password answers 422 with the reason. The first administrator
+  of the persistence layer is held to the same length
+  (`BootstrapBuilder.firstAdministratorPasswordPolicy()`). Until 00.87.00
+  the user API accepted any password, the empty one included.
 - **Permission annotations on handler methods.** Routes name a
   `public static` handler method; the `Router` hands it to
   `RestAuthorizationFilter.authorizeAndHandle(request, response, handler,
@@ -192,6 +216,16 @@ Do this before anything else, and stop when it fails:
   `if (!subject.hasPerm) { return 403; }`. Routes are path patterns
   (`/api/users/{id}/roles/{role}`), the most specific wins, and a
   duplicate route key fails at start-up.
+- **A restriction wins over `@PublicRoute` (SL105, 00.87.00).** Each
+  `Router.Route` carries the `Access` the authorisation filter decides
+  for it - `RESTRICTED` when a restriction applies to the method
+  (`RestAuthorizationFilter.isRestricted`), `PUBLIC` only without one -
+  so a `@PublicRoute` on a handler class no longer skips the drift
+  filter and the activity recording for a restricted method of that
+  class. `Router.handlerDiscovery(routes)` hands the route table to
+  `.discoverHandlers(...)`: with deny-by-default on, a method that is
+  neither restricted nor public is an ERROR at start-up instead of
+  `deny-by-default/discovery-disabled`.
 - **Every header line reaches the library.** The `Router` refuses a
   repeated `Authorization`, `X-Api-Key` or `Cookie` header with 400
   before anything runs and builds the `RestRequest` with
@@ -360,9 +394,16 @@ internals reference servlet-api types via type-only paths. Without
 
 ### `PRODUCTION` / `STRICT` profiles
 
-The demo runs `DEVELOPMENT`. A `PRODUCTION` or `STRICT` bootstrap also
-needs a `LogoutService` (`.logout(...)`, otherwise
-`logout/missing-service`), and the development seed switch is refused.
+The demo runs `DEVELOPMENT`. A `PRODUCTION` or `STRICT` bootstrap needs a
+`LogoutService`; `RestServer` registers `TokenLogoutService` with
+`.logout(...)` since 00.87.00 (SL099), and `POST /api/auth/logout` runs
+through it (token revoked, record deleted, `LogoutPerformed` audited). The
+session lifetimes are set explicitly in `DefaultBootstrapExtension`
+(30 minutes idle, 12 hours absolute), and the route table goes to
+`.discoverHandlers(...)`. The development seed switch is refused outside
+`DEVELOPMENT`. An in-memory layer keeps the in-memory login throttle; the
+persistence layer contributes a store-backed one through
+`BootstrapExtension.loginAttemptPolicy()`.
 
 ### Token theft is not addressed
 

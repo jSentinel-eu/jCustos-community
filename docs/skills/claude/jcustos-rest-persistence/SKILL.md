@@ -16,7 +16,8 @@ are replaced by REST equivalents:
 - A 503 guard in the `Router` that rejects every other endpoint while
   `bootstrapRequired()` is true
 - `RestServer` calls `BootstrapWiring.instance()` at startup so the
-  console banner / token file is generated before the first request
+  token file is written before the first request; the start-up banner
+  names the path of that file, never the token (SL100)
 
 ## Step 0 — check the skill against the project (SB35)
 
@@ -50,6 +51,23 @@ Do this before anything else, and stop when it fails:
 |---|---|
 | `{{STORAGE_DIR}}` | `./data/jcustos-rest` |
 | `{{BOOTSTRAP_TOKEN_FILE}}` | `./data/jcustos-rest/bootstrap.token` |
+| `{{BOOTSTRAP_PROFILE}}` | `PRODUCTION` (this layer; `STRICT` in `jcustos-rest-hardening`) |
+
+`RestServer.java.tmpl` takes `{{BOOTSTRAP_PROFILE}}` from the base layer,
+whose default is `DEVELOPMENT`. Render this layer with `PRODUCTION`, as the
+tested reference `demo-jcustos-rest-persistence` is (SL099, CWE-1188, since
+00.87.00): `PRODUCTION` reports a missing protection as an ERROR, and
+`RestServer.requireNoErrors` refuses to start with one in every mode. The
+chain is ready for it: `TokenLogoutService` is registered with
+`.logout(...)`, `PersistenceBootstrapExtension.loginAttemptPolicy()`
+contributes a `StoreBackedLoginAttemptPolicy` over the framework storage's
+`loginAttemptStore()` - a lockout survives a restart - and the route table
+goes to `.discoverHandlers(...)`. A weaker mode for a local try-out is
+chosen explicitly with `-Djcustos.demo.bootstrap-mode=DEVELOPMENT`; an
+unknown value refuses the start. Up to 00.86.00 the reference ran in
+`DEVELOPMENT` with the in-memory throttle beside store-backed sessions,
+which only `PRODUCTION` and `STRICT` report
+(`bruteforce/in-memory-with-shared-sessions`).
 
 The `{{STORAGE_DIR}}` slot only seeds `AppStoragePaths.DEFAULT`. At
 runtime the path is the value of the system property
@@ -78,9 +96,10 @@ the Surefire block shipped in `pom-snippet.xml.tmpl`.
 | `InMemoryUserDirectoryPersistence.java.tmpl` | `security/model/` | shared (test seam) |
 | `PersistentUserDirectory.java.tmpl` | `security/model/` (REPLACES `InMemoryUserDirectory`) | shared (takes `UserDirectoryPersistence` + `PasswordHasher` via ctor; never replaces an account and persists the id high-water mark, SB38) |
 | `UserDirectoryProvider.java.tmpl` | OVERWRITE | shared (IODH-lazy; resolves dir via `AppStoragePaths.userDirectoryDir()`) |
-| `SessionStoreProvider.java.tmpl` | OVERWRITE | NEW (delegates to storage) |
+| `SessionStoreProvider.java.tmpl` | OVERWRITE | NEW (delegates to storage, wrapped in a `SweepingSessionStore`, SL110) |
+| `PersistenceBootstrapExtension.java.tmpl` | `security/bootstrap/` | NEW (store-backed audit, sessions and login throttle, SL099) |
 | `BootstrapHandler.java.tmpl` | `handlers/` | NEW |
-| `RestServer.java.tmpl` | OVERWRITE | NEW (adds `.audit/.sessions storeBacked` + setup route + bootstrap guard) |
+| `RestServer.java.tmpl` | OVERWRITE | NEW (adds `.audit/.sessions storeBacked` + setup route + bootstrap guard; `.logout(...)`, `.discoverHandlers(...)`, `requireNoErrors`, banner that points to the token file, SL099/SL100) |
 
 ## Pitfalls
 

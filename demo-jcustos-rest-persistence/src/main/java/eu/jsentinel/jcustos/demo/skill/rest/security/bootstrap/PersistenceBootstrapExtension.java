@@ -1,7 +1,16 @@
 package eu.jsentinel.jcustos.demo.skill.rest.security.bootstrap;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfigurationLoader;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
+import eu.jsentinel.jcustos.bruteforce.StoreBackedLoginAttemptPolicy;
 import eu.jsentinel.jcustos.dx.bootstrap.AuditBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
+
+import java.time.Clock;
+import java.util.Optional;
 
 /**
  * Persistence-layer extension. Contributes Eclipse-Store-backed
@@ -20,8 +29,17 @@ import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
  * first. The first-admin bootstrap ({@link BootstrapWiring}) is built by
  * the server after {@code install()}, when the credential pipeline is
  * known.
+ *
+ * <p>Login throttle (SL099, CWE-307, since 00.87.00): the counters live in
+ * the framework storage ({@link #loginAttemptPolicy()}), next to the
+ * sessions, so a restart no longer forgets a lockout. Until 00.87.00 the
+ * login used the resolver default, an {@code InMemoryLoginAttemptPolicy},
+ * beside store-backed sessions - which {@code PRODUCTION} and {@code STRICT}
+ * report as {@code bruteforce/in-memory-with-shared-sessions}.
  */
 public final class PersistenceBootstrapExtension implements BootstrapExtension {
+
+  private static volatile Clock clock;
 
   @Override
   public void contributeAudit(AuditBootstrap a) {
@@ -32,6 +50,34 @@ public final class PersistenceBootstrapExtension implements BootstrapExtension {
   public void contributeSessions(SessionBootstrap s) {
     // JS-SEC-131: the REST filters consult this store on every request.
     s.storeBacked(JCustosStorageProvider.framework().sessionStore());
+  }
+
+  /**
+   * A {@link StoreBackedLoginAttemptPolicy} over the framework storage's
+   * {@code loginAttemptStore()} with the limits of
+   * {@link LoginAttemptConfigurationLoader} (SL099).
+   */
+  @Override
+  public Optional<LoginAttemptPolicy> loginAttemptPolicy() {
+    Clock current = clock;
+    return Optional.of(new StoreBackedLoginAttemptPolicy(
+        JCustosStorageProvider.framework().loginAttemptStore(),
+        new LoginAttemptConfigurationLoader().loadLimits(),
+        TenantId.DEFAULT,
+        current == null ? Clock.systemUTC() : current,
+        SubjectKeyCanonicalizer.defaults(),
+        null));
+  }
+
+  /**
+   * Test seam — the clock of the login throttle for policies built from now
+   * on; {@code null} restores the system clock.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static void useClock(Clock replacement) {
+    clock = replacement;
   }
 
   @Override

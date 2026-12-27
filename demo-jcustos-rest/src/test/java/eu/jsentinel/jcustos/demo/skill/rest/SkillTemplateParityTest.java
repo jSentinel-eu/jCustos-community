@@ -60,6 +60,7 @@ class SkillTemplateParityTest {
   private static Map<String, Path> targets() {
     Map<String, Path> targets = new LinkedHashMap<>();
     java("TokenStore", "security/TokenStore", targets);
+    java("TokenLogoutService", "security/TokenLogoutService", targets);
     java("Router", "Router", targets);
     java("RequestDeadline", "RequestDeadline", targets);
     java("RestServer", "RestServer", targets);

@@ -11,7 +11,7 @@
 
   <artifactId>demo-jcustos-rest</artifactId>
   <name>jCustos - Skill Demo: rest</name>
-  <description>Reference output of the jcustos-rest skill applied to a fresh REST module. Layer 1 — in-memory admin/admin + user/user, Bearer-token sessions, JDK HttpServer.</description>
+  <description>Reference output of the jcustos-rest skill applied to a fresh REST module. Layer 1 — in-memory user directory that starts empty (the fixed-password accounts admin/admin and user/user only with -Djcustos.demo.insecure-seed-accounts=true, refused outside DEVELOPMENT), Bearer-token sessions, JDK HttpServer.</description>
 
   <properties>
     <maven.deploy.skip>true</maven.deploy.skip>

@@ -137,7 +137,10 @@ public final class RestAuthorizationFilter {
       CODE_MAPPER_ADMITTED_DENIAL, RestSessionRevocation.FAILURE_LOG_INTERVAL,
       HasLogger.staticLogger());
 
-  /** Scanner behind {@link #isOpenByOmission(Method, Class)}; scan results are cached. */
+  /**
+   * Scanner behind {@link #isOpenByOmission(Method, Class)} and
+   * {@link #isRestricted(Method, Class)}; scan results are cached.
+   */
   private static final JCustosAnnotationScanner SHARED_SCANNER = new JCustosAnnotationScanner();
 
   /** SB28 (CWE-613): policy classes already reported for inheriting {@code evaluate}. */
@@ -369,6 +372,34 @@ public final class RestAuthorizationFilter {
   public static boolean isOpenByOmission(Method handlerMethod, Class<?> handlerClass) {
     return SHARED_SCANNER.scan(handlerMethod, handlerClass).isEmpty()
         && !isPublicRoute(handlerMethod, handlerClass);
+  }
+
+  /**
+   * Tells whether a restriction applies to {@code handlerMethod} as it runs on
+   * {@code handlerClass} - on the method, on a declaration it overrides or on the handler
+   * class - exactly as the filter decides it. A restriction always wins over
+   * {@link PublicRoute}: a method this answers {@code true} for has its restriction evaluated
+   * even when {@link #isDeclaredPublic(Method, Class)} answers {@code true} as well.
+   *
+   * <p>SL105 (CWE-613, CWE-285): a router that skips checks for public routes - the drift
+   * filter, the recording of session activity - asks this method, so that a
+   * {@code @PublicRoute} on a handler class does not take those checks away from a method of
+   * that class that carries a restriction.
+   *
+   * @param handlerMethod the handler method, declared by {@code handlerClass} or by one of its
+   *                      supertypes; non-null
+   * @param handlerClass  the class whose instance serves the request; non-null
+   * @return {@code true} when a restriction applies
+   * @throws IllegalArgumentException if {@code handlerClass} does not inherit
+   *                                  {@code handlerMethod}
+   * @throws IllegalStateException    if an element carries more than one restriction
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static boolean isRestricted(Method handlerMethod, Class<?> handlerClass) {
+    java.util.Objects.requireNonNull(handlerMethod, "handlerMethod");
+    java.util.Objects.requireNonNull(handlerClass, "handlerClass");
+    return SHARED_SCANNER.scan(handlerMethod, handlerClass).isPresent();
   }
 
   /**

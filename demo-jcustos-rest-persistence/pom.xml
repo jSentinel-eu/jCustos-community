@@ -11,7 +11,7 @@
 
   <artifactId>demo-jcustos-rest-persistence</artifactId>
   <name>jCustos - Skill Demo: rest + persistence</name>
-  <description>Reference output of the jcustos-rest skill applied to a fresh REST module. Layer 1 — in-memory admin/admin + user/user, Bearer-token sessions, JDK HttpServer.</description>
+  <description>Reference output of the jcustos-rest and jcustos-rest-persistence skills. Layer 2 — Eclipse-Store user directory, audit, sessions and login throttle; no default accounts, the first administrator is set up with a one-time bootstrap token from a file; Bearer-token sessions, JDK HttpServer, PRODUCTION bootstrap.</description>
 
   <properties>
     <maven.deploy.skip>true</maven.deploy.skip>
