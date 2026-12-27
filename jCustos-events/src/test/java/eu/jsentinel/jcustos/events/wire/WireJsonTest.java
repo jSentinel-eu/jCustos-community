@@ -32,7 +32,9 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 @DisplayName("WireJson — malformed input is contained (H4)")
@@ -89,11 +91,102 @@ class WireJsonTest {
     assertEquals(42L, parsed.get("sequence"));
   }
 
+  // SL169 (since 00.87.00): the overflow used to carry the JDK cause, whose
+  // message repeated the digits; it now names the position only.
   @Test
-  @DisplayName("a number overflow is reported as EventWireException with the JDK cause attached")
-  void numberOverflowKeepsCause() {
+  @DisplayName("SL169: a number overflow is an EventWireException with its position, no digits and no cause")
+  void numberOverflowNamesThePositionOnly() {
     EventWireException ex = catchWire("{\"a\":99999999999999999999}");
-    assertInstanceOf(NumberFormatException.class, ex.getCause());
+    assertEquals("number out of range at 5", ex.getMessage());
+    assertNull(ex.getCause(), "the JDK cause would quote the digits");
+  }
+
+  @Test
+  @DisplayName("SL169: an invalid escape is named by its position, not by the escaped character")
+  void invalidEscapeNamesThePositionOnly() {
+    assertEquals("invalid escape at 6", catchWire("{\"a\":\"\\q\"}").getMessage());
+  }
+
+  // ---- SL168: strict JSON grammar -------------------------------------------
+
+  /** Inputs RFC 8259 does not allow and that this parser read up to 00.86.00. */
+  private static final List<String> NOT_JSON = List.of(
+      "{\"tenantId\":\"globex\",\"tenantId\":\"acme\"}",   // duplicate key, last won
+      "{\"sequence\":" + (char) 0x0661 + (char) 0x0662 + "}",    // Arabic-Indic digits, read as 12
+      "{\"sequence\":0007}",                                   // leading zeros, read as 7
+      "{\"sequence\":-07}",                                    // leading zero after the sign
+      "{\"k\":\"\\u+061\"}",                                  // signed escape, read as 'a'
+      "{\"k\":\"\\u-001\"}",                                  // negative escape, read as U+FFFF
+      "{\"k\":\"\\u" + (char) 0x0660 + (char) 0x0660 + "61\"}", // non-ASCII hex digits
+      "{\"k\":" + (char) 0x2003 + "\"v\"}",                     // EM SPACE between tokens
+      "{" + (char) 0x001F + "\"k\":\"v\"}",                       // UNIT SEPARATOR between tokens
+      "{\"k\":\"v\"" + (char) 0x000B + "}",                       // VERTICAL TAB between tokens
+      (char) 0x3000 + "{\"k\":\"v\"}",                            // IDEOGRAPHIC SPACE before the object
+      "{\"k\":\"acme\tglobex\"}",                               // raw TAB inside a string
+      "{\"k\":\"acme" + (char) 0x0001 + "globex\"}",               // raw U+0001 inside a string
+      "{\"k\":\"acme\nglobex\"}",                               // raw LINE FEED inside a string
+      "{\"k\":\"acme" + (char) 0x0000 + "\"}",                    // raw NUL inside a string
+      "{\"acme\tglobex\":\"v\"}");                               // raw TAB inside a key
+
+  @Test
+  @DisplayName("SL168: input outside the JSON grammar is refused, and the message quotes no value")
+  void inputOutsideTheGrammarIsRefused() {
+    for (String bad : NOT_JSON) {
+      EventWireException ex = catchWire(bad);
+      String message = ex.getMessage();
+      for (String value : List.of("globex", "acme", "+061", "-001", "0007",
+          String.valueOf((char) 0x0661))) {
+        assertFalse(message.contains(value), quote(bad) + " -> " + message);
+      }
+    }
+    assertTrue(catchWire(NOT_JSON.getFirst()).getMessage().contains("duplicate field"));
+  }
+
+  @Test
+  @DisplayName("SL168: a raw control character inside a string is refused with its position; escaped it still parses")
+  void rawControlCharacterInStringIsRefused() {
+    assertEquals("unescaped control character in string at 10",
+        catchWire("{\"k\":\"acme\tglobex\"}").getMessage());
+    for (char c = 0; c < 0x20; c++) {
+      String raw = "{\"k\":\"a" + c + "b\"}";
+      assertTrue(catchWire(raw).getMessage().startsWith("unescaped control character"),
+          "U+" + Integer.toHexString(c));
+    }
+    Map<String, Object> escaped = WireJson.parseObject(
+        "{\"k\":\"a\\tb\\u0001c\\u001fd\\n\"}");
+    assertEquals("a\tb\u0001c\u001fd\n", escaped.get("k"));
+    String written = WireJson.writeObject(Map.of("k", "x\u0000\t\u001f\u007fy"));
+    for (int i = 0; i < written.length(); i++) {
+      assertTrue(written.charAt(i) >= 0x20, "the writer escapes every control character");
+    }
+    assertEquals("x\u0000\t\u001f\u007fy", WireJson.parseObject(written).get("k"));
+  }
+
+  @Test
+  @DisplayName("SL168: the four JSON white-space characters, a single zero and escapes still parse")
+  void validJsonStillParses() {
+    Map<String, Object> parsed = WireJson.parseObject(
+        " \t\r\n{ \"k\" :\t\"\\u0041\\u00e9\" ,\r\n\"zero\": 0 , \"neg\" : -0, \"n\":-12 }\n");
+    assertEquals("A\u00e9", parsed.get("k"));
+    assertEquals(0L, parsed.get("zero"));
+    assertEquals(0L, parsed.get("neg"));
+    assertEquals(-12L, parsed.get("n"));
+  }
+
+  // ---- SL169: bounded number errors -----------------------------------------
+
+  @Test
+  @DisplayName("SL169: a number too long for any long names only its length and carries no cause")
+  void numberTooLongNamesOnlyTheLength() {
+    EventWireException ex = catchWire("{\"sequence\":" + "9".repeat(1_000_000) + "}");
+    assertEquals("number out of range: 1000000 characters", ex.getMessage());
+    assertNull(ex.getCause(), "the JDK cause would carry the digits a second time");
+    assertEquals("number out of range: 21 characters",
+        catchWire("{\"a\":" + "1".repeat(21) + "}").getMessage());
+    assertEquals("number out of range: 21 characters",
+        catchWire("{\"a\":-" + "1".repeat(20) + "}").getMessage());
+    assertEquals(Long.MIN_VALUE, WireJson.parseObject("{\"a\":" + Long.MIN_VALUE + "}").get("a"),
+        "the longest valid token, sign and 19 digits, is still read");
   }
 
   private static EventWireException catchWire(String json) {

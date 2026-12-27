@@ -47,9 +47,11 @@ import eu.jsentinel.jcustos.events.api.SignedJCustosEventEnvelopeBuilder;
 import eu.jsentinel.jcustos.logout.SubjectId;
 
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Serializes a {@link SignedJCustosEventEnvelope} to and from a flat JSON
@@ -90,6 +92,21 @@ public final class EnvelopeWireCodec {
   private static final String F_CANONICAL_PAYLOAD_HASH = "canonicalPayloadHash";
   private static final String F_CANONICAL_PAYLOAD = "canonicalPayload";
   private static final String F_SIGNATURE = "signature";
+
+  // SL168: the complete set of wire fields; decode() refuses any other name.
+  private static final Set<String> WIRE_FIELDS = Set.of(F_ENVELOPE_ID, F_EVENT_ID, F_EVENT_TYPE,
+      F_TENANT_ID, F_SUBJECT_ID, F_PRODUCER_ID, F_OCCURRED_AT, F_ISSUED_AT, F_EXPIRES_AT,
+      F_CORRELATION_ID, F_CAUSATION_ID, F_SEQUENCE, F_KEY_ID, F_SIGNATURE_ALGORITHM,
+      F_PAYLOAD_CONTENT_TYPE, F_PAYLOAD_HASH_ALGORITHM, F_CANONICAL_PAYLOAD_HASH,
+      F_CANONICAL_PAYLOAD, F_SIGNATURE);
+
+  /**
+   * Upper bound, in UTF-16 code units, of the error text {@link #decode(String)}
+   * returns (SL169, CWE-779, since 00.87.00). A parser message that quoted a
+   * part of the body could otherwise grow with the body and travel into the
+   * WARN line of the caller.
+   */
+  static final int MAX_ERROR_LENGTH = 256;
 
   /**
    * Default upper bound, in UTF-16 code units, for every textual envelope
@@ -208,9 +225,22 @@ public final class EnvelopeWireCodec {
    * error channel instead of throwing — the caller (e.g. the publish endpoint)
    * maps it to a 400 rather than catching an exception.
    *
+   * <p>Strict since 00.87.00 (SL168, CWE-436): the input must be JSON as
+   * RFC 8259 defines it, without raw control characters in strings and with
+   * every field named once; a field this codec does
+   * not write, a {@code causationId} that is not a string, and a payload or
+   * signature that is not canonical, padded Base64 are refused. Up to 00.86.00
+   * such fields were ignored or read, so another reader of the same raw text
+   * could see unsigned fields beside a valid signature, or other values than
+   * the ones verified. Every wire form {@link #encode(SignedJCustosEventEnvelope)}
+   * writes is accepted as before.
+   *
    * @param json the JSON wire form
    * @return the decoded envelope on success, or a short error description on
-   *     malformed / incomplete input
+   *     malformed / incomplete input — one line of at most 256 characters,
+   *     scrubbed for log output, that names fields, positions and lengths but
+   *     no part of a value (SL169); the name of an unknown field is quoted
+   *     scrubbed and bounded
    */
   public Result<SignedJCustosEventEnvelope, String> decode(String json) {
     CheckedSupplier<SignedJCustosEventEnvelope> step = () -> decodeOrThrow(json);
@@ -223,12 +253,24 @@ public final class EnvelopeWireCodec {
   // when a consumer (e.g. the publish endpoint) logs this error. JS-SEC-110:
   // the shared scrubber also covers the Unicode line separators and format
   // characters the former ISO-control filter let through.
-  private static String scrub(String s) {
-    return LogFieldScrubber.scrubMessage(s);
+  // SL169 (CWE-779): bounded as well, so that no parser message carries the
+  // body into the error channel; a pair of surrogates is never split.
+  // Package-private for the test of the bound.
+  static String scrub(String s) {
+    String scrubbed = LogFieldScrubber.scrubMessage(s);
+    if (scrubbed.length() <= MAX_ERROR_LENGTH) {
+      return scrubbed;
+    }
+    int end = MAX_ERROR_LENGTH;
+    if (Character.isHighSurrogate(scrubbed.charAt(end - 1))) {
+      end--;
+    }
+    return scrubbed.substring(0, end);
   }
 
   private SignedJCustosEventEnvelope decodeOrThrow(String json) {
     Map<String, Object> f = WireJson.parseObject(json);
+    requireKnownFields(f);
     SignedJCustosEventEnvelopeBuilder builder = SignedJCustosEventEnvelopeBuilder.create()
         .envelopeId(EventEnvelopeId.of(str(f, F_ENVELOPE_ID)))
         .eventId(EventId.of(str(f, F_EVENT_ID)))
@@ -236,22 +278,76 @@ public final class EnvelopeWireCodec {
         .tenantId(TenantId.of(str(f, F_TENANT_ID)))
         .subjectId(SubjectId.of(str(f, F_SUBJECT_ID)))
         .producerId(EventProducerId.of(str(f, F_PRODUCER_ID)))
-        .occurredAt(Instant.parse(str(f, F_OCCURRED_AT)))
-        .issuedAt(Instant.parse(str(f, F_ISSUED_AT)))
-        .expiresAt(Instant.parse(str(f, F_EXPIRES_AT)))
+        .occurredAt(instant(f, F_OCCURRED_AT))
+        .issuedAt(instant(f, F_ISSUED_AT))
+        .expiresAt(instant(f, F_EXPIRES_AT))
         .correlationId(CorrelationId.of(str(f, F_CORRELATION_ID)))
-        .sequence(EventSequence.of(num(f, F_SEQUENCE)))
+        .sequence(sequence(f))
         .keyId(KeyId.of(str(f, F_KEY_ID)))
         .signatureAlgorithm(SignatureAlgorithmId.of(str(f, F_SIGNATURE_ALGORITHM)))
         .payloadContentType(PayloadContentType.of(str(f, F_PAYLOAD_CONTENT_TYPE)))
         .payloadHashAlgorithm(PayloadHashAlgorithm.of(str(f, F_PAYLOAD_HASH_ALGORITHM)))
         .canonicalPayloadHash(str(f, F_CANONICAL_PAYLOAD_HASH))
-        .canonicalPayload(DECODER.decode(raw(f, F_CANONICAL_PAYLOAD)))
-        .signature(DECODER.decode(raw(f, F_SIGNATURE)));
-    if (f.get(F_CAUSATION_ID) instanceof String) {
+        .canonicalPayload(base64(f, F_CANONICAL_PAYLOAD))
+        .signature(base64(f, F_SIGNATURE));
+    // SL168: an optional field that is present must be a string; it used to be
+    // skipped silently when it was a number.
+    if (f.containsKey(F_CAUSATION_ID)) {
       builder.causationId(CausationId.of(str(f, F_CAUSATION_ID)));
     }
     return builder.build();
+  }
+
+  // SL168 (CWE-436): a field this codec does not write is not covered by the
+  // signature; another reader of the raw text would see it beside a valid one.
+  // The message names the field, scrubbed and bounded, never its value.
+  private static void requireKnownFields(Map<String, Object> f) {
+    for (String key : f.keySet()) {
+      if (!WIRE_FIELDS.contains(key)) {
+        throw new EventWireException("unknown field '" + LogFieldScrubber.scrubAndBound(key)
+            + "' in wire JSON");
+      }
+    }
+  }
+
+  // SL168: canonical, padded Base64 only - the decoder alone also takes a
+  // missing padding and non-zero trailing bits, so one value had several
+  // spellings on the wire.
+  private static byte[] base64(Map<String, Object> f, String key) {
+    String text = raw(f, key);
+    byte[] bytes;
+    try {
+      bytes = DECODER.decode(text);
+    } catch (IllegalArgumentException e) {
+      // The decoder's message quotes the offending character; it is not kept.
+      throw new EventWireException("field '" + key + "' is not Base64");
+    }
+    if (!ENCODER.encodeToString(bytes).equals(text)) {
+      throw new EventWireException("field '" + key + "' is not canonical, padded Base64");
+    }
+    return bytes;
+  }
+
+  // SL169 (CWE-779): Instant.parse quotes up to 64 characters of the text in
+  // its message, so the failure is replaced by one that names the field only;
+  // the cause is dropped for the same reason.
+  private Instant instant(Map<String, Object> f, String key) {
+    String text = str(f, key);
+    try {
+      return Instant.parse(text);
+    } catch (DateTimeParseException e) {
+      throw new EventWireException("field '" + key + "' is not an ISO-8601 instant");
+    }
+  }
+
+  // SL169: EventSequence would quote a negative value in its message; the
+  // codec refuses it first and names the field only.
+  private static EventSequence sequence(Map<String, Object> f) {
+    long value = num(f, F_SEQUENCE);
+    if (value < 0) {
+      throw new EventWireException("field '" + F_SEQUENCE + "' must not be negative");
+    }
+    return EventSequence.of(value);
   }
 
   // Textual metadata field: present, a string, and within the length bound.

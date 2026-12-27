@@ -35,6 +35,21 @@ import java.util.Map;
  * single JSON object whose values are strings or non-negative integers — all
  * the envelope's wire fields are strings (byte arrays base64-encoded) plus the
  * numeric sequence.
+ *
+ * <p>Strict reading (SL168, CWE-436, since 00.87.00): the parser accepts the
+ * JSON grammar of RFC 8259 and nothing beyond it, so that every other reader
+ * of the same raw text sees the values jCustos verified. A key named twice is
+ * refused (other parsers let the first occurrence win, this one let the last),
+ * white space is the four JSON characters only, a string carries no raw
+ * control character U+0000 to U+001F, a {@code &#92;u} escape takes four ASCII
+ * hex digits and no sign, and a number consists of ASCII digits without
+ * leading zeros. Up to 00.86.00 duplicate keys, raw control characters in
+ * strings, Unicode white space and digits, signed escapes and leading zeros
+ * were read. The writer never produced any of them: it escapes every
+ * character below U+0020.
+ *
+ * <p>Error messages name positions and lengths, never a part of a value
+ * (SL168, SL169).
  */
 final class WireJson {
 
@@ -96,6 +111,13 @@ final class WireJson {
     return c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x2028 || c == 0x2029;
   }
 
+  /**
+   * Longest number token that is parsed at all (SL169): the 19 digits of
+   * {@link Long#MAX_VALUE} and a sign. A longer token is out of range whatever
+   * its digits, and is refused without copying it.
+   */
+  static final int MAX_NUMBER_TOKEN_LENGTH = 20;
+
   static Map<String, Object> parseObject(String json) {
     Parser p = new Parser(json);
     p.ws();
@@ -119,10 +141,16 @@ final class WireJson {
       return pos >= s.length();
     }
 
+    // SL168: JSON white space is space, tab, line feed and carriage return;
+    // Character.isWhitespace also admitted U+000B, U+001C-U+001F and Unicode spaces.
     void ws() {
-      while (pos < s.length() && Character.isWhitespace(s.charAt(pos))) {
+      while (pos < s.length() && isJsonWhitespace(s.charAt(pos))) {
         pos++;
       }
+    }
+
+    private static boolean isJsonWhitespace(char c) {
+      return c == ' ' || c == '\t' || c == '\n' || c == '\r';
     }
 
     Map<String, Object> object() {
@@ -135,7 +163,14 @@ final class WireJson {
       }
       while (true) {
         ws();
+        int keyStart = pos;
         String key = string();
+        // SL168 (CWE-436): one name, one value. A duplicate is read differently
+        // by different parsers (last wins here, first wins in others), so it is
+        // malformed rather than silently resolved, as in CanonicalJson.
+        if (map.containsKey(key)) {
+          throw new EventWireException("duplicate field in wire JSON at " + keyStart);
+        }
         ws();
         expect(':');
         ws();
@@ -174,6 +209,13 @@ final class WireJson {
         if (c == '"') {
           return wellFormed(sb);
         }
+        // SL168 (CWE-436): RFC 8259 section 7 requires U+0000 to U+001F to be
+        // escaped inside a string; a strict reader in front of the bridge
+        // refuses them raw, so this one does too. The message names the
+        // position, never the character or the value around it.
+        if (c < 0x20) {
+          throw new EventWireException("unescaped control character in string at " + (pos - 1));
+        }
         if (c == '\\') {
           if (end()) {
             throw new EventWireException("unterminated escape sequence");
@@ -192,15 +234,21 @@ final class WireJson {
               if (pos + 4 > s.length()) {
                 throw new EventWireException("truncated \\u escape");
               }
-              String hex = s.substring(pos, pos + 4);
-              try {
-                sb.append((char) Integer.parseInt(hex, 16));
-              } catch (NumberFormatException e) {
-                throw new EventWireException("invalid \\u escape '" + hex + "'", e);
+              // SL168: four ASCII hex digits; Integer.parseInt also took a sign
+              // ("+061", "-001") and non-ASCII digits.
+              int code = 0;
+              for (int i = 0; i < 4; i++) {
+                int digit = asciiHexDigit(s.charAt(pos + i));
+                if (digit < 0) {
+                  throw new EventWireException("invalid \\u escape at " + (pos - 2));
+                }
+                code = (code << 4) | digit;
               }
+              sb.append((char) code);
               pos += 4;
             }
-            default -> throw new EventWireException("invalid escape \\" + esc);
+            // SL169: the position only, not the escaped character.
+            default -> throw new EventWireException("invalid escape at " + (pos - 2));
           }
         } else {
           sb.append(c);
@@ -219,22 +267,54 @@ final class WireJson {
       return sb.toString();
     }
 
+    private static int asciiHexDigit(char c) {
+      if (c >= '0' && c <= '9') {
+        return c - '0';
+      }
+      if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+      }
+      if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+      }
+      return -1;
+    }
+
+    private static boolean isAsciiDigit(char c) {
+      return c >= '0' && c <= '9';
+    }
+
+    // SL168: ASCII digits only (Character.isDigit also took U+0661 and other
+    // Unicode digits) and no leading zero. The sign stays syntactic; the value
+    // range is EventSequence's to check.
     Long number() {
       int start = pos;
       if (peek() == '-') {
         pos++;
       }
-      while (pos < s.length() && Character.isDigit(s.charAt(pos))) {
+      int digitsStart = pos;
+      while (pos < s.length() && isAsciiDigit(s.charAt(pos))) {
         pos++;
       }
-      if (pos == start) {
+      if (pos == digitsStart) {
         throw new EventWireException("expected value at " + start);
       }
-      String digits = s.substring(start, pos);
+      if (s.charAt(digitsStart) == '0' && pos - digitsStart > 1) {
+        throw new EventWireException("number with a leading zero at " + start);
+      }
+      int length = pos - start;
+      // SL169 (CWE-779): a token longer than any long is refused before it is
+      // copied, and the message names its length only - it used to carry the
+      // whole digit run, twice with the cause, as long as the request body.
+      if (length > MAX_NUMBER_TOKEN_LENGTH) {
+        throw new EventWireException("number out of range: " + length + " characters");
+      }
       try {
-        return Long.parseLong(digits);
+        return Long.parseLong(s, start, pos, 10);
       } catch (NumberFormatException e) {
-        throw new EventWireException("number out of range: " + digits, e);
+        // SL169: a shorter token that still overflows is named by its
+        // position; neither the message nor a cause carries its digits.
+        throw new EventWireException("number out of range at " + start);
       }
     }
 

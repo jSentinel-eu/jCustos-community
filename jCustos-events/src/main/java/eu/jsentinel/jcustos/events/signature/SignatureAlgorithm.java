@@ -42,7 +42,10 @@ import java.security.PublicKey;
  * (Konzept §397). The interface is an open SPI: the two built-in providers
  * ({@code Ed25519}, {@code SHA256withECDSA}) ship with the module and are
  * wired in {@link SignatureAlgorithms#defaults()}; third-party algorithms can
- * be contributed through {@link java.util.ServiceLoader}.
+ * be contributed through {@link java.util.ServiceLoader}. A contributed
+ * algorithm is to pass {@code SignatureAlgorithmContract} of
+ * {@code jCustos-events-testkit}, which since 00.87.00 (SL167) checks that
+ * {@link #verify} refuses forged signatures.
  *
  * @since 00.75.00
  */

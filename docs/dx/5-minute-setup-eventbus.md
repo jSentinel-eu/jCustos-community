@@ -120,6 +120,21 @@ content type, payload hash algorithm and hash — so a custom key provider,
 publish instead of leaving holes; it refuses a bound below 37, the length of the
 ids and timestamps it generates itself.
 
+**Strict decoding (since 00.87.00, SL168, SL169).** `decode` reads JSON as
+RFC 8259 defines it and the fields `encode` writes, nothing more: a field named
+twice, a field the codec does not know, a `causationId` that is not a string,
+a raw control character U+0000 to U+001F inside a string, Unicode white space or
+digits, a signed `\u` escape, a number with a leading zero, and a payload or
+signature that is not canonical, padded Base64 are decode errors (the bridge
+answers `400`). Up to 00.86.00 the last of two equal keys won and unknown fields
+were ignored, so a gateway or archive that read the raw body differently saw
+other values, or unsigned fields beside a valid signature. Every wire form
+`encode` writes decodes as before; it escapes every control character. The
+error text names fields, positions and lengths and is at most 256 characters
+long. Of the body it quotes only the name of an unknown field, scrubbed and
+bounded, never a part of a value: a broken instant is reported by its field
+name, a number longer than 20 characters by its length.
+
 ## 3. Subscribe + publish
 
 ```java
@@ -335,6 +350,14 @@ if (result instanceof JCustosEventVerificationResult.Valid valid) {
 //       KeyNotAuthorizedForProducer / PayloadMetadataMismatch / AcceptanceWindowExceeded
 ```
 
+`SignatureAlgorithms.defaults()` holds the two built-in algorithms. A registry
+from `SignatureAlgorithms.discover()` adds providers found through
+`ServiceLoader`, and one with the id of a built-in replaces it. Bind every such
+provider to `SignatureAlgorithmContract` of `jCustos-events-testkit` first:
+since 00.87.00 (SL167) the contract checks that `verify` refuses a signature
+under a foreign key, an empty or zero-filled signature (DER `r = s = 0`
+included), a signature over other data and a key of another algorithm.
+
 Since 00.84.00 the pipeline checks that the verifying key is bound to the
 claimed producer (`KeyNotAuthorizedForProducer`, JS-SEC-101) and that the
 payload describes the event the envelope announces (`PayloadMetadataMismatch`,
@@ -439,9 +462,14 @@ keys.reload(path, storePassword);                 // UnknownKey for a removed al
 
 A revocation and a reload reach every instance derived with
 `withProducerBinding` or `withRevokedKeys`, and a reload does not lift a
-revocation. A revoked current signing key throws `KeyAccessException` on the
-next publish, before a sequence is reserved. A file that cannot be read
-leaves the store in use unchanged and throws `KeyAccessException`. Do not
+revocation. `withProducerBinding` takes a key id only in exactly the spelling
+`KeyStore.aliases()` lists - PKCS12 keeps aliases in lower case - and throws
+`IllegalArgumentException` for any other (since 00.87.00, SL170): a binding
+under `Vaadin-Client` for the alias `vaadin-client` used to be accepted and
+never applied. Bind a successor key after the reload that brings it. A
+revoked current signing key throws `KeyAccessException` on the next publish,
+before a sequence is reserved. A file that cannot be read leaves the store in
+use unchanged and throws `KeyAccessException`. Do not
 call `KeyStore.deleteEntry` on a store you passed in: the key would merely
 become unknown, the revocation would not be recorded, and a later reload of
 the old file would bring it back.

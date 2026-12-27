@@ -64,6 +64,7 @@ import java.util.Set;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -283,5 +284,49 @@ class ProducerKeyBindingTest {
     public KeyStatus keyStatus(KeyId keyId) {
       return delegate.keyStatus(keyId);
     }
+  }
+
+  // ---- SL170 ---------------------------------------------------------------
+
+  @Test
+  @DisplayName("SL170: a binding for a key id the store lists in another spelling is refused")
+  void bindingForRespelledAliasIsRefused() {
+    JdkKeyStoreKeyManagement keys = keyStore(REST_KEY);
+
+    IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+        () -> keys.withProducerBinding(KeyId.of("Vaadin-Client"), Set.of()));
+    assertTrue(refused.getMessage().contains("Vaadin-Client"), refused.getMessage());
+    assertTrue(refused.getMessage().contains("lower case"), refused.getMessage());
+    // the intended restriction did not silently fall back to the alias convention:
+    // the instance is unchanged and the operator gets the error at set-up
+    assertTrue(keys.mayVerify(VAADIN_KEY, VAADIN, ACME));
+  }
+
+  @Test
+  @DisplayName("SL170: a binding for a key id that is no alias at all is refused")
+  void bindingForUnknownAliasIsRefused() {
+    JdkKeyStoreKeyManagement keys = keyStore(REST_KEY);
+
+    IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+        () -> keys.withProducerBinding(KeyId.of("no-such-alias"), Set.of(REST)));
+    assertTrue(refused.getMessage().contains("no-such-alias"), refused.getMessage());
+  }
+
+  @Test
+  @DisplayName("SL170: an empty binding under the exact alias retires the key in a real consume pipeline")
+  void emptyBindingUnderExactAliasRetiresTheKey() {
+    JdkKeyStoreKeyManagement retired = keyStore(REST_KEY)
+        .withProducerBinding(VAADIN_KEY, Set.of());
+
+    for (EventProducerId producer : Set.of(REST, VAADIN, EventProducerId.of("anyone"))) {
+      assertFalse(retired.mayVerify(VAADIN_KEY, producer, ACME), producer.value());
+    }
+    JCustosEventVerificationResult result =
+        consumer(retired).verify(publish(VAADIN_KEY, VAADIN, ACME), T0);
+    JCustosEventVerificationResult.KeyNotAuthorizedForProducer rejected = assertInstanceOf(
+        JCustosEventVerificationResult.KeyNotAuthorizedForProducer.class, result);
+    assertEquals(VAADIN_KEY, rejected.keyId());
+    assertTrue(consumer(retired).verify(publish(REST_KEY, REST, ACME), T0).isValid(),
+        "the other producer's key keeps its alias binding");
   }
 }

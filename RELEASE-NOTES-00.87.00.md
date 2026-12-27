@@ -1400,6 +1400,39 @@ deploy.
 | `jCustos-vaadin` (`pom.xml`, test scope) | `jCustos-events` as a test dependency, for the test below; no production dependency. |
 | Tests | `SessionRevokedListenerPipelineTest` (`jCustos-vaadin`, 3): the documented listener, subscribed on a real `DefaultJCustosEventBus`, ends the matching live Vaadin session through the real `VaadinSessionRevocation` - the session is closed, `SessionInvalidated` is audited under the reference and the next RPC is refused; an event for an unknown reference and one without a session end nothing. No shipped component subscribes to the event; a bridge that ends sessions is left to a later version (decision SL166-D1). |
 
+### The signature-algorithm contract checks forgery resistance (SL167)
+
+| Area | Change |
+|---|---|
+| `SignatureAlgorithmContract` (`jCustos-events-testkit`, CWE-347) | Five new checks: a signature does not verify under the public key of another key pair (`foreignKeyFails`, on one instance after a successful verification, so a key cached from an earlier call is caught); an empty signature, a signature of the real length filled with zero bytes and the DER encoding of `r = s = 0` (CVE-2022-21449) return `false`; a valid signature over other data does not verify; a public key of another algorithm yields `false` or `SignatureOperationException`, never `true`. New optional hooks `foreignKeyPair()` and `keyOfOtherAlgorithm()` (experimental) for algorithms whose keys come from a hardware module; the defaults generate fresh keys (P-256 for a non-EC algorithm, Ed25519 for an EC one). Until now the contract checked a round trip, one tampered payload and four garbage bytes, so an algorithm that accepted a forged signature passed it. |
+| `SignatureAlgorithm`, `SignatureAlgorithms` (Javadoc) | A provider contributed through `ServiceLoader`, above all one that replaces a built-in in `discover()`, is to pass the contract before it is deployed. |
+| Event-bus guide | Section 5 says the same. |
+| Tests | `Ed25519SignatureAlgorithmContractTest` and `EcdsaP256SignatureAlgorithmContractTest` (9 each) pass the new checks with the JDK algorithms. `SignatureAlgorithmContractCatchesForgeryTest` (4): three real, deliberately faulty algorithms delegating to Ed25519 - one accepts 64 zero bytes, one verifies against the first key it saw, one accepts an empty signature - pass the four checks of 00.86.00 and fail exactly the new check of their fault. The test calls the contract's default methods directly on each faulty binding rather than running it under the JUnit `EngineTestKit`; it proves each check catches its fault in the same way and needs no further test dependency. |
+
+### The wire codec reads strict JSON and known fields only (SL168)
+
+| Area | Change |
+|---|---|
+| `EnvelopeWireCodec.decode` (`jCustos-events`, CWE-436, CWE-20) | Refuses a field named twice, a field it does not write, a `causationId` that is not a string, and a payload or signature that is not canonical, padded Base64. The parser underneath accepts the RFC 8259 grammar only: the four JSON white-space characters, no raw control character U+0000 to U+001F inside a string, `\u` escapes with four ASCII hex digits and no sign, numbers of ASCII digits without a leading zero. The error names fields, positions and lengths, never a part of a value (an unknown field name is scrubbed and cut to 128 characters). Up to 00.86.00 the last of two equal keys won, unknown fields were ignored and raw control characters in strings, Unicode white space and digits, signed escapes and leading zeros were read - so a gateway, archive or SIEM in front of or beside the bridge that read the raw body differently saw other values than the ones verified, or unsigned fields beside a valid signature. Within jCustos the signature was never bypassed. Every wire form `encode` writes decodes as before. |
+| Event-bus guide | Section 2 describes the strict decoding. |
+| Tests | `WireJsonTest` (+3): sixteen inputs outside the grammar (duplicate key, Arabic-Indic digits, leading zeros, signed and non-ASCII escapes, U+2003, U+001F, U+000B, U+3000 between tokens, a raw TAB, U+0001, LINE FEED and NUL inside a string value and a raw TAB inside a key) are `EventWireException` without the value in the message; every character U+0000 to U+001F raw inside a string is refused with its position, escaped it still parses, and the writer escapes all of them; valid JSON with the four white-space characters, escapes, `0` and `-0` still parses. `EnvelopeWireHardeningTest` (+2): twelve altered forms of a real Ed25519-signed envelope - duplicate `tenantId`, Unicode digits and leading zeros in `sequence`, `\u+061`, U+2003, U+001F, a raw TAB and a raw U+0001 in `correlationId`, an unknown field, a numeric `causationId`, Base64 without padding and with non-zero trailing bits - are decode errors under 200 characters naming no value; the original still decodes, equals the signed envelope and verifies; a string `causationId` is read as before. Enterprise `EventPublishStrictWireHttpTest`: at `POST /api/events` a duplicate `tenantId`, an unknown field and a raw TAB in `correlationId` are `400 Malformed envelope`, nothing is published, and the untouched envelope is accepted afterwards. |
+
+### Decode errors are short and quote no value (SL169)
+
+| Area | Change |
+|---|---|
+| `WireJson` (`jCustos-events`, CWE-779, CWE-770) | A number token longer than 20 characters (19 digits and a sign) is refused before it is copied, as `number out of range: <length> characters`, without the digits and without a cause. A shorter token that still overflows is reported as `number out of range at <position>`, also without digits and cause, and an invalid escape as `invalid escape at <position>` instead of with the escaped character. Up to 00.86.00 the message carried the whole digit run, twice with the cause, so one request of 1 MiB produced a WARN line of 1 MiB at the bridge (`events-rest/publish-malformed`); JS-SEC-104 had bounded the textual fields only. |
+| `EnvelopeWireCodec.decode` | An `occurredAt`, `issuedAt` or `expiresAt` that is not an ISO-8601 instant is reported as `field '<name>' is not an ISO-8601 instant`; up to 00.86.00 the `DateTimeParseException` quoted up to 64 characters of the value. A negative `sequence` is reported as `field 'sequence' must not be negative` instead of with its value. The error text is cut to 256 characters after scrubbing, without splitting a surrogate pair, so no message can carry the body into the error channel. Of the body, an error now quotes only the name of an unknown field, scrubbed and bounded. |
+| Tests | `WireJsonTest.numberTooLongNamesOnlyTheLength`: a million digits give the length only and no cause, 21 characters are refused by length, `Long.MIN_VALUE` is still read. `WireJsonTest` (+1, one reworked): a 20-digit overflow is `number out of range at 5` without a cause (the former `numberOverflowKeepsCause` asserted the cause), an invalid escape names its position. `EnvelopeWireHardeningTest` (+3, one reworked): a broken instant of 73 characters, a negative `sequence`, a 20-digit overflow, an invalid escape and a raw TAB after a long text give the field or position without any part of the value; `decodeErrorIsOneLine` (JS-SEC-110) checks the one-line scrubbing through an unknown field name, since a broken instant is no longer quoted; a bare million-digit number and a signed envelope whose `sequence` has 1 MiB of digits give errors under 200 characters without a run of 21 digits; the error bound and its surrogate-safe cut. Enterprise `EventPublishStrictWireHttpTest`: a body of a million digits is `400`, and its WARN line on the real `slf4j-simple` output is shorter than 300 characters. |
+
+### A producer binding is refused for a key id the store does not list exactly (SL170, decision SL170-D1)
+
+| Area | Change |
+|---|---|
+| `JdkKeyStoreKeyManagement.withProducerBinding` (`jCustos-events`, CWE-178, CWE-754) | Throws `IllegalArgumentException` for a key id that `KeyStore.aliases()` does not list in exactly this spelling at the time of the call; the message names the key id and that PKCS12 keeps aliases in lower case. Up to 00.86.00 the binding was accepted and never read, because `mayVerify` consults the bindings only for an exactly listed alias: an empty set under `Vaadin-Client`, meant to retire the key `vaadin-client`, left it vouching for producer `vaadin-client`. A successor key that arrives with `reload` is bound after the reload (decision SL170-D1, option a). |
+| Event-bus guide | Section 5 states the exact spelling and the order "reload, then bind". |
+| Tests | `ProducerKeyBindingTest` (+3, real two-producer PKCS12 store): `Vaadin-Client` and `no-such-alias` are refused, the message names the key id and the lower-case rule; an empty binding under `vaadin-client` makes `mayVerify` false for every producer, and a real consume pipeline answers a `vaadin-client` envelope with `KeyNotAuthorizedForProducer` while `rest-primary` stays `Valid`. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1533,6 +1566,7 @@ maintainer's confirmation:
 | SL159-D1 (`d5bab9b8`) | Which status has a rotated-out key of `InMemoryKeyManagement` after its grace window? | (a) `EXPIRED`, still resolvable, so envelopes are rejected as `KeyExpired`; default window one hour |
 | SL163-D1 (`85f6c22f`) | With which result does the consume pipeline reject a payload digest outside the allow-list? | (b) `InvalidSignature("unsupported payload hash algorithm")`, as for an unregistered signature algorithm; no new variant of the sealed result |
 | SL166-D1 (`65ef5bc6`) | Does 00.87.00 ship a bridge that ends Vaadin sessions on `SessionRevokedEvent`, or only correct the promise? | (b) Correct the Javadoc and the guide and document a listener that ends the session; a bridge can follow as a feature |
+| SL170-D1 (`1a13c921`) | Does `withProducerBinding` refuse every key id the key store does not list in exactly this spelling, one not loaded yet included? | (a) Yes, every one; a successor key is bound after the reload that brings it. The optional alias check in the constructor is not added |
 
 ## Upgrading
 
@@ -1602,6 +1636,31 @@ deploying, check:
   00.86.00 no shipped component ended sessions on `SessionRevokedEvent`, although its Javadoc
   said so. Hosts that relied on it register a listener that calls
   `VaadinSessionRevocation.terminate` for verified events (see the event-bus guide).
+- **`SignatureAlgorithmContract` checks forgery resistance (SL167), may turn bindings red.** A
+  binding of an own `SignatureAlgorithm` runs five more checks. One that fails now reveals an
+  algorithm that accepts a forged signature - fix the algorithm, not the test. Algorithms whose
+  keys come from a hardware module override `foreignKeyPair()` and `keyOfOtherAlgorithm()`.
+- **The wire codec decodes strictly (SL168), behaviour change.** `EnvelopeWireCodec.decode` - and
+  with it the enterprise bridge, which answers `400` - refuses a field named twice, a field the
+  codec does not write, a non-string `causationId`, a raw control character U+0000 to U+001F
+  inside a string, Unicode white space or digits, signed `\u` escapes, numbers with a leading
+  zero, and payload or signature in Base64 without padding or
+  with non-zero trailing bits. Wire forms written by `EnvelopeWireCodec.encode` are unaffected.
+  A foreign producer that writes the wire form itself sends exactly the fields of `encode`, each
+  once, as plain JSON with padded Base64.
+- **Decode errors quote no value (SL169), message change.** A number of more than 20 characters
+  is reported as `number out of range: <length> characters`, a shorter one that overflows as
+  `number out of range at <position>`, an invalid escape as `invalid escape at <position>`, a
+  broken instant as `field '<name>' is not an ISO-8601 instant` and a negative sequence as
+  `field 'sequence' must not be negative`; `EventWireException` carries no JDK cause for them any
+  more. Every `decode` error is at most 256 characters long. Code that matched the old wording
+  (`number out of range: <digits>`, `DateTimeParseException: Text '...'`, `invalid escape \x`)
+  adapts.
+- **`withProducerBinding` refuses an unknown key id (SL170), behaviour change.** A binding for a
+  key id the PKCS12 store does not list in exactly this spelling throws
+  `IllegalArgumentException` at set-up; such a binding never applied. Spell the key id as
+  `keytool -list` shows the alias (lower case for PKCS12), and bind a successor key after the
+  `reload` that brings it.
 - **Abuse detection counts IPv6 per /64 (SL033), behaviour change.** `InMemoryAbuseDetectionService`
   counts the `CLIENT_ADDRESS` dimension per address bucket: every IPv6 address of one /64 now
   draws on one budget, so several hosts behind one /64 - a company network, a carrier-grade

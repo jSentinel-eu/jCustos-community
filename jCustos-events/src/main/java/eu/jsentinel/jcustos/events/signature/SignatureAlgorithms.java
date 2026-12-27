@@ -44,6 +44,14 @@ import java.util.ServiceLoader;
  * {@link ServiceLoader}; on an id clash the discovered provider wins over the
  * built-ins, so a deployment can override an algorithm binding.
  *
+ * <p>A discovered provider decides which signatures the consume pipeline
+ * accepts, and one that replaces a built-in does so for every envelope under
+ * that id. Bind every such provider to {@code SignatureAlgorithmContract} of
+ * {@code jCustos-events-testkit} before it is deployed; since 00.87.00 (SL167)
+ * the contract checks that it refuses forged signatures — a foreign key, an
+ * empty or zero-filled signature, a signature over other data and a key of
+ * another algorithm.
+ *
  * @since 00.75.00
  */
 @ExperimentalJCustosApi

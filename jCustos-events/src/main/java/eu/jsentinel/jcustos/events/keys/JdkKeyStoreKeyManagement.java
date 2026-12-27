@@ -79,7 +79,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * character, an alias {@link KeyStore#aliases()} lists; any other spelling is
  * an unknown key, may not vouch for a producer and cannot sign. Key stores
  * keep their aliases in lower case, so key ids and current alias should be
- * lower case as well.
+ * lower case as well. A producer binding for a key id that is not listed in
+ * exactly this spelling is refused when it is stated (SL170, since 00.87.00):
+ * it would never be read, and the alias convention would go on applying to
+ * the key the binding was meant for.
  *
  * <p>Revocation and reload (SL161, CWE-299, since 00.87.00): a key whose
  * private key is known or suspected to be compromised is taken out of trust
@@ -153,16 +156,39 @@ public final class JdkKeyStoreKeyManagement
    * same key replaces that key's binding. The copy shares the key store and
    * the revocations with this instance (SL161).
    *
-   * @param keyId the key (store alias) to bind
+   * <p>The key id must be an alias the key store lists in exactly this
+   * spelling at the time of the call (SL170, since 00.87.00). A key that
+   * arrives with a {@linkplain #reload(Path, char[]) reload} is bound after
+   * the reload, on the reloaded instance. Up to 00.86.00 a binding under any
+   * other spelling - {@code Vaadin-Client} for the alias {@code vaadin-client}
+   * that PKCS12 stores - was accepted and never read, so an empty set meant to
+   * retire a key left it vouching for the producer of its name.
+   *
+   * @param keyId the key (store alias) to bind, spelled exactly as
+   *     {@link KeyStore#aliases()} lists it
    * @param producers the producer ids the key may sign for; an empty set
    *     binds the key to no producer
    * @return a new instance over the same key store with the added binding
+   * @throws IllegalArgumentException if the key store lists no alias spelled
+   *     exactly like {@code keyId} (since 00.87.00, SL170)
+   * @throws KeyAccessException if the aliases of the key store cannot be read
    * @since 00.84.00
    */
   public JdkKeyStoreKeyManagement withProducerBinding(KeyId keyId,
       Set<EventProducerId> producers) {
     Objects.requireNonNull(keyId, "keyId");
     Objects.requireNonNull(producers, "producers");
+    // SL170 (CWE-178): mayVerify reads a binding only under an exactly listed
+    // alias, so a binding under any other spelling would be silently inert.
+    try {
+      if (exactAlias(keyStore.get(), keyId).isEmpty()) {
+        throw new IllegalArgumentException("Key id " + keyId.value()
+            + " is not an alias of the key store in exactly this spelling; a binding for it"
+            + " would never apply. PKCS12 stores keep their aliases in lower case.");
+      }
+    } catch (KeyStoreException e) {
+      throw new KeyAccessException("Cannot read the aliases of the key store", e);
+    }
     Map<KeyId, Set<EventProducerId>> bindings = new HashMap<>(producerBindings);
     bindings.put(keyId, Set.copyOf(producers));
     return new JdkKeyStoreKeyManagement(this, bindings);
