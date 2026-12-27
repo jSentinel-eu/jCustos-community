@@ -147,7 +147,7 @@ class AccountUniquenessBrowserlessTest extends BrowserlessTest {
     assertTrue(deleted, "precondition: demo (id 3) is deleted");
     navigateAsAdmin();
 
-    createUser("eve", "eve-pass-1234");
+    createUser("eve", "Quill-Harbour-7392");
 
     MyUser eve = directory().all().filter(u -> "eve".equals(u.name())).findFirst()
         .orElseThrow(() -> new AssertionError("eve was not created"));

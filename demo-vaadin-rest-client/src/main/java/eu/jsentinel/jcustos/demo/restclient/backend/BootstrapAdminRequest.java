@@ -22,6 +22,11 @@ import java.util.Objects;
  * Input for {@link DemoBackendClient#createInitialAdmin(BootstrapAdminRequest)}.
  * Password is held as {@code char[]} so the caller can clear it after the
  * call returns.
+ * <p>
+ * {@link #toString()} masks the one-time bootstrap token and the password on purpose (SL072,
+ * CWE-532, the demo sibling of SA27 and R021): the generated form would print the token,
+ * which creates the first administrator while it is valid, into every log line that formats
+ * the request.
  */
 public record BootstrapAdminRequest(
     String bootstrapToken,
@@ -35,5 +40,12 @@ public record BootstrapAdminRequest(
     Objects.requireNonNull(bootstrapToken, "bootstrapToken");
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(password, "password");
+  }
+
+  /** Fixed masks instead of the token and the password; the other components as they are. */
+  @Override
+  public String toString() {
+    return "BootstrapAdminRequest[bootstrapToken=***, username=" + username
+        + ", password=***, displayName=" + displayName + ", email=" + email + "]";
   }
 }

@@ -122,6 +122,9 @@ class FindingCodeGateTableTest {
     row(FindingCode.AUDIT_IN_MEMORY_STORE_UNBOUNDED, "audit/in-memory-store-unbounded", "--WE");
     row(FindingCode.AUDIT_LOGGING_SINK_DISABLED, "audit/logging-sink-disabled", "WWWE", "WWWW");
     row(FindingCode.AUDIT_VOLATILE_ONLY, "audit/volatile-only", "--WE");
+    // SL068
+    row(FindingCode.AUDIT_REGISTERED_SERVICE_DISPLACED, "audit/registered-service-displaced",
+        "WWWE");
     row(FindingCode.STANDALONE_SESSIONS_NOT_APPLICABLE, "standalone/sessions-not-applicable",
         "IIII");
     row(FindingCode.SESSIONS_INVALID_TIMEOUT, "sessions/invalid-timeout", "EEEE");

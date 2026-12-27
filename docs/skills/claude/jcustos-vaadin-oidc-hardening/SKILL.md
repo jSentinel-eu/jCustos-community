@@ -239,6 +239,12 @@ features.
   callback without it, with two of them or with the cookie of another `state` lands on the error
   target with `oauth2/state-unbound`. A replacement `OidcCallbackView` keeps
   `userAgentBindingRequired()` at its default `true`.
+- **Security response headers (always, since 00.87.00, SL080)**: the login view and the callback
+  answer with `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` (filter
+  `jcustos-security-headers` of jCustos-vaadin); no `jcustos.security-headers.*` parameter
+  switches one off. `no-referrer` also keeps the `code` and `state` of the callback URL out of the
+  `Referer` of the next request.
 
 ## Framework feedback (raise — not blocking)
 This skill surfaces three integration gaps worth closing in the framework:

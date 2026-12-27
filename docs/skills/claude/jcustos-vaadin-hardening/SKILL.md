@@ -210,6 +210,13 @@ and on the next request everywhere else.
 10. First administrator (with the persistence skill): set up with
     `password123` → refused; set up with a strong password → you can log
     in with it.
+11. Security response headers (SL080): `curl -sI http://localhost:8080/`
+    shows `Content-Security-Policy: frame-ancestors 'none'`,
+    `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
+    `Referrer-Policy: no-referrer`. No `jcustos.security-headers.*`
+    parameter switches one off; behind the proxy, the proxy adds
+    `Strict-Transport-Security` and no second frame header
+    (`docs/security/deployment/reverse-proxy.md`).
 
 ## Pitfalls
 

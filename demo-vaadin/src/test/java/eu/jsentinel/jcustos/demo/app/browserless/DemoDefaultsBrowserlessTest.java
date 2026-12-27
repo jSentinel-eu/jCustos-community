@@ -16,10 +16,12 @@
  */
 package eu.jsentinel.jcustos.demo.app.browserless;
 
+import eu.jsentinel.jcustos.audit.InMemoryAuditEventStore;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.impl.RouteRestrictionResolver;
 import eu.jsentinel.jcustos.demo.app.security.bootstrap.BootstrapServiceInitListener;
 import eu.jsentinel.jcustos.demo.app.security.bootstrap.BootstrapWiring;
+import eu.jsentinel.jcustos.demo.app.security.services.DemoCompositeAuditService;
 import eu.jsentinel.jcustos.demo.app.security.services.DemoSessionStoreProvider;
 import eu.jsentinel.jcustos.demo.app.views.PublicView;
 import eu.jsentinel.jcustos.demo.app.views.SetupView;
@@ -40,6 +42,7 @@ import java.util.stream.StreamSupport;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -47,7 +50,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * JS-SEC-137 (CWE-1188), JS-SEC-131 and JS-SEC-155: the demo's own bootstrap - run as
  * shipped - turns deny-by-default on and registers the session inventory for the
  * per-request revocation check; every route is restricted or {@code @PublicRoute}; the
- * version-drift listener also covers WebSocket-only push messages.
+ * version-drift listener also covers WebSocket-only push messages. SL068: the audit service
+ * in effect is the demo's own {@link DemoCompositeAuditService} from {@code META-INF/services},
+ * the bounded store {@code AuditView} describes, not a ring buffer the bootstrap composes.
  */
 @DisplayName("JS-SEC-137 / JS-SEC-131 / JS-SEC-155 — the demo's bootstrap defaults")
 class DemoDefaultsBrowserlessTest extends BrowserlessTest {
@@ -77,6 +82,17 @@ class DemoDefaultsBrowserlessTest extends BrowserlessTest {
     assertTrue(JCustosServiceResolver.isDenyByDefault(), "JS-SEC-085");
     assertSame(DemoSessionStoreProvider.sessionStore(),
         VaadinSessionRevocation.findSessionStore().orElseThrow(), "JS-SEC-131");
+  }
+
+  @Test
+  @DisplayName("SL068: the registered DemoCompositeAuditService is the audit service in effect")
+  void registeredAuditServiceIsInEffect() {
+    DemoCompositeAuditService audit = assertInstanceOf(DemoCompositeAuditService.class,
+        JCustosServiceResolver.securityAuditService(),
+        "the bootstrap must not displace the audit service of META-INF/services");
+    InMemoryAuditEventStore store =
+        assertInstanceOf(InMemoryAuditEventStore.class, audit.store());
+    assertEquals(DemoCompositeAuditService.DEMO_CAPACITY, store.capacity().orElseThrow());
   }
 
   @Test

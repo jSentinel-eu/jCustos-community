@@ -47,6 +47,13 @@ Do this before anything else, and stop when it fails:
 
 `{{BASE_PACKAGE}}` is the value the `jcustos-vaadin` run used.
 
+**Transport (SL067).** The login sends the password and every later call a bearer token, so
+a backend on another host must be reached over `https://`. Plain `http://` is only for a
+loopback backend (`localhost`, `127.0.0.0/8`, `[::1]`), which is what the default is. The
+rendered `RestBackendClient` checks `{{REST_BASE_URL}}` when the class is loaded and refuses
+plain `http` to another host, user information, a query and a fragment. Ask for an
+`https://` address whenever the backend does not run on the same machine.
+
 ## Templates
 
 | Template | Target | Source |
@@ -299,4 +306,7 @@ variable `JCUSTOS_DEMO_BACKEND_URL`, then `http://localhost:8081`) and the
 login request timeout from `jcustos.demo.backend.request-timeout`
 (ISO-8601, default `PT10S`); `BackendUnavailableLoginBrowserlessTest`
 there drives the real login view against 429, 503, a refused connection
-and a timeout.
+and a timeout. The configured address is checked on every call (SL067): `https://`, or
+`http://` to a loopback host; plain `http` to another host is refused unless
+`jcustos.demo.backend.allow-insecure-http=true` admits it, which is logged as a warning once
+per JVM. A test backend on `127.0.0.1` needs no exception.

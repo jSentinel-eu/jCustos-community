@@ -248,6 +248,49 @@ not reachable from anywhere but the proxy (bind to loopback).
 - Do not read `X-Real-IP` or `Forwarded` in application code. If a deployment
   only provides those, configure the proxy to emit `X-Forwarded-For` as well.
 
+## Security response headers
+
+Since 00.87.00 jCustos-vaadin sets the security response headers of a Vaadin application itself
+(SL080, CWE-1021, CWE-693): its `ServletContainerInitializer` registers the filter
+`jcustos-security-headers` on `/*`, and every response carries
+`Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`,
+`X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. The keys
+`jcustos.security-headers.<header name in lower case>` and
+`jcustos.security-headers.frame-ancestors` change a value or switch a header off with `off`
+(`<context-param>` or system property; see `SecurityHeaders`). The settings apply to the whole
+application. Spring Boot with an embedded Tomcat does not run initialisers from libraries: register
+`SecurityHeadersFilter` there yourself, with the no-argument constructor so that it reads the
+configuration and the bootstrap can report a header switched off. A servlet container runs the
+initialiser whatever `metadata-complete` says; only a jar that an `<absolute-ordering>` leaves out
+is skipped.
+
+Division of work with the proxy:
+
+- **`Strict-Transport-Security` is set by the TLS-terminating proxy**, not by the application: only
+  the proxy knows that the public address is served over TLS, and the connector behind it speaks
+  plain HTTP. Example for nginx:
+  `add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;`
+- **Do not set the frame headers twice with different values.** A proxy that adds its own
+  `X-Frame-Options` or `Content-Security-Policy` next to the application's sends two lines, and a
+  browser applies the stricter or rejects the header. Either leave these headers to the application,
+  or let the proxy replace them (`proxy_hide_header` plus `add_header`). Switching them off in the
+  application (`jcustos.security-headers.frame-ancestors=off`) and setting them only at the proxy
+  also works, but the Vaadin bootstrap reports every header switched off as
+  `vaadin/security-headers-disabled` - an INFO in DEVELOPMENT, a WARNING in the other modes and an
+  ERROR in `STRICT`, which refuses the start (decision SL080-D2). In `STRICT`, let the proxy
+  replace the headers instead.
+- An application that is framed on purpose - a portal on another origin - sets
+  `jcustos.security-headers.frame-ancestors` to that origin; `X-Frame-Options` is then not sent,
+  because it cannot express a foreign origin.
+
+Check through the proxy:
+
+```
+curl -sI https://app.example/ | grep -iE '^(content-security-policy|x-frame-options|x-content-type-options|referrer-policy|strict-transport-security):'
+```
+
+Each header appears exactly once.
+
 ## Verifying a deployment
 
 With the trusted-peer resolver active, a request carrying a forged header from
@@ -294,7 +337,7 @@ curl -H 'Authorization: Bearer a' -H 'Authorization: Bearer b' https://app.examp
 
 - [reverse-proxy-embedded-jetty.md](reverse-proxy-embedded-jetty.md) — embedded Jetty 12 behind the
   proxy: session cookie attributes, server banner, `@ClientCallable`, request id, address limit,
-  origin guard.
+  origin guard, security response headers.
 - `FEATURES.md` — SPI table entry `ClientAddressResolver`.
 - `RELEASE-NOTES-00.84.00.md` — section "Client address behind a reverse proxy
   (R2, JS-SEC-061, CWE-348)".

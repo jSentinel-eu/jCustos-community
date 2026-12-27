@@ -285,7 +285,8 @@ class AdminRolesViewExtendedBrowserlessTest extends BrowserlessTest {
         .orElseThrow();
     PasswordField password = $(PasswordField.class).first();
     username.setValue("charlie");
-    password.setValue("c0de");
+    // SL064: the dialog applies the setup's password chain
+    password.setValue("Quill-Harbour-7392");
 
     long beforeMaxId = DemoUserDirectoryProvider.directory().all()
         .mapToLong(MyUser::id).max().orElse(0);
@@ -326,7 +327,8 @@ class AdminRolesViewExtendedBrowserlessTest extends BrowserlessTest {
         .filter(f -> "Display name".equals(f.getLabel())).findFirst().orElseThrow();
     PasswordField password = $(PasswordField.class).first();
     username.setValue("d");
-    password.setValue("d");
+    // SL064: the dialog applies the setup's password chain
+    password.setValue("Quill-Harbour-7392");
     displayName.setValue("Diana Prince");
 
     test(findButton("Create")).click();

@@ -1831,6 +1831,58 @@ deploy.
 | `DemoRestServer.userStore()` (`demo-rest`, new, experimental) | Test seam: tests of the clients bring in accounts with names an earlier store may hold. |
 | Tests | `HttpDemoBackendClientUserPathTest` (new, real embedded server): for `bob?x`, `bob#x`, `bob%3Fx`, `evil admin`, `bob/x` and `bob+x` role change and deletion hit exactly that account and leave `bob` untouched; the encoded paths; `createUser` with URI characters is `BadRequest` and creates nothing; an unbuildable request URI is a `BackendException`; the hostile-decoder case of SL079. |
 
+### The demo role administration names who made each change (SL063)
+
+| Area | Change |
+|---|---|
+| `DemoUserDirectory` (`demo-vaadin`), CWE-778, API change | `createUser`, `addUser`, `deleteUser`, `assignRole` and `revokeRole` take the actor as `SubjectId`; a `null` actor is refused with `NullPointerException` before anything changes. The signatures without an actor are deprecated (`@Deprecated(since = "00.87.00")`) and record `system:unattributed`; the demo accounts are created by `system:demo-seed` (`SYSTEM_UNATTRIBUTED`, `SYSTEM_DEMO_SEED`). Until 00.86.00 every `UserCreated`, `UserDeleted`, `RoleAssigned` and `RoleRevoked` of the demo carried `null` as actor, and two administrators could not be told apart in the audit trail. |
+| `InMemoryDemoUserDirectory` (`demo-vaadin`) | Passes the actor's value into `createdBy`, `deletedBy`, `assignedBy` and `revokedBy`. An audit service that throws still does not block the change, but the failure is now logged as a warning (event type and exception class only) instead of being dropped. |
+| `AdminRolesView` (`demo-vaadin`) | Resolves the signed-in administrator through `DemoSubjectIdResolver` and passes it to every change; without a signed-in subject the view warns and changes nothing. |
+| Tests | `InMemoryDemoUserDirectoryActorTest` (new): the seed actor, the four actors of create, assign, revoke and delete, a `null` actor changes nothing and writes no event, the deprecated signatures record `system:unattributed`, a failing audit service does not block. `AdminRolesViewActorAndPasswordBrowserlessTest` (new, Browserless over the real directory): two administrators are told apart, delete names the confirming administrator, no signed-in subject means no change. `AdminRolesViewBrowserlessTest` asserts `assignedBy`. |
+
+### New demo accounts run through the setup's password chain (SL064)
+
+| Area | Change |
+|---|---|
+| `DemoPasswordPreflight` (`demo-vaadin`, new, experimental), CWE-521 | The demo's password chain as one building block: `ContextAwarePasswordValidator` with `PasswordInputPolicy.asvsLevel1()` (user name, e-mail address and a display name of four or more characters are forbidden terms), the local block list of known-bad passwords (the refusal never names the list) and `MinimumLengthPasswordPolicy` with `MINIMUM_LENGTH` = 8. `SetupView` and `BootstrapWiring` use it, so the first administrator and every further account share one rule; the setup now also refuses a password that contains the display name. |
+| `InMemoryDemoUserDirectory.createUser` (`demo-vaadin`), behaviour change | Checks the user name first, then the password; a refused password answers the new `UserDirectoryError.PASSWORD_REJECTED` and nothing is hashed or written. `addUser` stays without a policy and is meant for the demo accounts and tests. Until 00.86.00 the dialog "New user" accepted every non-empty password, also for further administrators (`x`, `password123`). |
+| `AdminRolesView` (`demo-vaadin`) | The dialog runs the preflight before creating, shows the reason, stays open and clears the password field after every attempt. A refusal of the directory says "the password was rejected" instead of "the username is already taken". |
+| Tests | `InMemoryDemoUserDirectoryPasswordPolicyTest` (new): seven weak passwords create nothing and write no event, a strong one creates an account that signs in, a taken name stays `USERNAME_TAKEN`, the refusal never quotes the password. `AdminRolesViewActorAndPasswordBrowserlessTest`: `x` for a new administrator is refused in the dialog, which stays open with a cleared password field; a strong password creates the account. `AccountUniquenessBrowserlessTest` and `AdminRolesViewExtendedBrowserlessTest` use passwords within the rule. |
+
+### The REST client demos refuse a remote backend over plain HTTP (SL067)
+
+| Area | Change |
+|---|---|
+| `BackendConfig` (`demo-vaadin-rest-client`), CWE-319, CWE-522, behaviour change | The base URL is checked when the configuration is built: `https`, or `http` only to a loopback host (`EndpointSecurity.isLoopbackHost`), with a host and without user information, query or fragment; anything else is an `IllegalArgumentException` before the first login sends a password. The exception for a test network is explicit: `-Ddemo.backend.allow-insecure-http=true` or `DEMO_BACKEND_ALLOW_INSECURE_HTTP=true` admits a remote `http` URL with a warning; the other checks stay. `BackendConfig` has a fourth component `allowInsecureHttp`; the three-argument constructor keeps it `false`. |
+| `RestBackendClient` (`demo-jcustos-vaadin-rest-client`) and the template of the `jcustos-vaadin-rest-client` skill | The same rule for the backend address; the exception is `-Djcustos.demo.backend.allow-insecure-http=true` in the demo; the template knows no exception. |
+| Tests | `BackendConfigTransportTest` (new): refused and accepted addresses, the environment path, the exception with its warning and with the other checks kept, a loopback login against the real `DemoRestServer`. `RestBackendClientLoginTest`: refused addresses send no login, the exception admits a remote `http` URL. `HttpDemoBackendClientUserPathTest`: an address that is no URI is now refused when the configuration is built (`invalidUriIsRefusedUpFront`). |
+
+### The audit service of META-INF/services is no longer displaced silently (SL068)
+
+| Area | Change |
+|---|---|
+| `AbstractJCustosBootstrap` (`jCustos-dx`), CWE-778, CWE-684 | When `.audit(...)` installs an audit service of another type than one registered through `META-INF/services`, the bootstrap reports `audit/registered-service-displaced` (new `FindingCode.AUDIT_REGISTERED_SERVICE_DISPLACED`, gate class `UNSAFE`: WARNING, ERROR in `STRICT`), naming the displaced and the installed type. The registered class passed through `.securityAuditService(...)` is not reported. The registrations are read as provider types; none is instantiated. They are looked up under the class loaders the resolver uses (`JCustosContext.services`, SL022): the thread-context class loader first and, when it finds nothing, the class loader of jCustos, so a bootstrap on a thread whose context class loader is the system or the platform loader still sees a registration in `WEB-INF/lib`. |
+| `BootstrapServiceInitListener` (`demo-vaadin`) | Calls no `.audit(...)` any more, so the registered `DemoCompositeAuditService` - a store bounded to 10,000 events plus the logging sink, the pipeline `AuditView` describes - is the audit service in effect. Until 00.86.00 `.audit(a -> a.ringBuffer(256).logging())` replaced it with a ring buffer of 256 events without a word. |
+| Tests | `AuditRegisteredServiceDisplacedDiagnosticTest` (new, `jCustos-dx`, a real services file on a real class loader): a composition is reported once as WARNING and refuses `STRICT`; the registered class passed explicitly, no `.audit(...)`, and no registration are not reported. `RegisteredProviderTypesTest` (new, `jCustos-dx`, real services files on real class loaders): a platform or `null` context class loader falls back to the class loader of jCustos, a context class loader that finds a registration wins, nothing registered and an unreadable services file are empty. `FindingCodeGateTableTest` lists the code. `DemoDefaultsBrowserlessTest`: after the demo's bootstrap the resolver holds `DemoCompositeAuditService` with its capacity of 10,000. |
+
+### Vaadin applications send security response headers (SL080, decisions SL080-D1 and SL080-D2)
+
+| Area | Change |
+|---|---|
+| `SecurityHeaders`, `SecurityHeadersFilter`, `SecurityHeadersInitializer` (`jCustos-vaadin`, new, experimental), CWE-1021, CWE-693, behaviour change | The initialiser is registered through `META-INF/services/jakarta.servlet.ServletContainerInitializer` and adds the filter `jcustos-security-headers` on `/*` for every dispatcher type, before the filters of `web.xml`. Every response - pages, UIDL and heartbeat, static resources, error pages - carries `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. A header the response already carries is left alone. `jcustos.security-headers.frame-ancestors` sets the source list (and derives `X-Frame-Options`: `'self'` is `SAMEORIGIN`, a foreign origin sends none), `jcustos.security-headers.<header name>` replaces a single value, `off` switches a header off and is logged once as `security-headers/disabled`; a value with a control character refuses the start. Read from `<context-param>`, then from the system property; the settings apply to the whole application. `SecurityHeaders.applied()` (new, experimental) answers the configuration in effect, recorded by the initialiser or by a `SecurityHeadersFilter` built without fixed headers when the container initialises it. Until 00.86.00 no Vaadin interface of jCustos set any of these headers, and an administrative view could be framed by a page of the same site. |
+| `VaadinJCustosBootstrapImpl` (`jCustos-dx-vaadin`), decision SL080-D2 | A header switched off by configuration is reported in the runtime diagnostics (`JCustosRuntime.warnings()` and `log()`) as `vaadin/security-headers-disabled`, naming the headers and their keys; gate class `SECURE_DEFAULT_OFF`: INFO in `DEVELOPMENT`, WARNING in `COMMUNITY_DEFAULTS` and `PRODUCTION`, ERROR in `STRICT`. A changed value - `frame-ancestors 'self'`, another `Referrer-Policy` - is no switch-off and is not reported. When neither the initialiser nor a configuring filter has run, nothing is reported. |
+| Demos and templates | `demo-vaadin`, `demo-vaadin-rest-client`, the `demo-jcustos-vaadin*` modules and `web.xml.tmpl` of the `jcustos-vaadin` skill document the filter. The container runs the initialiser from `META-INF/services` whatever `metadata-complete` says - that attribute only switches off the annotation and web-fragment scanning; only a jar left out by an `<absolute-ordering>` is skipped, and the descriptors declare none. The `jcustos-vaadin`, `jcustos-vaadin-hardening` and `jcustos-vaadin-oidc-hardening` skills carry a check. |
+| Documentation | `docs/security/deployment/reverse-proxy.md`, "Security response headers": `Strict-Transport-Security` at the TLS-terminating proxy, no second frame header with another value, Spring Boot registers the filter itself; `reverse-proxy-embedded-jetty.md` section 8. |
+| Tests | `SecurityHeadersTest` (new, `jCustos-vaadin`, servlet objects as JDK dynamic proxies): defaults, `frame-ancestors 'self'` and a foreign origin, `off` for one header, single values, control characters refused, the filter sets the headers and keeps an existing one, the configuration order, the registration on `/*` for every dispatcher type, the warning once per header, nothing registered when everything is off. `SecurityHeadersEndToEndTest` (new, `jCustos-vaadin-it`, real Jetty on the loopback interface): the bootstrap page, two routes, a static resource, an unknown path, a UIDL and a heartbeat request each carry the four headers, `X-Frame-Options` exactly once. `SecurityHeadersWiringTest` (new, `demo-vaadin`, `demo-vaadin-rest-client` and the four `demo-jcustos-vaadin*` modules generated from the `jcustos-vaadin` skills): the initialiser is on the class path, the descriptor declares no `<absolute-ordering>` and switches nothing off. `VaadinSecurityHeadersDisabledFindingTest` (new, `jCustos-dx-vaadin`, the real initialiser and the real bootstrap): a header switched off is one WARNING in `PRODUCTION` naming header and key and appears in `log()`, `frame-ancestors=off` names both frame headers, INFO in `DEVELOPMENT`, ERROR and a refused start in `STRICT`, changed values and the defaults are not reported. `SecurityHeadersTest` additionally checks `SecurityHeaders.applied()` after the initialiser, after a configuring filter, with a filter of `web.xml` under the same name and before any start. `EmbeddedVaadinServer` of `jCustos-vaadin-it` adds the initialisers of jCustos as it finds them through `META-INF/services`, not by hand. |
+| Known gaps (tests) | No test lets a container discover the initialiser itself: the embedded Jetty of `jCustos-vaadin-it` is a `ServletContextHandler` without annotation scanning, so the services file is read through `ServiceLoader` and the initialisers are added from there; a `WebAppContext` with the annotations module is not a dependency of the module. `GET /admin/roles` with a signed-in synthetic administrator (acceptance step 1) and a response of a running application generated from the `jcustos-vaadin` skill (acceptance step 5) are not checked end to end; the wiring tests of the demos and the end-to-end test of the bootstrap page, the routes, UIDL, heartbeat, a static resource and an unknown path cover the filter that serves those responses. |
+
+### Secret-bearing records of the Vaadin demos mask their secrets in `toString()` (SL072)
+
+| Area | Change |
+|---|---|
+| `Credentials` (`demo-vaadin`, `demo-vaadin-rest-client`, the four `demo-jcustos-vaadin*` modules, `Credentials.java.tmpl` of the `jcustos-vaadin` skill), `LoginResult.Authenticated`, `BootstrapAdminRequest` (`demo-vaadin-rest-client`), CWE-532 | `toString()` prints `***` for the password, the bearer token and the bootstrap token; user name, display name and e-mail address stay. Until 00.86.00 the generated record `toString()` wrote them in plain text into any log line or exception message that formatted the record. |
+| Tests | `SecretBearingRecordToStringGuardTest` (new in `demo-vaadin` and `demo-vaadin-rest-client`, the class-file check of `jCustos-rest`): no record with a secret component uses the generated `toString()`. `CredentialsToStringTest`, `SecretBearingRecordsToStringTest` (new) with synthetic values; `HttpDemoBackendClientTest.loginResultMasksToken` against the real demo server. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1992,6 +2044,8 @@ maintainer's confirmation:
 | SL074-D2 (`1e0a2b85`) | Which bootstrap mode does demo-rest start in without configuration? | (a) `STRICT`; `-Djcustos.demo.rest.bootstrap-mode` chooses another, an unknown value refuses the start |
 | SL077-D1 (`a98a1a86`) | Does demo-rest require `Content-Type: application/json` for a `POST` without body as well? | (a) Only for requests with a body; a `POST` without body may omit the header, a stated foreign type is refused |
 | SL077-D2 (`22f34aae`) | Are the `jcustos-rest*` skill templates extended with host check and `Content-Type` requirement in this bundle? | (a) No, as separate follow-up work; demo-rest itself is fixed |
+| SL080-D1 (`08db637f`) | Through which mechanism does jCustos-vaadin set the security response headers? | (a) A servlet filter registered by a `ServletContainerInitializer` of jCustos-vaadin, on by default, per header configurable or switched off; Spring Boot registers the public filter itself |
+| SL080-D2 (`1b289a63`) | With which severity does the Vaadin bootstrap report a security response header switched off? | (a) Gate class `SECURE_DEFAULT_OFF`: INFO in `DEVELOPMENT`, WARNING in `COMMUNITY_DEFAULTS` and `PRODUCTION`, ERROR in `STRICT`; in `STRICT` a proxy replaces the headers instead of the application switching them off |
 
 ## Upgrading
 
@@ -3386,3 +3440,38 @@ deploying, check:
   otherwise); a name differing from an existing one only by case is `409`. Existing accounts keep
   their names; the REST client encodes them in the path. `UsernameRule` is new public API in
   `jCustos-core`.
+- **demo-vaadin user directory takes an actor (SL063), API change.** `DemoUserDirectory.createUser`,
+  `addUser`, `deleteUser`, `assignRole` and `revokeRole` have overloads with a `SubjectId` actor; a
+  `null` actor is refused. The signatures without an actor are deprecated and record
+  `system:unattributed`; code copied from the demo passes the signed-in administrator, for example
+  `new DemoSubjectIdResolver().resolve(user)`. An own implementation of `DemoUserDirectory`
+  implements the new abstract methods.
+- **demo-vaadin creates accounts under the setup's password chain (SL064), behaviour change.**
+  `createUser` answers `UserDirectoryError.PASSWORD_REJECTED` for a password the setup would refuse
+  (fewer than twelve code points, on the block list, containing the user or display name). An
+  exhaustive `switch` over `UserDirectoryError` without a `default` branch handles the new value.
+- **REST client demos refuse a remote backend over plain HTTP (SL067), behaviour change.**
+  `demo.backend.url` / `DEMO_BACKEND_URL` and `jcustos.demo.backend.url` must be `https`, or
+  `http` to `localhost`, `127.0.0.1` or `[::1]`; user information, query and fragment are refused.
+  A test network without TLS sets `-Ddemo.backend.allow-insecure-http=true` (or
+  `DEMO_BACKEND_ALLOW_INSECURE_HTTP=true`) respectively `-Djcustos.demo.backend.allow-insecure-http=true`
+  and accepts the warning.
+- **A displaced registered audit service is reported (SL068), behaviour change.** An application
+  that registers a `JCustosAuditService` through `META-INF/services` and also calls `.audit(...)`
+  with a selection method now gets `audit/registered-service-displaced` - a WARNING, and in
+  `STRICT` a refused start. Keep one audit configuration: remove `.audit(...)`, pass the registered
+  service with `.audit(a -> a.securityAuditService(...))`, or delete the registration.
+- **Vaadin responses carry security headers (SL080), behaviour change.** With jCustos-vaadin on
+  the class path every response carries `Content-Security-Policy: frame-ancestors 'none'`,
+  `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. An
+  application that is shown in a frame on purpose sets `jcustos.security-headers.frame-ancestors`
+  (`'self'` or the framing origin) as `<context-param>` or system property; one that relied on the
+  `Referer` sets `jcustos.security-headers.referrer-policy` (for instance `same-origin`). A reverse
+  proxy that sets its own frame headers either replaces the application's or the application
+  switches them off with `off`. A header switched off is reported by `VaadinSecurity.bootstrap()`
+  as `vaadin/security-headers-disabled`, and in `STRICT` it refuses the start (SL080-D2): there,
+  let the proxy replace the headers (`proxy_hide_header` plus `add_header`) instead. Spring Boot
+  with an embedded Tomcat does not run library initialisers: register `SecurityHeadersFilter`
+  (no-argument constructor) as a filter bean there. `metadata-complete` does not stop the
+  initialiser; a `web.xml` whose `<absolute-ordering>` leaves the jCustos-vaadin jar out does, and
+  registers the filter itself as `jcustos-security-headers`.

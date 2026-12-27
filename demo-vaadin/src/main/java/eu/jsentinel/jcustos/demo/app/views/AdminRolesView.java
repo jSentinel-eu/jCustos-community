@@ -18,12 +18,16 @@ package eu.jsentinel.jcustos.demo.app.views;
 
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
+import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.demo.app.security.model.DemoPasswordPreflight;
 import eu.jsentinel.jcustos.demo.app.security.model.DemoUserDirectory;
 import eu.jsentinel.jcustos.demo.app.security.model.DemoUserDirectoryProvider;
 import eu.jsentinel.jcustos.demo.app.security.model.MyUser;
 import eu.jsentinel.jcustos.demo.app.security.model.UserDirectoryError;
 import eu.jsentinel.jcustos.demo.app.security.roles.AuthorizationRole;
 import eu.jsentinel.jcustos.demo.app.security.services.DemoJCustosVersionBumper;
+import eu.jsentinel.jcustos.demo.app.security.services.DemoSubjectIdResolver;
+import eu.jsentinel.jcustos.logout.SubjectId;
 import com.vaadin.flow.component.Composite;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.button.Button;
@@ -67,6 +71,16 @@ import java.util.Set;
  * that role from it is refused with a warning. A refused change writes
  * nothing and bumps no version.
  * <p>
+ * Every change names the signed-in administrator (SL063, CWE-778): the view resolves the
+ * {@link SubjectId} of the current subject through {@link DemoSubjectIdResolver} and passes it
+ * to the directory, which records it as {@code createdBy}, {@code deletedBy},
+ * {@code assignedBy} or {@code revokedBy}. Without a signed-in subject the view changes
+ * nothing.
+ * <p>
+ * A new account's password runs through {@link DemoPasswordPreflight} (SL064, CWE-521), the
+ * chain the first-administrator setup applies: a refused password creates no account, the
+ * dialog stays open and says why, and the password field is cleared after every attempt.
+ * <p>
  * Demo-only — production deployments would replace the in-memory directory
  * with a real backend and would typically need a more elaborate
  * authorization model around who can edit whose roles.
@@ -76,6 +90,9 @@ import java.util.Set;
 public class AdminRolesView extends Composite<VerticalLayout> {
 
   public static final String NAV = "admin/roles";
+
+  /** SL063: maps the signed-in administrator to the actor id the audit events carry. */
+  private static final DemoSubjectIdResolver ACTOR_RESOLVER = new DemoSubjectIdResolver();
 
   private final Grid<MyUser> grid = new Grid<>(MyUser.class, false);
 
@@ -138,8 +155,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     dialog.setConfirmText("Delete");
     dialog.setConfirmButtonTheme("error primary");
     dialog.addConfirmListener(e -> {
+      Optional<SubjectId> actor = currentActor();
+      if (actor.isEmpty()) {
+        return;
+      }
       Optional<UserDirectoryError> refused =
-          refusalOf(DemoUserDirectoryProvider.directory().deleteUser(user.id()));
+          refusalOf(DemoUserDirectoryProvider.directory().deleteUser(user.id(), actor.get()));
       if (refused.isPresent()) {
         reportRefusal(refused.get(), user);
         return;
@@ -181,12 +202,27 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       String display = displayName.getValue() == null || displayName.getValue().isBlank()
           ? u
           : displayName.getValue();
+      // SL064: the password is never kept in the form after an attempt
+      password.clear();
+      Optional<SubjectId> actor = currentActor();
+      if (actor.isEmpty()) {
+        return;
+      }
+      // SL064 (CWE-521): the setup's password chain, before anything is created
+      Optional<String> passwordRefusal = DemoPasswordPreflight.check(u, null, display, p)
+          .fold(accepted -> Optional.empty(), rejection -> Optional.of(rejection.message()));
+      if (passwordRefusal.isPresent()) {
+        warn("Could not create user. " + passwordRefusal.get());
+        return;
+      }
       try {
         // SB38-B: the directory issues the id and refuses a taken username
         Optional<UserDirectoryError> refused = refusalOf(DemoUserDirectoryProvider.directory()
-            .createUser(u, p, display, EnumSet.of(AuthorizationRole.USER, r)));
+            .createUser(u, p, display, EnumSet.of(AuthorizationRole.USER, r), actor.get()));
         if (refused.isPresent()) {
-          warn("Could not create user: the username is already taken.");
+          warn(refused.get() == UserDirectoryError.PASSWORD_REJECTED
+              ? "Could not create user: the password was rejected."
+              : "Could not create user: the username is already taken.");
           return;
         }
         success("Created user " + u + ".");
@@ -221,8 +257,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("User already has " + role.name() + ".");
         return;
       }
-      Optional<UserDirectoryError> refused =
-          refusalOf(DemoUserDirectoryProvider.directory().assignRole(user.id(), role));
+      Optional<SubjectId> actor = currentActor();
+      if (actor.isEmpty()) {
+        return;
+      }
+      Optional<UserDirectoryError> refused = refusalOf(
+          DemoUserDirectoryProvider.directory().assignRole(user.id(), role, actor.get()));
       if (refused.isPresent()) {
         reportRefusal(refused.get(), user);
         return;
@@ -244,8 +284,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("User does not have " + role.name() + ".");
         return;
       }
-      Optional<UserDirectoryError> refused =
-          refusalOf(DemoUserDirectoryProvider.directory().revokeRole(user.id(), role));
+      Optional<SubjectId> actor = currentActor();
+      if (actor.isEmpty()) {
+        return;
+      }
+      Optional<UserDirectoryError> refused = refusalOf(
+          DemoUserDirectoryProvider.directory().revokeRole(user.id(), role, actor.get()));
       if (refused.isPresent()) {
         reportRefusal(refused.get(), user);
         return;
@@ -260,6 +304,19 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     HorizontalLayout row = new HorizontalLayout(roleSelect, assign, revoke);
     row.setSpacing(true);
     return row;
+  }
+
+  /**
+   * SL063: the {@link SubjectId} of the signed-in administrator, the actor of every change;
+   * empty - with a warning, and no change is made - when no subject is signed in.
+   */
+  private static Optional<SubjectId> currentActor() {
+    Optional<SubjectId> actor = SubjectStores.subjectStore().currentSubject(MyUser.class)
+        .map(ACTOR_RESOLVER::resolve);
+    if (actor.isEmpty()) {
+      warn("No signed-in administrator - nothing was changed.");
+    }
+    return actor;
   }
 
   /** The directory's refusal, or empty when it made the change. */
@@ -277,6 +334,7 @@ public class AdminRolesView extends Composite<VerticalLayout> {
           + " role - grant it to another account first.";
       case UNKNOWN_USER -> user.name() + " no longer exists.";
       case USERNAME_TAKEN -> "The username is already taken.";
+      case PASSWORD_REJECTED -> "The password was rejected.";
     });
     refresh();
   }

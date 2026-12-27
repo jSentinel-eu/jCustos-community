@@ -99,6 +99,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.ServiceConfigurationError;
+import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.BooleanSupplier;
@@ -1394,6 +1396,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       reportVolatileOnlyAudit(loggingSink, audit.storeBackedRequested(), warnings);
     }
 
+    reportDisplacedRegisteredAuditService(finalService, warnings);
     JCustosServiceResolver.setJCustosAuditService(finalService);
     services.add(new RegisteredJCustosService(
         JCustosAuditService.class, finalService.getClass(), source, false));
@@ -1409,6 +1412,83 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     }
 
     applyCredentialEvents(finalService, credentialEvents, services);
+  }
+
+  /**
+   * SL068 (CWE-778, CWE-684, since 00.87.00): {@code .audit(...)} with a selection method
+   * replaces the audit service the application registered through {@code META-INF/services}.
+   * Until 00.87.00 that happened without a word, and an application whose own service - with its
+   * own store and capacity - was documented as the audit trail ran with another one. Reported as
+   * {@code audit/registered-service-displaced}, naming the displaced and the installed type: a
+   * WARNING, an ERROR in {@code STRICT}. A registration of the same type as the installed
+   * service - {@code .audit(a -> a.securityAuditService(...))} with the registered class - is
+   * not reported. The registrations are read as provider types; none is instantiated.
+   *
+   * @param installed the audit service {@code .audit(...)} installs
+   * @param warnings  the running finding list to append to
+   */
+  private void reportDisplacedRegisteredAuditService(JCustosAuditService installed,
+                                                     List<JCustosBootstrapWarning> warnings) {
+    List<String> displaced = registeredAuditServiceTypes().stream()
+        .filter(type -> !type.equals(installed.getClass()))
+        .map(Class::getName)
+        .sorted()
+        .toList();
+    if (displaced.isEmpty()) {
+      return;
+    }
+    report(warnings, FindingCode.AUDIT_REGISTERED_SERVICE_DISPLACED,
+        ".audit(...) installs " + installed.getClass().getName() + " and displaces the "
+            + "JCustosAuditService registered through META-INF/services: " + displaced,
+        "Keep one audit configuration: remove .audit(...) so the registered service takes "
+            + "effect, pass it explicitly with .audit(a -> a.securityAuditService(...)), or "
+            + "remove the META-INF/services registration.");
+  }
+
+  /**
+   * The {@link JCustosAuditService} types registered through {@code META-INF/services}, looked
+   * up under the class loaders the resolver uses ({@code JCustosContext.services}, SL022): the
+   * thread-context class loader first, and when it finds nothing and is not the class loader of
+   * jCustos itself, that loader as well. A bootstrap on a thread whose context class loader is
+   * the system or the platform loader therefore still sees a registration in the
+   * {@code WEB-INF/lib} of a web application - the one the resolver would use and
+   * {@code .audit(...)} displaces. None is instantiated; empty when the registrations cannot be
+   * read.
+   */
+  private static List<Class<? extends JCustosAuditService>> registeredAuditServiceTypes() {
+    return registeredProviderTypes(JCustosAuditService.class,
+        Thread.currentThread().getContextClassLoader(), JCustosContext.class.getClassLoader());
+  }
+
+  /**
+   * SL068: the provider types of {@code type} under {@code context}, or - when that finds none
+   * and {@code own} is another loader - under {@code own}; the same two-loader order as
+   * {@code JCustosContext.serviceProviders} (SL173). Nothing is instantiated.
+   *
+   * @param type    the service type
+   * @param context the thread-context class loader of the bootstrap, may be {@code null}
+   * @param own     the class loader of jCustos
+   * @param <S>     the service type
+   * @return the registered provider types, possibly empty; empty when a services file cannot
+   *         be read
+   */
+  static <S> List<Class<? extends S>> registeredProviderTypes(Class<S> type, ClassLoader context,
+                                                              ClassLoader own) {
+    List<Class<? extends S>> found = providerTypes(type, context);
+    if (!found.isEmpty() || context == own) {
+      return found;
+    }
+    return providerTypes(type, own);
+  }
+
+  private static <S> List<Class<? extends S>> providerTypes(Class<S> type, ClassLoader loader) {
+    try {
+      return ServiceLoader.load(type, loader).stream()
+          .<Class<? extends S>>map(ServiceLoader.Provider::type)
+          .toList();
+    } catch (ServiceConfigurationError unreadable) {
+      return List.of();
+    }
   }
 
   /**

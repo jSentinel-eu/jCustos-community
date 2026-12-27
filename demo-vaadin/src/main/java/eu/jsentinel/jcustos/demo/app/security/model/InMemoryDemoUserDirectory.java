@@ -18,7 +18,6 @@ package eu.jsentinel.jcustos.demo.app.security.model;
 
 import eu.jsentinel.jcustos.audit.RoleAssigned;
 import eu.jsentinel.jcustos.audit.RoleRevoked;
-import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.UserCreated;
 import eu.jsentinel.jcustos.audit.UserDeleted;
 import com.svenruppert.dependencies.core.logger.HasLogger;
@@ -32,6 +31,7 @@ import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.RehashDecision;
 import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
 import eu.jsentinel.jcustos.demo.app.security.roles.AuthorizationRole;
+import eu.jsentinel.jcustos.logout.SubjectId;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -82,6 +82,16 @@ import java.util.stream.Stream;
  * neither be deleted nor lose that role. {@link #createUser} issues the id one above the highest
  * id the directory has ever issued or registered. All of this runs under the directory's lock,
  * so two administrators acting at the same moment cannot get the same id or remove each other.
+ * <p>
+ * Every audit event of a change names its actor (SL063, CWE-778): {@code UserCreated.createdBy},
+ * {@code UserDeleted.deletedBy}, {@code RoleAssigned.assignedBy} and {@code RoleRevoked.revokedBy}
+ * carry the {@link SubjectId} the caller passes, {@link DemoUserDirectory#SYSTEM_DEMO_SEED} for
+ * the demo accounts; a {@code null} actor is refused before anything changes. An audit service
+ * that throws never blocks the change, but the failure is logged as a warning instead of being
+ * dropped silently.
+ * <p>
+ * {@link #createUser} applies {@link DemoPasswordPreflight} (SL064, CWE-521); {@link #addUser}
+ * does not and is meant for the demo accounts and for tests only.
  */
 public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
 
@@ -124,8 +134,10 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     HasLogger.staticLogger().warn("INSECURE DEMO ACCOUNTS: {}=true creates accounts with "
         + "publicly known passwords. Never use this switch outside a local development "
         + "machine.", INSECURE_DEMO_ACCOUNTS_PROPERTY);
-    addUser("user", "user", createMyUser(2L, "Herr User", AuthorizationRole.USER));
-    addUser("demo", "demo", createMyUser(3L, "Herr Demo", AuthorizationRole.NERD));
+    addUser("user", "user", createMyUser(2L, "Herr User", AuthorizationRole.USER),
+        SYSTEM_DEMO_SEED);
+    addUser("demo", "demo", createMyUser(3L, "Herr Demo", AuthorizationRole.NERD),
+        SYSTEM_DEMO_SEED);
   }
 
   /** @return whether {@value #INSECURE_DEMO_ACCOUNTS_PROPERTY} is set to {@code true} */
@@ -160,26 +172,34 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
   public synchronized Result<MyUser, UserDirectoryError> createUser(String username,
                                                                    String plaintextPassword,
                                                                    String name,
-                                                                   Set<AuthorizationRole> roles) {
+                                                                   Set<AuthorizationRole> roles,
+                                                                   SubjectId actor) {
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(plaintextPassword, "plaintextPassword");
     Objects.requireNonNull(name, "name");
     Objects.requireNonNull(roles, "roles");
+    Objects.requireNonNull(actor, "actor");
     if (byUsername.containsKey(username)) {
       return Result.failure(UserDirectoryError.USERNAME_TAKEN);
+    }
+    // SL064 (CWE-521): the same password chain as the first administrator
+    if (DemoPasswordPreflight.check(username, null, name, plaintextPassword).isFailure()) {
+      return Result.failure(UserDirectoryError.PASSWORD_REJECTED);
     }
     EnumSet<AuthorizationRole> roleSet = EnumSet.noneOf(AuthorizationRole.class);
     roleSet.addAll(roles);
     MyUser created = new MyUser(highestIssuedId + 1, name, roleSet);
-    addUser(username, plaintextPassword, created);
+    addUser(username, plaintextPassword, created, actor);
     return Result.success(created);
   }
 
   @Override
-  public synchronized void addUser(String username, String plaintextPassword, MyUser user) {
+  public synchronized void addUser(String username, String plaintextPassword, MyUser user,
+                                   SubjectId actor) {
     Objects.requireNonNull(username);
     Objects.requireNonNull(plaintextPassword);
     Objects.requireNonNull(user);
+    Objects.requireNonNull(actor, "actor");
     requireNewIdentity(username, user);
     char[] raw = plaintextPassword.toCharArray();
     String hash;
@@ -190,7 +210,7 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     }
     put(username, new StoredUser(user, hash));
     audit(new UserCreated(
-        Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
+        Instant.now(Clock.systemUTC()), username, firstRoleOf(user), actor.value()));
   }
 
   @Override
@@ -205,7 +225,8 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
   }
 
   @Override
-  public synchronized Result<MyUser, UserDirectoryError> deleteUser(Long id) {
+  public synchronized Result<MyUser, UserDirectoryError> deleteUser(Long id, SubjectId actor) {
+    Objects.requireNonNull(actor, "actor");
     MyUser current = id == null ? null : byId.get(id);
     if (current == null) {
       return Result.failure(UserDirectoryError.UNKNOWN_USER);
@@ -222,7 +243,7 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     byUsername.values().removeIf(stored -> stored.user.equals(current));
     if (username != null) {
       audit(new UserDeleted(
-          Instant.now(Clock.systemUTC()), username, null));
+          Instant.now(Clock.systemUTC()), username, actor.value()));
     }
     return Result.success(current);
   }
@@ -239,8 +260,10 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
   }
 
   @Override
-  public synchronized Result<MyUser, UserDirectoryError> assignRole(Long id, AuthorizationRole role) {
+  public synchronized Result<MyUser, UserDirectoryError> assignRole(Long id, AuthorizationRole role,
+                                                                   SubjectId actor) {
     Objects.requireNonNull(role, "role");
+    Objects.requireNonNull(actor, "actor");
     MyUser current = id == null ? null : byId.get(id);
     if (current == null) {
       return Result.failure(UserDirectoryError.UNKNOWN_USER);
@@ -253,13 +276,15 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     MyUser changed = new MyUser(current.id(), current.name(), next);
     replace(current, changed);
     audit(new RoleAssigned(
-        Instant.now(Clock.systemUTC()), current.id().toString(), role.name(), null));
+        Instant.now(Clock.systemUTC()), current.id().toString(), role.name(), actor.value()));
     return Result.success(changed);
   }
 
   @Override
-  public synchronized Result<MyUser, UserDirectoryError> revokeRole(Long id, AuthorizationRole role) {
+  public synchronized Result<MyUser, UserDirectoryError> revokeRole(Long id, AuthorizationRole role,
+                                                                   SubjectId actor) {
     Objects.requireNonNull(role, "role");
+    Objects.requireNonNull(actor, "actor");
     MyUser current = id == null ? null : byId.get(id);
     if (current == null) {
       return Result.failure(UserDirectoryError.UNKNOWN_USER);
@@ -275,7 +300,7 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     MyUser changed = new MyUser(current.id(), current.name(), next);
     replace(current, changed);
     audit(new RoleRevoked(
-        Instant.now(Clock.systemUTC()), current.id().toString(), role.name(), null));
+        Instant.now(Clock.systemUTC()), current.id().toString(), role.name(), actor.value()));
     return Result.success(changed);
   }
 
@@ -342,12 +367,17 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
         stored.user.equals(oldUser) ? new StoredUser(newUser, stored.passwordHash) : stored);
   }
 
+  /**
+   * Publishes {@code event}. A failing audit service never blocks the role administration, but
+   * the failure is logged (SL063, CWE-778): an event that never arrives must leave a trace.
+   */
   private static void audit(eu.jsentinel.jcustos.audit.AuditEvent event) {
-    JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
     try {
-      sink.publish(event);
-    } catch (RuntimeException ignored) {
-      // never block role admin because the audit sink failed
+      JCustosServiceResolver.securityAuditService().publish(event);
+    } catch (RuntimeException failure) {
+      // the type and the class only: the message of a sink may quote the event
+      HasLogger.staticLogger().warn("audit event {} could not be published ({}); the change "
+          + "itself was made", event.getClass().getSimpleName(), failure.getClass().getName());
     }
   }
 

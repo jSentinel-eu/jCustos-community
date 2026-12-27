@@ -118,15 +118,14 @@ class HttpDemoBackendClientUserPathTest {
   }
 
   @Test
-  @DisplayName("acceptance 5: a request URI that cannot be built is a BackendException, not an IllegalArgumentException")
-  void invalidUriIsBadRequest() {
-    HttpDemoBackendClient broken = new HttpDemoBackendClient(new BackendConfig(
-        "http://localhost:" + server.port() + "/a b", Duration.ofSeconds(2),
-        Duration.ofSeconds(5)));
-    BackendException refused = assertThrows(BackendException.class,
-        () -> broken.deleteUser(adminToken, "bob"));
-    assertEquals(BackendException.Kind.BadRequest, refused.kind());
-    assertEquals(HttpDemoBackendClient.INVALID_REQUEST_URI, refused.getMessage());
+  @DisplayName("acceptance 5: a base URL that is no valid URI is refused when the configuration is built (SL067)")
+  void invalidUriIsRefusedUpFront() {
+    // Since SL067 (00.87.00) BackendConfig parses the base URL, so a client whose request URIs
+    // cannot be built is never constructed; send(...) keeps its BackendException for the rest.
+    IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+        () -> new BackendConfig("http://localhost:" + server.port() + "/a b",
+            Duration.ofSeconds(2), Duration.ofSeconds(5)));
+    assertEquals("baseUrl is not a valid URI", refused.getMessage());
   }
 
   @Test

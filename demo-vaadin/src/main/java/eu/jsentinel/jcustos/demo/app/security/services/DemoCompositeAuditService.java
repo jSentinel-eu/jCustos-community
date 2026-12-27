@@ -52,6 +52,9 @@ import java.util.List;
  * Eclipse-Store) and schedule its {@code purgeOlderThan(...)}.
  *
  * <p>Registered via {@code META-INF/services/eu.jsentinel.jcustos.audit.JCustosAuditService}.
+ * The demo's bootstrap deliberately calls no {@code .audit(...)}, so this registration is the
+ * audit service in effect (SL068); a selection method there would displace it, which the DX
+ * bootstrap reports as {@code audit/registered-service-displaced} since 00.87.00.
  */
 public final class DemoCompositeAuditService implements JCustosAuditService {
 

@@ -40,8 +40,20 @@ public sealed interface LoginResult
             LoginResult.InvalidCredentials,
             LoginResult.Unavailable {
 
-  /** The backend accepted the credentials and issued {@code token}. */
+  /**
+   * The backend accepted the credentials and issued {@code token}.
+   * <p>
+   * {@link #toString()} masks the bearer token on purpose (SL072, CWE-532, the demo sibling
+   * of ER21): with it, anyone who can read a log line that formats this result could act as
+   * the user against the backend.
+   */
   record Authenticated(String token, RemoteUser user) implements LoginResult {
+
+    /** A fixed mask instead of the token, and the user. */
+    @Override
+    public String toString() {
+      return "Authenticated[token=***, user=" + user + "]";
+    }
   }
 
   /** The backend rejected the credentials (HTTP 401) or the input (HTTP 400): a verdict. */

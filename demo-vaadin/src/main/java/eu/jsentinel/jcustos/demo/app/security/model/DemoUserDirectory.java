@@ -17,8 +17,10 @@
 package eu.jsentinel.jcustos.demo.app.security.model;
 
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.demo.app.security.roles.AuthorizationRole;
+import eu.jsentinel.jcustos.logout.SubjectId;
 
 import java.util.Optional;
 import java.util.Set;
@@ -43,8 +45,35 @@ import java.util.stream.Stream;
  * change writes and audits nothing. New accounts get their id from
  * {@link #createUser}, one above every id the directory has issued, so an
  * id is never handed out twice.
+ * <p>
+ * <strong>Every change names who made it (SL063, CWE-778, CWE-223).</strong> The mutators take
+ * the {@link SubjectId} of the acting administrator, and the directory writes it into
+ * {@code UserCreated.createdBy}, {@code UserDeleted.deletedBy}, {@code RoleAssigned.assignedBy}
+ * and {@code RoleRevoked.revokedBy}; a {@code null} actor is refused with a
+ * {@link NullPointerException} before anything changes. A change without a person behind it
+ * names a fixed, recognisable system actor: {@link #SYSTEM_DEMO_SEED} for the demo accounts.
+ * Until 00.87.00 every one of these events carried {@code null}, so no privileged change could
+ * be attributed. The signatures without an actor remain for one transition period, are
+ * deprecated and record {@link #SYSTEM_UNATTRIBUTED} - never {@code null}.
  */
 public interface DemoUserDirectory {
+
+  /**
+   * The actor of the well-known demo accounts the directory creates itself.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  SubjectId SYSTEM_DEMO_SEED = SubjectId.of("system:demo-seed");
+
+  /**
+   * The actor the deprecated signatures without an actor record (SL063): the change is
+   * audited as made by no known person, visibly so, instead of with {@code null}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  SubjectId SYSTEM_UNATTRIBUTED = SubjectId.of("system:unattributed");
 
   /** @return user matching the credentials, or empty if unknown / wrong password */
   Optional<MyUser> findByCredentials(Credentials credentials);
@@ -68,26 +97,71 @@ public interface DemoUserDirectory {
    * above the highest id the directory has ever issued or registered,
    * including the ids of deleted accounts. Use this method for every new
    * account; the role administration does.
+   * <p>
+   * The password has to pass {@link DemoPasswordPreflight} (SL064, CWE-521): the input policy,
+   * the demo's block list of known-bad passwords and the minimum length - the same chain the
+   * first-administrator setup applies. A refused password creates nothing.
    *
-   * @return the created user, or {@link UserDirectoryError#USERNAME_TAKEN}
-   *     when the name is in use - the existing account stays as it is and
-   *     nothing is hashed, written or audited
+   * @param actor the administrator who creates the account (SL063); never {@code null}
+   * @return the created user; {@link UserDirectoryError#USERNAME_TAKEN} when the name is in
+   *     use - the existing account stays as it is; or
+   *     {@link UserDirectoryError#PASSWORD_REJECTED} when the password fails the preflight.
+   *     On a refusal nothing is hashed, written or audited
+   * @throws NullPointerException when {@code actor} is {@code null}; nothing changes
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  Result<MyUser, UserDirectoryError> createUser(String username, String plaintextPassword,
+                                                String name, Set<AuthorizationRole> roles,
+                                                SubjectId actor);
+
+  /**
+   * Creates an account without naming who creates it.
+   *
+   * @deprecated since 00.87.00 (SL063): the change is audited with
+   *     {@link #SYSTEM_UNATTRIBUTED} as actor; pass the acting administrator to
+   *     {@link #createUser(String, String, String, Set, SubjectId)}. Will be removed.
    * @since 00.85.00
    */
-  Result<MyUser, UserDirectoryError> createUser(String username, String plaintextPassword,
-                                                String name, Set<AuthorizationRole> roles);
+  @Deprecated(since = "00.87.00")
+  default Result<MyUser, UserDirectoryError> createUser(String username, String plaintextPassword,
+                                                        String name,
+                                                        Set<AuthorizationRole> roles) {
+    return createUser(username, plaintextPassword, name, roles, SYSTEM_UNATTRIBUTED);
+  }
 
   /**
    * Adds a user with a caller-chosen id and a plaintext password. Demo-only
    * — the password is hashed at storage time but never stored as plaintext.
-   * Prefer {@link #createUser(String, String, String, Set)}, which issues
+   * Prefer {@link #createUser(String, String, String, Set, SubjectId)}, which issues
    * the id.
+   * <p>
+   * <strong>No password policy is applied</strong> (SL064): this is the unchecked path for
+   * the explicitly insecure demo accounts and for tests. Production code paths use
+   * {@link #createUser(String, String, String, Set, SubjectId)}.
    *
+   * @param actor who adds the account (SL063): an administrator, or
+   *              {@link #SYSTEM_DEMO_SEED}; never {@code null}
    * @throws IllegalStateException when the user name or the id is in use
    *     (SB38-B); the existing account is never replaced and nothing is
    *     written
+   * @throws NullPointerException when {@code actor} is {@code null}; nothing is written
+   * @since 00.87.00
    */
-  void addUser(String username, String plaintextPassword, MyUser user);
+  @ExperimentalJCustosApi
+  void addUser(String username, String plaintextPassword, MyUser user, SubjectId actor);
+
+  /**
+   * Adds a user without naming who adds it.
+   *
+   * @deprecated since 00.87.00 (SL063): the change is audited with
+   *     {@link #SYSTEM_UNATTRIBUTED} as actor; use
+   *     {@link #addUser(String, String, MyUser, SubjectId)}. Will be removed.
+   */
+  @Deprecated(since = "00.87.00")
+  default void addUser(String username, String plaintextPassword, MyUser user) {
+    addUser(username, plaintextPassword, user, SYSTEM_UNATTRIBUTED);
+  }
 
   /**
    * Adds a user whose password is already hashed by the bootstrap service.
@@ -112,12 +186,28 @@ public interface DemoUserDirectory {
   /**
    * Removes the user with the given id.
    *
+   * @param actor the administrator who deletes the account (SL063); never {@code null}
    * @return the deleted user, {@link UserDirectoryError#UNKNOWN_USER}, or
    *     {@link UserDirectoryError#LAST_ADMINISTRATOR} for the last account
    *     with the {@code ADMIN} role (SB38-B)
+   * @throws NullPointerException when {@code actor} is {@code null}; nothing changes
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  Result<MyUser, UserDirectoryError> deleteUser(Long id, SubjectId actor);
+
+  /**
+   * Removes the user with the given id without naming who removes it.
+   *
+   * @deprecated since 00.87.00 (SL063): the change is audited with
+   *     {@link #SYSTEM_UNATTRIBUTED} as actor; use {@link #deleteUser(Long, SubjectId)}.
+   *     Will be removed.
    * @since 00.85.00 (returns {@code Result}; before, {@code void})
    */
-  Result<MyUser, UserDirectoryError> deleteUser(Long id);
+  @Deprecated(since = "00.87.00")
+  default Result<MyUser, UserDirectoryError> deleteUser(Long id) {
+    return deleteUser(id, SYSTEM_UNATTRIBUTED);
+  }
 
   /**
    * Removes any pre-populated administrator entries. Called by the
@@ -143,11 +233,28 @@ public interface DemoUserDirectory {
    * Default throws — directories that don't support role mutation should
    * leave this method untouched and reject the call at the boundary.
    *
+   * @param actor the administrator who grants the role (SL063); never {@code null}
    * @return the user after the change, or {@link UserDirectoryError#UNKNOWN_USER}
+   * @throws NullPointerException when {@code actor} is {@code null}; nothing changes
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default Result<MyUser, UserDirectoryError> assignRole(Long id, AuthorizationRole role,
+                                                        SubjectId actor) {
+    throw new UnsupportedOperationException("role assignment not supported");
+  }
+
+  /**
+   * Adds {@code role} without naming who grants it.
+   *
+   * @deprecated since 00.87.00 (SL063): the change is audited with
+   *     {@link #SYSTEM_UNATTRIBUTED} as actor; use
+   *     {@link #assignRole(Long, AuthorizationRole, SubjectId)}. Will be removed.
    * @since 00.85.00 (returns {@code Result}; before, {@code void})
    */
+  @Deprecated(since = "00.87.00")
   default Result<MyUser, UserDirectoryError> assignRole(Long id, AuthorizationRole role) {
-    throw new UnsupportedOperationException("role assignment not supported");
+    return assignRole(id, role, SYSTEM_UNATTRIBUTED);
   }
 
   /**
@@ -155,12 +262,29 @@ public interface DemoUserDirectory {
    * the user does not have leaves it unchanged. Implementations should
    * publish a {@code RoleRevoked} audit entry.
    *
+   * @param actor the administrator who revokes the role (SL063); never {@code null}
    * @return the user after the change, {@link UserDirectoryError#UNKNOWN_USER},
    *     or {@link UserDirectoryError#LAST_ADMINISTRATOR} when the last
    *     administrator would lose the {@code ADMIN} role (SB38-B)
+   * @throws NullPointerException when {@code actor} is {@code null}; nothing changes
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default Result<MyUser, UserDirectoryError> revokeRole(Long id, AuthorizationRole role,
+                                                        SubjectId actor) {
+    throw new UnsupportedOperationException("role revocation not supported");
+  }
+
+  /**
+   * Removes {@code role} without naming who revokes it.
+   *
+   * @deprecated since 00.87.00 (SL063): the change is audited with
+   *     {@link #SYSTEM_UNATTRIBUTED} as actor; use
+   *     {@link #revokeRole(Long, AuthorizationRole, SubjectId)}. Will be removed.
    * @since 00.85.00 (returns {@code Result}; before, {@code void})
    */
+  @Deprecated(since = "00.87.00")
   default Result<MyUser, UserDirectoryError> revokeRole(Long id, AuthorizationRole role) {
-    throw new UnsupportedOperationException("role revocation not supported");
+    return revokeRole(id, role, SYSTEM_UNATTRIBUTED);
   }
 }

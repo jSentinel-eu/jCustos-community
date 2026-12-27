@@ -31,6 +31,7 @@ import eu.jsentinel.jcustos.bootstrap.InMemoryBootstrapTokenStore;
 import eu.jsentinel.jcustos.bootstrap.InitialAdminBootstrapService;
 import eu.jsentinel.jcustos.bootstrap.MinimumLengthPasswordPolicy;
 import eu.jsentinel.jcustos.demo.app.security.model.ConfiguredHashingService;
+import eu.jsentinel.jcustos.demo.app.security.model.DemoPasswordPreflight;
 import eu.jsentinel.jcustos.demo.app.security.model.DemoUserDirectory;
 import eu.jsentinel.jcustos.demo.app.security.model.DemoUserDirectoryProvider;
 
@@ -110,7 +111,8 @@ public final class BootstrapWiring {
     InitialAdminBootstrapService service = new InitialAdminBootstrapService(
         state, tokenStore, adminStore,
         ConfiguredHashingService.INSTANCE,
-        new MinimumLengthPasswordPolicy(8),
+        // SL064: one minimum for the setup's preflight and the bootstrap service
+        new MinimumLengthPasswordPolicy(DemoPasswordPreflight.MINIMUM_LENGTH),
         // SL005: the lifetime comes from the same configuration as the start-up's
         config, java.time.Clock.systemUTC());
     return new BootstrapWiring(state, service);

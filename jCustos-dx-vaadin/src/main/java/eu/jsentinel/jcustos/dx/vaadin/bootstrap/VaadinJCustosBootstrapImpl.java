@@ -39,6 +39,7 @@ import eu.jsentinel.jcustos.dx.vaadin.routes.SessionManagementContext;
 import eu.jsentinel.jcustos.dx.vaadin.routes.SessionManagementRoute;
 import eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext;
 import eu.jsentinel.jcustos.logout.vaadin.VaadinLogoutService;
+import eu.jsentinel.jcustos.net.vaadin.SecurityHeaders;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
@@ -80,6 +81,15 @@ final class VaadinJCustosBootstrapImpl
    * @since 00.87.00
    */
   static final String CODE_ROUTE_HINT_NOT_CONSUMED = "vaadin/route-hint-not-consumed";
+
+  /**
+   * SL080: a security response header of jCustos-vaadin switched off by configuration
+   * ({@code jcustos.security-headers.*=off}); INFO in DEVELOPMENT, WARNING in
+   * COMMUNITY_DEFAULTS and PRODUCTION, ERROR in STRICT (decision SL080-D2).
+   *
+   * @since 00.87.00
+   */
+  static final String CODE_SECURITY_HEADERS_DISABLED = "vaadin/security-headers-disabled";
 
   private Class<?> subjectType;
   private String loginRoute;
@@ -435,6 +445,9 @@ final class VaadinJCustosBootstrapImpl
           warnings);
     }
 
+    // SL080 (CWE-1021, CWE-693): a security header switched off by configuration
+    reportDisabledSecurityHeaders(warnings);
+
     // SA12-2-D1: editions learn the mode here and may add findings or refuse the start
     applyBootstrapExtensions(warnings);
 
@@ -495,6 +508,39 @@ final class VaadinJCustosBootstrapImpl
               + "VaadinServiceInitListener."));
     }
     return Optional.of(new AdapterAssurance(store, VaadinAuthenticationAssurance::current));
+  }
+
+  /**
+   * SL080 (CWE-1021, CWE-693, decision SL080-D2): the security response headers the filter
+   * {@code jcustos-security-headers} of jCustos-vaadin does not send because the configuration
+   * switches them off ({@code jcustos.security-headers.<header>=off} or
+   * {@code jcustos.security-headers.frame-ancestors=off}). Until the review of SL080 only one WARN
+   * line per header and JVM recorded it, and the runtime report showed nothing. The
+   * configuration is the one {@link SecurityHeaders#applied()} answers - the
+   * initialiser runs, and a filter of {@code web.xml} is initialised, before the Vaadin servlet
+   * and therefore before a bootstrap in a {@code VaadinServiceInitListener}. Nothing is
+   * reported when neither has run.
+   * <ul>
+   *   <li>{@code vaadin/security-headers-disabled} - INFO in DEVELOPMENT, WARNING in
+   *   COMMUNITY_DEFAULTS and PRODUCTION, ERROR in STRICT.</li>
+   * </ul>
+   */
+  private void reportDisabledSecurityHeaders(List<JCustosBootstrapWarning> warnings) {
+    List<String> disabled = SecurityHeaders.applied()
+        .map(SecurityHeaders::disabled)
+        .orElse(List.of());
+    if (disabled.isEmpty()) {
+      return;
+    }
+    List<String> keys = disabled.stream().map(SecurityHeaders::propertyOf).toList();
+    GateClass.SECURE_DEFAULT_OFF.warningIn(state.mode(), CODE_SECURITY_HEADERS_DISABLED,
+        "Responses of this application are sent without " + disabled
+            + ": switched off by configuration " + keys + ".",
+        "Remove the value 'off'. An application framed on purpose sets "
+            + SecurityHeaders.FRAME_ANCESTORS_PROPERTY + " to 'self' or the framing origin; "
+            + "behind a proxy that sets its own frame headers, let the proxy replace the "
+            + "application's (docs/security/deployment/reverse-proxy.md).")
+        .ifPresent(warnings::add);
   }
 
   /**

@@ -29,6 +29,16 @@ Flow application. The end state is a working app with:
   `LoginAttemptPolicy` itself (JS-SEC-124)
 - an application-specific, `HttpOnly`, `Secure`, `SameSite=Lax` session
   cookie (`src/main/webapp/WEB-INF/web.xml`)
+- security response headers on every response (SL080, since 00.87.00):
+  jCustos-vaadin's `ServletContainerInitializer` registers the filter
+  `jcustos-security-headers` - `frame-ancestors 'none'`, `X-Frame-Options:
+  DENY`, `nosniff`, `no-referrer`; the container runs the initialiser
+  whatever `metadata-complete` says, so `web.xml` only must not leave the
+  jCustos-vaadin jar out through an `<absolute-ordering>`, and sets no
+  `jcustos.security-headers.*` parameter unless the application is meant to
+  be framed (the setting applies to the whole application, not to one view);
+  a header switched off with `off` is reported as
+  `vaadin/security-headers-disabled` (ERROR in STRICT)
 - a development server (`jetty:run`) that listens on the loopback
   interface only, unless `-Djcustos.demo.http.host=<address>` says
   otherwise (JS-SEC-137)

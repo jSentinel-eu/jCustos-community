@@ -5,9 +5,11 @@ import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.dependencies.core.net.MediaType;
 import com.vaadin.flow.server.VaadinSession;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
+import eu.jsentinel.jcustos.net.EndpointSecurity;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -15,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -29,10 +32,18 @@ import java.util.Set;
  * together: size it for the frontend as one client, or forward the browser's
  * address in {@code X-Forwarded-For} and let the backend trust exactly this
  * server (SKILL.md, "One backend client for all users", SB34).
+ *
+ * <p><strong>Transport (SL067, CWE-319, CWE-522).</strong> The login sends the password and
+ * every later call a bearer token, so a backend on another host must be reached over
+ * {@code https}. {@link #BASE_URL} is checked when the class is loaded, with the loopback rule
+ * of the library's own clients: {@code https} with a host, or {@code http} to
+ * {@code localhost}, {@code 127.0.0.0/8} or {@code [::1]}. Plain {@code http} to another host,
+ * user information, a query or a fragment stop the class from loading.
  */
 public final class RestBackendClient {
 
-  public static final String BASE_URL = "{{REST_BASE_URL}}";
+  /** Backend address; {@code https://} for a backend on another host (SL067). */
+  public static final String BASE_URL = requireSecureTransport("{{REST_BASE_URL}}");
   public static final String TOKEN_SESSION_KEY = "jcustos.token";
 
   /** Request timeout of the backend logout; a sign-out never waits longer for the backend. */
@@ -45,6 +56,30 @@ public final class RestBackendClient {
       .build();
 
   private RestBackendClient() {
+  }
+
+  /**
+   * SL067: {@code address} if it is {@code https} with a host or {@code http} to a loopback
+   * host, without user information, query or fragment; a refusal otherwise.
+   */
+  private static String requireSecureTransport(String address) {
+    URI uri;
+    try {
+      uri = new URI(address);
+    } catch (URISyntaxException invalid) {
+      throw new IllegalStateException("BASE_URL is not a valid URI");
+    }
+    String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+    String host = uri.getHost();
+    boolean plain = host != null && !host.isEmpty() && uri.getRawUserInfo() == null
+        && uri.getRawQuery() == null && uri.getRawFragment() == null;
+    boolean secure = "https".equals(scheme)
+        || ("http".equals(scheme) && EndpointSecurity.isLoopbackHost(host));
+    if (!plain || !secure) {
+      throw new IllegalStateException("BASE_URL must be https://host[:port] - plain http only "
+          + "for a loopback host - without user information, query or fragment");
+    }
+    return address;
   }
 
   /**

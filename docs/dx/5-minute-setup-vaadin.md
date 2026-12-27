@@ -1279,7 +1279,12 @@ without a capacity; a WARNING in PRODUCTION) and `audit/logging-sink-disabled`
 (`.audit(a -> a.logging())` while INFO is off for `eu.jsentinel.jcustos.audit` and no
 `.storeBacked(...)`; a WARNING in the other modes), and since 00.87.00 on
 `audit/volatile-only` (`.audit(a -> a.ringBuffer(n))` without `.logging()` or
-`.storeBacked(...)`; a WARNING in PRODUCTION) —
+`.storeBacked(...)`; a WARNING in PRODUCTION),
+`audit/registered-service-displaced` (`.audit(...)` installs another audit service
+than the one registered through `META-INF/services`; a WARNING in every other mode,
+SL068) and `vaadin/security-headers-disabled` (a security response header of
+jCustos-vaadin switched off with `jcustos.security-headers.<header>=off`; an INFO in
+DEVELOPMENT, a WARNING in the other modes, SL080) —
 clean those up before flipping the mode.
 
 Since 00.84.00 the session-management route also needs an access

@@ -10,6 +10,22 @@
   secure context) and SameSite=Lax (not sent with cross-site sub-requests).
 
   Vaadin registers its servlet itself; this descriptor only configures the session.
+
+  Security response headers (SL080; CWE-1021, CWE-693): jCustos-vaadin registers the
+  filter "jcustos-security-headers" through its ServletContainerInitializer
+  (META-INF/services). The container runs it whatever metadata-complete says; only a jar
+  left out by an <absolute-ordering> is skipped, so this descriptor declares none. Every
+  response carries Content-Security-Policy: frame-ancestors 'none', X-Frame-Options: DENY,
+  X-Content-Type-Options: nosniff and Referrer-Policy: no-referrer. The settings apply to
+  the whole application, not to a single view: an application that is meant to be framed
+  sets a context parameter, for instance
+    <context-param>
+      <param-name>jcustos.security-headers.frame-ancestors</param-name>
+      <param-value>'self'</param-value>
+    </context-param>
+  The value "off" switches a header off; it is logged as a warning and reported by the
+  bootstrap as vaadin/security-headers-disabled (an ERROR in STRICT). Strict-Transport-Security
+  belongs to the TLS-terminating proxy (docs/security/deployment/reverse-proxy.md).
 -->
 <web-app xmlns="https://jakarta.ee/xml/ns/jakartaee"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"

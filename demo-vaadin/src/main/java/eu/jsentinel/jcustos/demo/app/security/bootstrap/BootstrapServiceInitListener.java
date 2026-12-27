@@ -121,10 +121,14 @@ public class BootstrapServiceInitListener implements VaadinServiceInitListener, 
       // additive and not required for the demo to function.
       return;
     }
-    // V00.73: typed sub-builders. .audit(...) surfaces a logging sink
-    // and an in-memory ring buffer in JCustosDiagnostics; .credentials(...)
-    // exposes the V00.71 password-hashing pipeline that BootstrapWiring
-    // already uses internally so it shows up in JCustosRuntime.services().
+    // V00.73: typed sub-builders. .credentials(...) exposes the V00.71
+    // password-hashing pipeline that BootstrapWiring already uses internally
+    // so it shows up in JCustosRuntime.services().
+    // SL068 (CWE-778, CWE-684): no .audit(...) - the demo's audit service is
+    // DemoCompositeAuditService from META-INF/services (a store bounded to
+    // DemoCompositeAuditService.DEMO_CAPACITY events plus the logging sink), the
+    // pipeline AuditView describes. Until 00.87.00 .audit(a -> a.ringBuffer(256).logging())
+    // replaced it silently with a ring buffer of 256 events.
     JCustosRuntime runtime = VaadinSecurity.bootstrap()
         .use(VaadinJCustosStarter.developmentDefaults())
         .mode(mode)
@@ -136,7 +140,6 @@ public class BootstrapServiceInitListener implements VaadinServiceInitListener, 
         .denyByDefault(true)
         // JS-SEC-152: no stepUpRoute(...) - the demo uses no step-up policy and
         // has no step-up view; a configured route without a view fails closed.
-        .audit(a -> a.ringBuffer(256).logging())
         // JS-SEC-131 (CWE-613): the session inventory is registered for the
         // per-request revocation check, so Revoke in AdminSessionsView ends
         // the session on its next request.

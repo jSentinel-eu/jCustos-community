@@ -16,6 +16,18 @@
  */
 package eu.jsentinel.jcustos.demo.restclient.backend;
 
-/** Plain username/password for {@link DemoBackendClient#login(Credentials)}. */
+/**
+ * Plain username/password for {@link DemoBackendClient#login(Credentials)}.
+ * <p>
+ * {@link #toString()} masks the password on purpose (SL072, CWE-532, the demo sibling of
+ * SA27): the generated form would print it into every log line, exception message or string
+ * concatenation that formats the record. Keep the override in a copy of this class.
+ */
 public record Credentials(String username, String password) {
+
+  /** The user name and a fixed mask instead of the password. */
+  @Override
+  public String toString() {
+    return "Credentials[username=" + username + ", password=***]";
+  }
 }

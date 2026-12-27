@@ -213,7 +213,21 @@ fits the TLS-terminating proxy of this page; the bootstrap reports a credentiale
 refuses as `rest/credentialed-cors-origin-not-accepted`.
 `docs/security/csrf.md` describes what the guard does and does not cover.
 
-## 8. Checklist
+## 8. Security response headers
+
+jCustos-vaadin registers the filter `jcustos-security-headers` through its
+`ServletContainerInitializer` (SL080, since 00.87.00). An embedded Jetty that builds its
+`ServletContextHandler` by hand runs no initialiser from `META-INF/services`; add it there:
+
+```java
+context.addServletContainerInitializer(new SecurityHeadersInitializer());
+```
+
+`Strict-Transport-Security` is set by the TLS-terminating proxy; the application and the proxy do
+not both set `X-Frame-Options` or `Content-Security-Policy` with different values. Details and the
+configuration keys: [reverse-proxy.md](reverse-proxy.md), "Security response headers".
+
+## 9. Checklist
 
 - [ ] Connector bound to `127.0.0.1`; the port is not reachable from outside.
 - [ ] `Set-Cookie` on the public URL shows the application's own name, `Secure`, `HttpOnly`,
@@ -229,6 +243,9 @@ refuses as `rest/credentialed-cors-origin-not-accepted`.
 - [ ] Every `@ClientCallable` validates its arguments and calls only enforced services.
 - [ ] Cookie-based REST sessions: origin guard installed; a cross-origin `POST` is answered with
       `403`.
+- [ ] Vaadin UI: `curl -sI https://app.example/` shows `Content-Security-Policy: frame-ancestors
+      'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+      `Referrer-Policy: no-referrer` and `Strict-Transport-Security`, each exactly once.
 
 ## Related
 

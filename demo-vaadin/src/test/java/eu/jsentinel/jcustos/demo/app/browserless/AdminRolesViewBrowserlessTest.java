@@ -136,6 +136,8 @@ class AdminRolesViewBrowserlessTest extends BrowserlessTest {
         "RoleAssigned must carry the mutated user's id");
     assertEquals(AuthorizationRole.NERD.name(), event.role(),
         "RoleAssigned must carry the granted role");
+    // SL063: the signed-in administrator, not null
+    assertEquals("1", event.assignedBy(), "RoleAssigned must name the administrator");
   }
 
   private static int rowOf(GridTester<Grid<MyUser>, MyUser> grid, Long id) {

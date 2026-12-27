@@ -10,10 +10,13 @@ import eu.jsentinel.jcustos.credential.propagation.BearerToken;
 import eu.jsentinel.jcustos.credential.propagation.HeaderValue;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.net.EndpointSecurity;
 import eu.jsentinel.jcustos.propagation.proxy.PropagatingProxy;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -22,9 +25,11 @@ import java.time.Duration;
 import java.time.format.DateTimeParseException;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Thin HTTP client wrapping the {@code jcustos-rest} backend. Used
@@ -43,6 +48,15 @@ import java.util.Set;
  * {@value #BACKEND_URL_ENV}, then {@link #BASE_URL}. The request timeout of
  * the login call can be set through {@value #REQUEST_TIMEOUT_PROPERTY}
  * (an ISO-8601 duration such as {@code PT10S}).
+ *
+ * <p><strong>Transport (SL067, CWE-319, CWE-522).</strong> The login sends the password and
+ * every later call a bearer token, so a backend on another host must be reached over
+ * {@code https}. {@link #backendBaseUri()} checks the address on every call with the loopback
+ * rule of the library's own clients ({@link EndpointSecurity#isLoopbackHost(String)}):
+ * {@code https} with a host, or {@code http} to {@code localhost}, {@code 127.0.0.0/8} or
+ * {@code [::1]}. Plain {@code http} to another host is refused unless
+ * {@value #ALLOW_INSECURE_HTTP_PROPERTY}{@code =true} admits it, which is logged as a warning
+ * once per JVM. User information, a query or a fragment are always refused.
  *
  * <p><strong>Shared backend counter.</strong> Every user of this frontend
  * reaches the backend from the address of the Vaadin server, so the
@@ -71,6 +85,19 @@ public final class RestBackendClient {
    * @since 00.84.30
    */
   public static final String BACKEND_URL_ENV = "JCUSTOS_DEMO_BACKEND_URL";
+
+  /**
+   * System property that admits plain {@code http} to a backend on another host (SL067).
+   * Never set it where the network between this server and the backend is not trusted.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String ALLOW_INSECURE_HTTP_PROPERTY =
+      "jcustos.demo.backend.allow-insecure-http";
+
+  /** SL067: the plain-http exception is announced once per JVM. */
+  private static final AtomicBoolean INSECURE_HTTP_WARNED = new AtomicBoolean();
 
   /**
    * System property with the request timeout of the login call, as an ISO-8601
@@ -177,9 +204,13 @@ public final class RestBackendClient {
 
   /**
    * The backend address in effect: {@value #BACKEND_URL_PROPERTY}, then
-   * {@value #BACKEND_URL_ENV}, then {@link #BASE_URL}. Read on every call.
+   * {@value #BACKEND_URL_ENV}, then {@link #BASE_URL}. Read and checked on every call (SL067,
+   * see the class comment).
    *
    * @return the backend's base URI, without a trailing slash; paths are appended to it
+   * @throws IllegalStateException when the address would send credentials in plain text to
+   *                               another host, or is no plain {@code scheme://host} URL; the
+   *                               message never repeats the whole address
    * @since 00.84.30
    */
   public static URI backendBaseUri() {
@@ -194,7 +225,50 @@ public final class RestBackendClient {
     while (trimmed.endsWith("/")) {
       trimmed = trimmed.substring(0, trimmed.length() - 1);
     }
-    return URI.create(trimmed);
+    return requireSecureTransport(trimmed, Boolean.getBoolean(ALLOW_INSECURE_HTTP_PROPERTY));
+  }
+
+  /**
+   * SL067: the parsed backend address, or a refusal when it would send credentials in plain
+   * text to another host or is no plain {@code scheme://host[:port][/path]} URL.
+   */
+  private static URI requireSecureTransport(String address, boolean allowInsecureHttp) {
+    URI uri;
+    try {
+      uri = new URI(address);
+    } catch (URISyntaxException invalid) {
+      throw new IllegalStateException(BACKEND_URL_PROPERTY + " is not a valid URI");
+    }
+    String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+    String host = uri.getHost();
+    if (!"http".equals(scheme) && !"https".equals(scheme)) {
+      throw new IllegalStateException(BACKEND_URL_PROPERTY + " must use https:// (got scheme '"
+          + scheme + "')");
+    }
+    if (host == null || host.isEmpty() || uri.getRawUserInfo() != null
+        || uri.getRawQuery() != null || uri.getRawFragment() != null) {
+      throw new IllegalStateException(BACKEND_URL_PROPERTY
+          + " must be scheme://host[:port][/path], without user information, query or fragment");
+    }
+    if ("https".equals(scheme) || EndpointSecurity.isLoopbackHost(host)) {
+      return uri;
+    }
+    if (!allowInsecureHttp) {
+      throw new IllegalStateException(BACKEND_URL_PROPERTY + " must use https:// for the remote "
+          + "host " + host + "; plain http is accepted for a loopback host only, or with -D"
+          + ALLOW_INSECURE_HTTP_PROPERTY + "=true");
+    }
+    if (INSECURE_HTTP_WARNED.compareAndSet(false, true)) {
+      HasLogger.staticLogger().warn("INSECURE BACKEND TRANSPORT: {}=true sends passwords and "
+          + "bearer tokens in plain text to http://{}. Use https:// for a backend on another "
+          + "host.", ALLOW_INSECURE_HTTP_PROPERTY, host);
+    }
+    return uri;
+  }
+
+  /** Whether the plain-http exception has been announced; for the tests of this package. */
+  static boolean insecureHttpWarned() {
+    return INSECURE_HTTP_WARNED.get();
   }
 
   private static Duration requestTimeout() {

@@ -70,7 +70,46 @@ class RestBackendClientLoginTest extends BrowserlessTest {
     backend.close();
     tokens.clear();
     System.clearProperty(RestBackendClient.BACKEND_URL_PROPERTY);
+    System.clearProperty(RestBackendClient.ALLOW_INSECURE_HTTP_PROPERTY);
     JCustosServiceResolver.resetAll();
+  }
+
+  @ParameterizedTest(name = "SL067 refused: {0}")
+  @ValueSource(strings = {
+      "http://backend.example.invalid:8081",
+      "ftp://backend.example.invalid",
+      "https://user:pw@backend.example.invalid",
+      "https://backend.example.invalid/?x=1",
+      "https://backend.example.invalid/#f",
+      "http://localhost.example.invalid:8081"
+  })
+  void insecureOrMalformedBackendAddressIsRefused(String address) {
+    System.setProperty(RestBackendClient.BACKEND_URL_PROPERTY, address);
+    IllegalStateException refused =
+        assertThrows(IllegalStateException.class, RestBackendClient::backendBaseUri);
+    assertFalse(refused.getMessage().contains("pw@"), refused.getMessage());
+    assertThrows(IllegalStateException.class, () -> RestBackendClient.login("alice", "secret"));
+    assertEquals(0, backend.loginCalls(), "no request leaves for a refused address");
+  }
+
+  @Test
+  @DisplayName("SL067: https and loopback http are accepted")
+  void secureAndLoopbackAddressesAreAccepted() {
+    for (String address : new String[] {"https://backend.example.invalid",
+        "http://localhost:8081", "http://127.0.0.1:8081", "http://[::1]:8081"}) {
+      System.setProperty(RestBackendClient.BACKEND_URL_PROPERTY, address);
+      assertEquals(URI.create(address), RestBackendClient.backendBaseUri(), address);
+    }
+  }
+
+  @Test
+  @DisplayName("SL067: the explicit exception admits a remote http address and warns")
+  void explicitExceptionAdmitsRemoteHttp() {
+    System.setProperty(RestBackendClient.BACKEND_URL_PROPERTY, "http://backend.example.invalid:8081");
+    System.setProperty(RestBackendClient.ALLOW_INSECURE_HTTP_PROPERTY, "true");
+    assertEquals(URI.create("http://backend.example.invalid:8081"),
+        RestBackendClient.backendBaseUri());
+    assertTrue(RestBackendClient.insecureHttpWarned(), "the exception is announced");
   }
 
   @Test

@@ -194,6 +194,12 @@ public enum FindingCode {
    * ring buffer, which any client can flush, is its only record.
    */
   AUDIT_VOLATILE_ONLY("audit/volatile-only", GateClass.PRODUCTION_RISK),
+  /**
+   * SL068 (00.87.00): {@code .audit(...)} composes or passes an audit service of another type
+   * than the one registered through {@code META-INF/services}, which is displaced silently
+   * otherwise.
+   */
+  AUDIT_REGISTERED_SERVICE_DISPLACED("audit/registered-service-displaced", GateClass.UNSAFE),
 
   // ---- sessions ------------------------------------------------------------------------------
 

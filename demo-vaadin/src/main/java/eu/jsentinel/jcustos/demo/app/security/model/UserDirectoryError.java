@@ -40,5 +40,14 @@ public enum UserDirectoryError {
    * lock itself out, and the first-administrator setup would be required
    * again.
    */
-  LAST_ADMINISTRATOR
+  LAST_ADMINISTRATOR,
+
+  /**
+   * The password of a new account failed {@link DemoPasswordPreflight} (SL064, CWE-521): the
+   * input policy, the block list of known-bad passwords or the minimum length. Nothing is
+   * hashed or written.
+   *
+   * @since 00.87.00
+   */
+  PASSWORD_REJECTED
 }

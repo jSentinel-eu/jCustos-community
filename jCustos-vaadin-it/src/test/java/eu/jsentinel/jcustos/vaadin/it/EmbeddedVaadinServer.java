@@ -30,6 +30,7 @@ import com.vaadin.flow.server.startup.ErrorNavigationTargetInitializer;
 import com.vaadin.flow.server.startup.LookupServletContainerInitializer;
 import com.vaadin.flow.server.startup.RouteRegistryInitializer;
 import com.vaadin.flow.server.startup.VaadinAppShellInitializer;
+import jakarta.servlet.ServletContainerInitializer;
 import jakarta.servlet.ServletException;
 import org.eclipse.jetty.ee11.servlet.ServletContextHandler;
 import org.eclipse.jetty.ee11.servlet.ServletHolder;
@@ -39,6 +40,7 @@ import org.eclipse.jetty.server.ServerConnector;
 
 import java.net.URI;
 import java.util.List;
+import java.util.ServiceLoader;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
@@ -60,6 +62,9 @@ import java.util.function.Consumer;
 final class EmbeddedVaadinServer implements AutoCloseable {
 
   static final String LOOPBACK = "127.0.0.1";
+
+  /** The package prefix of the initialisers of jCustos (SL080). */
+  private static final String JCUSTOS_PACKAGE = "eu.jsentinel.jcustos.";
 
   /** The sessions the running service created, in creation order. */
   static final List<VaadinSession> SESSIONS = new CopyOnWriteArrayList<>();
@@ -106,6 +111,14 @@ final class EmbeddedVaadinServer implements AutoCloseable {
     context.addServletContainerInitializer(new ErrorNavigationTargetInitializer(),
         RouteNotFoundError.class, InternalServerError.class);
     context.addServletContainerInitializer(new VaadinAppShellInitializer(), shell);
+    // SL080: the initialisers of jCustos as a deployed application gets them, through
+    // META-INF/services/jakarta.servlet.ServletContainerInitializer of their jars - this
+    // ServletContextHandler scans no jars itself, so the services file is read here
+    ServiceLoader.load(ServletContainerInitializer.class,
+            EmbeddedVaadinServer.class.getClassLoader()).stream()
+        .filter(provider -> provider.type().getName().startsWith(JCUSTOS_PACKAGE))
+        .map(ServiceLoader.Provider::get)
+        .forEach(context::addServletContainerInitializer);
     JakartaWebSocketServletContainerInitializer.configure(context, null);
     context.addEventListener(new JSR356WebsocketInitializer());
 

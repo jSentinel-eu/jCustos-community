@@ -77,6 +77,17 @@ class HttpDemoBackendClientTest {
   }
 
   @Test
+  @DisplayName("SL072: the login result of a real backend does not print the bearer token")
+  void loginResultMasksToken() {
+    LoginResult result = client.login(new Credentials("admin", "admin"), "127.0.0.1");
+    LoginResult.Authenticated ok = assertInstanceOf(LoginResult.Authenticated.class, result);
+    assertTrue(ok.token().length() > 8, "the backend issued a token");
+    String text = String.valueOf(result);
+    assertFalse(text.contains(ok.token()), text);
+    assertTrue(text.contains("token=***"), text);
+  }
+
+  @Test
   @DisplayName("login with wrong password returns InvalidCredentials")
   void loginInvalid() {
     LoginResult result = client.login(new Credentials("admin", "wrong"));

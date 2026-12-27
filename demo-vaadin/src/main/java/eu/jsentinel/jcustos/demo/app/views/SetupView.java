@@ -16,20 +16,11 @@
  */
 package eu.jsentinel.jcustos.demo.app.views;
 
-import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bootstrap.CreateInitialAdminCommand;
 import eu.jsentinel.jcustos.bootstrap.InitialAdminCreationResult;
 import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
-import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordChecker;
-import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordResult;
-import eu.jsentinel.jcustos.credential.compromised.LocalBlocklistCompromisedPasswordChecker;
-import eu.jsentinel.jcustos.credential.input.ContextAwarePasswordValidator;
-import eu.jsentinel.jcustos.credential.input.PasswordContext;
-import eu.jsentinel.jcustos.credential.input.PasswordInputPolicy;
-import eu.jsentinel.jcustos.credential.input.PasswordInputValidationResult;
-import eu.jsentinel.jcustos.credential.input.PasswordInputViolation;
-import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.demo.app.security.bootstrap.BootstrapWiring;
+import eu.jsentinel.jcustos.demo.app.security.model.DemoPasswordPreflight;
 import com.vaadin.flow.component.Composite;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.button.Button;
@@ -47,8 +38,7 @@ import com.vaadin.flow.router.BeforeEnterObserver;
 import com.vaadin.flow.router.Route;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 
-import java.util.List;
-import java.util.Set;
+import java.util.Optional;
 
 /**
  * Initial administrator setup view.
@@ -62,20 +52,6 @@ import java.util.Set;
 public class SetupView extends Composite<Div> implements BeforeEnterObserver {
 
   public static final String NAV = "setup";
-
-  private static final ContextAwarePasswordValidator INPUT_VALIDATOR =
-      new ContextAwarePasswordValidator();
-  private static final PasswordInputPolicy INPUT_POLICY =
-      PasswordInputPolicy.asvsLevel1();
-  private static final CompromisedPasswordChecker COMPROMISED_CHECKER =
-      new LocalBlocklistCompromisedPasswordChecker(List.of(
-          "password", "password1", "password123",
-          "qwerty", "qwerty123", "letmein",
-          "admin", "admin123", "administrator",
-          "welcome", "welcome1",
-          "12345678", "123456789", "abc12345",
-          "iloveyou", "monkey", "dragon",
-          "hunter2", "trustno1"));
 
   private final PasswordField tokenField = new PasswordField("Bootstrap token");
   private final TextField usernameField = new TextField("Admin username");
@@ -140,22 +116,14 @@ public class SetupView extends Composite<Div> implements BeforeEnterObserver {
     // followed by a local compromised-password blocklist check. The
     // framework's bootstrap policy still runs after this — the demo
     // simply gives the operator faster, more specific feedback before
-    // the bootstrap token is consumed.
-    PasswordContext context = PasswordContext.fromEmail(
-        username, emailField.getValue(), TenantId.DEFAULT, Set.of());
-    PasswordInputValidationResult inputResult = INPUT_VALIDATOR.validate(
-        SecretValue.ofString(password), INPUT_POLICY, context);
-    if (inputResult instanceof PasswordInputValidationResult.Rejected(
-        PasswordInputViolation violation
-    )) {
-      error("Password rejected: " + humanise(violation.name()));
-      return;
-    }
-    CompromisedPasswordResult cpResult = COMPROMISED_CHECKER.check(
-        SecretValue.ofString(password));
-    if (cpResult instanceof CompromisedPasswordResult.Pwned) {
-      // Generic message — CWE-209 — never name the dictionary.
-      error("Password rejected: this password is on a known-bad list. Choose another.");
+    // the bootstrap token is consumed. SL064: the same building block checks
+    // every account the role administration creates.
+    Optional<String> refusal = DemoPasswordPreflight.check(
+            username, emailField.getValue(), displayNameField.getValue(), password)
+        .fold(accepted -> Optional.empty(), rejection -> Optional.of(rejection.message()));
+    if (refusal.isPresent()) {
+      // the block list is never named (CWE-209)
+      error(refusal.get());
       return;
     }
 
@@ -193,10 +161,6 @@ public class SetupView extends Composite<Div> implements BeforeEnterObserver {
 
   private static String blankToNull(String value) {
     return value == null || value.isBlank() ? null : value;
-  }
-
-  private static String humanise(String violation) {
-    return violation.toLowerCase().replace('_', ' ');
   }
 
   private static void success(String message) {
