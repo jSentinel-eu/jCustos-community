@@ -23,6 +23,12 @@ class EclipseStoreApiKeyStoreContractTest
     extends EclipseStoreContractTestBase
     implements ApiKeyStoreContract {
 
+  /** Closes the storage and opens it again at the same directory: a real restart (SL199). */
+  @Override
+  public ApiKeyStore reopen(ApiKeyStore store) {
+    return restart(EclipseStoreJCustosStorage::apiKeyStore);
+  }
+
   @Override
   public ApiKeyStore newStore() {
     return storage.apiKeyStore();

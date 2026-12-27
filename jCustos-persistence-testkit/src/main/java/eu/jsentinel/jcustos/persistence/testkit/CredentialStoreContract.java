@@ -82,6 +82,12 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * raise the chance of catching one; a store whose writes overlap only in a
  * rare window may still pass.</p>
  *
+ * <p>Restart (SL199, since 00.87.00): {@code sl199CompromiseSurvivesARestart} restarts the
+ * store with {@link #reopen(CredentialStore)}: a {@code COMPROMISED} status and its
+ * {@link CredentialRecord#compromisedSince()} are still there. A durable store overrides
+ * {@code reopen}, a store that lives as long as its process {@link #processScoped()}; a binding
+ * that does neither fails it (see {@link StoreRestart}).</p>
+ *
  * @since 00.84.00
  */
 @ExperimentalJCustosApi
@@ -457,5 +463,52 @@ public interface CredentialStoreContract {
           store.replaceSecretIfUnchanged(judged, "encoded-alice-new-" + i, T1));
       assertOneWinner(store, outcomes, "replaceSecretIfUnchanged", round);
     }
+  }
+
+  // ── SL199: restart (the SB90 pattern) ─────────────────────────────────
+
+  /**
+   * The store after a restart, for the restart tests of SL199 (since 00.87.00); see
+   * {@link StoreRestart}. A durable store closes {@code store} and returns a new instance over
+   * the same storage; a store that lives as long as its process overrides
+   * {@link #processScoped()} instead. A binding that does neither fails the restart tests with
+   * {@link StoreRestart#UNDECLARED}.
+   *
+   * @param store the store the test wrote to
+   * @return the restarted store
+   * @since 00.87.00
+   */
+  default CredentialStore reopen(CredentialStore store) {
+    return store;
+  }
+
+  /**
+   * @return {@code true} for a store that lives as long as its process, whose restart tests then
+   *     read from the same instance; {@code false} (the default) for a durable store
+   * @since 00.87.00
+   */
+  default boolean processScoped() {
+    return false;
+  }
+
+  @Test
+  @DisplayName("SL199: a compromised status and its compromisedSince survive a restart")
+  default void sl199CompromiseSurvivesARestart() {
+    CredentialStore store = newStore(row("alice", CredentialStatus.ACTIVE),
+        row("bob", CredentialStatus.ACTIVE));
+    store.updateStatusIfCurrent("alice", CredentialStatus.ACTIVE, CredentialStatus.COMPROMISED,
+        T1);
+    assertEquals(CredentialStatus.COMPROMISED,
+        store.findByUsername("alice").orElseThrow().status());
+
+    CredentialStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    CredentialRecord alice = restarted.findByUsername("alice").orElseThrow();
+    assertEquals(CredentialStatus.COMPROMISED, alice.status(),
+        "the compromised status was lost in the restart");
+    if (implementsRotationProof()) {
+      assertEquals(T1, alice.compromisedSince(), "compromisedSince was lost in the restart");
+    }
+    assertEquals(CredentialStatus.ACTIVE, restarted.findByUsername("bob").orElseThrow().status());
   }
 }

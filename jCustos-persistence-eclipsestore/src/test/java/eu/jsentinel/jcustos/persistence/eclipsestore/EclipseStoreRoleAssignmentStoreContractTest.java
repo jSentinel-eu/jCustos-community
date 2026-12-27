@@ -23,6 +23,12 @@ class EclipseStoreRoleAssignmentStoreContractTest
     extends EclipseStoreContractTestBase
     implements RoleAssignmentStoreContract {
 
+  /** Closes the storage and opens it again at the same directory: a real restart (SL199). */
+  @Override
+  public RoleAssignmentStore reopen(RoleAssignmentStore store) {
+    return restart(EclipseStoreJCustosStorage::roleAssignmentStore);
+  }
+
   @Override
   public RoleAssignmentStore newStore() {
     return storage.roleAssignmentStore();

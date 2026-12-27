@@ -138,11 +138,16 @@ final class EclipseStoreResetTokenStore implements ResetTokenStore {
    * <p>Atomic: under the write lock - the lock of {@link #replaceOpenTokens} - the link is
    * claimed and the account's other open links are marked {@link ResetTokenStatus#EXPIRED}, in
    * one transaction.</p>
+   *
+   * <p>SL196, decision SL196-D1: the claim only closes links; the new password is set by the
+   * caller after it has returned. Should the transaction fail, the closure is kept in this
+   * process and stored with the next successful write, as a claim of the single-use store is:
+   * the caller sees the failure, and the link stays used.</p>
    */
   @Override
   public Optional<ResetTokenClaim> consumeRetiringOpenTokens(String selector) {
     Objects.requireNonNull(selector, "selector");
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       SingleUsePurposeTable table = table();
       Instant now = storage.now();
       if (!(transition(table, selector, ResetTokenStatus.ISSUED, ResetTokenStatus.CONSUMED, now)
@@ -164,7 +169,7 @@ final class EclipseStoreResetTokenStore implements ResetTokenStore {
   @Override
   public int retireOpenTokens(String username) {
     Objects.requireNonNull(username, "username");
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       SingleUsePurposeTable table = table();
       return retire(table, openOf(table, TokenOwner.of(username)), storage.now());
     });
@@ -312,7 +317,7 @@ final class EclipseStoreResetTokenStore implements ResetTokenStore {
     SingleUsePurposeTable table = existingTable();
     if (table == null) {
       table = new SingleUsePurposeTable(ResetLink.class.getName());
-      table.attach(storage::markChanged);
+      table.attach(storage.journal());
       storage.tables().singleUseTokens.put(PURPOSE.name(), table);
     }
     return table;

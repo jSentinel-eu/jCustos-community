@@ -20,6 +20,12 @@ import eu.jsentinel.jcustos.authentication.ApiKeyStore;
 import eu.jsentinel.jcustos.authentication.InMemoryApiKeyStore;
 
 class InMemoryApiKeyStoreContractTest implements ApiKeyStoreContract {
+
+  /** The store under test lives as long as its process; its restart tests read it again (SL199). */
+  @Override
+  public boolean processScoped() {
+    return true;
+  }
   @Override
   public ApiKeyStore newStore() {
     return new InMemoryApiKeyStore();

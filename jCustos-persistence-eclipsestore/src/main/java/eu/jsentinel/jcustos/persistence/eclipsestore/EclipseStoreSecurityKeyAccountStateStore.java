@@ -50,6 +50,9 @@ final class EclipseStoreSecurityKeyAccountStateStore implements SecurityKeyAccou
   /** Diagnostic namespace of the capacity code. */
   static final String CAPACITY_NAMESPACE = "persistence/security-key-account-state-store";
 
+  /** Identity under which the index is preserved for a failed write (SL196). */
+  private static final Object INDEX_PRESERVATION = new Object();
+
   private final EclipseStoreJCustosStorage storage;
 
   EclipseStoreSecurityKeyAccountStateStore(EclipseStoreJCustosStorage storage) {
@@ -93,6 +96,15 @@ final class EclipseStoreSecurityKeyAccountStateStore implements SecurityKeyAccou
     root.securityKeyAccountsByHandle = index;
   }
 
+  /**
+   * SL196: should the running write operation fail, the index is rebuilt from the restored
+   * table. Called before the table changes, so that the rebuild runs after its restoration.
+   */
+  private void preserveIndex() {
+    EclipseStoreJCustosRoot root = storage.root();
+    storage.preserve(INDEX_PRESERVATION, () -> () -> rebuildIndex(root));
+  }
+
   @Override
   public Result<SecurityKeyAccountState, SecurityKeyStoreRefusal> createIfAbsent(
       SecurityKeyAccountState initial) {
@@ -104,6 +116,7 @@ final class EclipseStoreSecurityKeyAccountStateStore implements SecurityKeyAccou
     UserHandleKey handle = handle(initial.rpId(), initial.userHandle());
     StoredSecurityKeyAccountState stored = StoredSecurityKeyAccountState.of(initial);
     return storage.write(() -> {
+      preserveIndex(); // SL196: rebuilt after a failed write was taken back
       StoredSecurityKeyAccountState existing = table().get(account);
       if (existing != null) {
         return Result.success(existing.toState());
@@ -151,6 +164,7 @@ final class EclipseStoreSecurityKeyAccountStateStore implements SecurityKeyAccou
         account(expected.tenant(), expected.subject(), expected.rpId());
     StoredSecurityKeyAccountState successor = StoredSecurityKeyAccountState.of(updated);
     return storage.write(() -> {
+      preserveIndex(); // SL196: rebuilt after a failed write was taken back
       StoredSecurityKeyAccountState stored = table().get(account);
       if (stored == null) {
         return Result.failure(new SecurityKeyStoreRefusal.NotFound());
@@ -170,7 +184,7 @@ final class EclipseStoreSecurityKeyAccountStateStore implements SecurityKeyAccou
   @Override
   public boolean remove(TenantId tenant, SubjectId subject, String rpId) {
     SecurityKeyAccountKey account = account(tenant, subject, rpId);
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       StoredSecurityKeyAccountState removed = table().remove(account);
       if (removed == null) {
         return false;

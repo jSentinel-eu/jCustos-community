@@ -24,12 +24,31 @@ import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.LongStream;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * Contract every {@link JCustosVersionStore} implementation must
  * satisfy.
+ *
+ * <p>Concurrency case covered (SL200, since 00.87.00): {@value #CONCURRENT_CALLS}
+ * concurrent increments of one key return the distinct versions 1 to
+ * {@value #CONCURRENT_CALLS} and leave the last as current
+ * ({@code concurrentIncrementsAreDistinct}). A store that reads the version,
+ * adds one and writes it back without a lock hands two sessions the same
+ * version, so a credential change that should invalidate one of them does
+ * not.</p>
+ *
+ * <p>Restart (SL199, since 00.87.00): {@code sl199VersionDoesNotFallBackOnARestart} restarts the
+ * store with {@link #reopen(JCustosVersionStore)}: the version of a subject is the one before
+ * the restart, and the next increment continues from it. A durable store overrides
+ * {@code reopen}, a store that lives as long as its process {@link #processScoped()}; a binding
+ * that does neither fails it (see {@link StoreRestart}).</p>
  */
 @DisplayName("JCustosVersionStore — contract")
 public interface JCustosVersionStoreContract {
@@ -139,5 +158,72 @@ public interface JCustosVersionStoreContract {
     assertThrows(NullPointerException.class, () -> store.current(null));
     assertThrows(NullPointerException.class, () -> store.increment(null));
     assertThrows(NullPointerException.class, () -> store.reset(null));
+  }
+
+  /**
+   * Number of concurrent increments of the SL200 race.
+   *
+   * @since 00.87.00
+   */
+  int CONCURRENT_CALLS = 16;
+
+  @Test
+  @DisplayName("SL200: concurrent increments of one key return distinct versions and count every call")
+  default void concurrentIncrementsAreDistinct() throws Exception {
+    JCustosVersionStore store = newStore();
+    JCustosVersionKey key = key(ALICE);
+    List<JCustosVersion> versions = ContractRace.run(CONCURRENT_CALLS,
+        i -> () -> store.increment(key));
+
+    assertEquals(LongStream.rangeClosed(1, CONCURRENT_CALLS)
+            .mapToObj(JCustosVersion::new)
+            .collect(Collectors.toSet()),
+        Set.copyOf(versions), "two increments returned the same version: " + versions);
+    assertEquals(new JCustosVersion(CONCURRENT_CALLS), store.current(key),
+        "an increment was lost");
+  }
+
+  // ── SL199: restart (the SB90 pattern) ─────────────────────────────────
+
+  /**
+   * The store after a restart, for the restart tests of SL199 (since 00.87.00); see
+   * {@link StoreRestart}. A durable store closes {@code store} and returns a new instance over
+   * the same storage; a store that lives as long as its process overrides
+   * {@link #processScoped()} instead. A binding that does neither fails the restart tests with
+   * {@link StoreRestart#UNDECLARED}.
+   *
+   * @param store the store the test wrote to
+   * @return the restarted store
+   * @since 00.87.00
+   */
+  default JCustosVersionStore reopen(JCustosVersionStore store) {
+    return store;
+  }
+
+  /**
+   * @return {@code true} for a store that lives as long as its process, whose restart tests then
+   *     read from the same instance; {@code false} (the default) for a durable store
+   * @since 00.87.00
+   */
+  default boolean processScoped() {
+    return false;
+  }
+
+  @Test
+  @DisplayName("SL199: the version does not fall back on a restart")
+  default void sl199VersionDoesNotFallBackOnARestart() {
+    JCustosVersionStore store = newStore();
+    store.increment(key(ALICE));
+    store.increment(key(ALICE));
+    store.increment(key(ALICE));
+    store.increment(key(BOB));
+    store.reset(key(BOB));
+
+    JCustosVersionStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    assertEquals(new JCustosVersion(3), restarted.current(key(ALICE)),
+        "the version fell back in the restart");
+    assertEquals(new JCustosVersion(4), restarted.increment(key(ALICE)));
+    assertEquals(JCustosVersion.INITIAL, restarted.current(key(BOB)), "a reset came undone");
   }
 }

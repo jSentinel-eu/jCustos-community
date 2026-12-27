@@ -23,6 +23,12 @@ class EclipseStoreJCustosVersionStoreContractTest
     extends EclipseStoreContractTestBase
     implements JCustosVersionStoreContract {
 
+  /** Closes the storage and opens it again at the same directory: a real restart (SL199). */
+  @Override
+  public JCustosVersionStore reopen(JCustosVersionStore store) {
+    return restart(EclipseStoreJCustosStorage::securityVersionStore);
+  }
+
   @Override
   public JCustosVersionStore newStore() {
     return storage.securityVersionStore();

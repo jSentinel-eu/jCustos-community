@@ -67,6 +67,18 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
+    <!--
+      SL196 (00.87.00): the interim token of the REST second factor over the Eclipse-Store
+      single-use store whose commits fail - CommitFailingStorages from the test jar, a real
+      manager behind a JDK proxy. Test scope only.
+    -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-persistence-eclipsestore</artifactId>
+      <version>${project.version}</version>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
     <!-- SB61: end-to-end test of token propagation behind the real REST filters. -->
     <dependency>
       <groupId>eu.jsentinel</groupId>

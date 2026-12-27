@@ -27,7 +27,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Consumer;
 
 /**
  * The records of one {@link eu.jsentinel.jcustos.credential.token.single.TokenPurpose} in the
@@ -52,7 +51,9 @@ import java.util.function.Consumer;
  * </ul>
  *
  * <p>Not thread-safe: readers hold the storage's read lock, writers its write lock. The table
- * does not write either; it reports what changed to the sink handed to {@link #attach}.</p>
+ * does not write either; it reports what changed to the {@link WriteJournal} handed to
+ * {@link #attach}. Should a write operation fail, the storage restores the records and the
+ * table rebuilds its working state from them (SL196).</p>
  */
 final class SingleUsePurposeTable {
 
@@ -67,6 +68,7 @@ final class SingleUsePurposeTable {
   private final StoredTable<String, SingleUseTokenRecord<?>> records = new StoredTable<>();
 
   // ── working state: not persisted, rebuilt by attach ────────────────
+  private transient WriteJournal journal;
   private transient Map<TokenOwner, LinkedHashSet<String>> byOwner;
   private transient int closedCount;
   private transient Instant earliestExpiry;
@@ -83,10 +85,17 @@ final class SingleUsePurposeTable {
    * Builds the working state. Called once per opened storage, and for a table created in this
    * process before it is used.
    *
-   * @param changedSink receives every object that has to be stored
+   * @param journal receives every object that has to be stored and the previous state of
+   *                every object about to change
    */
-  void attach(Consumer<Object> changedSink) {
-    records.attach(changedSink, null);
+  void attach(WriteJournal journal) {
+    this.journal = journal;
+    records.attach(journal, null);
+    rebuildWorkingState();
+  }
+
+  /** Rebuilds the owner index, the closed count and the earliest expiry from the records. */
+  private void rebuildWorkingState() {
     byOwner = new HashMap<>();
     closedCount = 0;
     earliestExpiry = Instant.MAX;
@@ -159,6 +168,18 @@ final class SingleUsePurposeTable {
   // ── writes ─────────────────────────────────────────────────────────
 
   /**
+   * Preserves the working state before the records change (SL196): should the write operation
+   * fail, it is rebuilt after the records were restored - the preservation comes first, so the
+   * rebuild runs last.
+   */
+  private void preserveWorkingState() {
+    journal.preserve(this, () -> () -> {
+      records.attach(journal, null);
+      rebuildWorkingState();
+    });
+  }
+
+  /**
    * Stores a record under a lookup key that is not stored yet.
    *
    * @throws IllegalStateException when the lookup key is already stored; nothing is changed
@@ -168,6 +189,7 @@ final class SingleUsePurposeTable {
       throw new IllegalStateException("lookup key already stored for purpose "
           + record.purpose().name());
     }
+    preserveWorkingState();
     records.put(record.lookupKey(), record);
     index(record);
     if (record.state() != SingleUseState.OPEN) {
@@ -181,6 +203,7 @@ final class SingleUsePurposeTable {
    * the record's slot only.
    */
   void replace(SingleUseTokenRecord<?> current, SingleUseTokenRecord<?> next) {
+    preserveWorkingState();
     records.put(next.lookupKey(), next);
     boolean wasOpen = current.state() == SingleUseState.OPEN;
     boolean isOpen = next.state() == SingleUseState.OPEN;
@@ -196,6 +219,7 @@ final class SingleUsePurposeTable {
    * expiry stays a valid lower bound.
    */
   void removeAll(List<? extends SingleUseTokenRecord<?>> closed) {
+    preserveWorkingState();
     for (SingleUseTokenRecord<?> record : closed) {
       SingleUseTokenRecord<?> removed = records.remove(record.lookupKey());
       if (removed != null) {
@@ -222,6 +246,7 @@ final class SingleUsePurposeTable {
    * @return the number of records removed
    */
   int purge(Instant now, boolean alsoClosed) {
+    preserveWorkingState();
     scans++;
     Instant[] nextExpiry = {Instant.MAX};
     int removed = records.removeIf((lookupKey, record) -> {

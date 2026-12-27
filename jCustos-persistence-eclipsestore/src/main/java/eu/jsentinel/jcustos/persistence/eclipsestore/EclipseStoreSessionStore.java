@@ -96,14 +96,27 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
     return System.identityHashCode(storage);
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>SL196: should the storage fail to write, an active record - a new session or a refresh
+   * of one - is taken back, so the session does not exist in this process either; a record that
+   * is no longer active - a revocation or an expiry - keeps its effect in this process and is
+   * written with the next successful write.
+   */
   @Override
   public void save(SessionRecord session) {
     requireNonNull(session, "session must not be null");
-    storage.update(() -> {
+    Runnable store = () -> {
       StoredTable<SessionId, SessionRecord> sessions = storage.tables().sessions;
       makeRoomFor(sessions, session.sessionId());
       sessions.put(session.sessionId(), session);
-    });
+    };
+    if (session.status() == SessionStatus.ACTIVE) {
+      storage.update(store);
+    } else {
+      storage.updateRestriction(store);
+    }
   }
 
   /**
@@ -171,7 +184,7 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
   @Override
   public boolean delete(SessionId sessionId) {
     requireNonNull(sessionId, "sessionId must not be null");
-    return storage.write(() -> storage.tables().sessions.remove(sessionId) != null);
+    return storage.writeRestriction(() -> storage.tables().sessions.remove(sessionId) != null);
   }
 
   @Override

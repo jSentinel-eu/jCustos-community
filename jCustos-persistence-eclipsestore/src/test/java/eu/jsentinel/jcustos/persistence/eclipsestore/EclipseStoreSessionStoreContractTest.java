@@ -25,6 +25,12 @@ class EclipseStoreSessionStoreContractTest
     extends EclipseStoreContractTestBase
     implements SessionStoreContract {
 
+  /** Closes the storage and opens it again at the same directory: a real restart (SL199). */
+  @Override
+  public SessionStore reopen(SessionStore store) {
+    return restart(EclipseStoreJCustosStorage::sessionStore);
+  }
+
   @Override
   public SessionStore newStore() {
     return storage.sessionStore();

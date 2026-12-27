@@ -42,6 +42,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
  */
 class SixColumnCredentialStoreContractTest implements CredentialStoreContract {
 
+  /** The store under test lives as long as its process; its restart tests read it again (SL199). */
+  @Override
+  public boolean processScoped() {
+    return true;
+  }
+
   @Override
   public CredentialStore newStore(CredentialRecord... rows) {
     SixColumnStore store = new SixColumnStore();

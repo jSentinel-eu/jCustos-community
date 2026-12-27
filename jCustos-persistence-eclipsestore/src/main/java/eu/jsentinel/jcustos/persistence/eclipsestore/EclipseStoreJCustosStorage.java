@@ -121,6 +121,34 @@ import static java.util.Objects.requireNonNull;
  * converted when the storage is opened; the releases before 00.85.00
  * cannot read them afterwards.</p>
  *
+ * <h2>A write the storage cannot store (SL196, CWE-460, since 00.87.00)</h2>
+ * <p>When the transaction of a mutation fails - a full or read-only volume, an I/O error, a
+ * storage directory changed from outside, a manager that was shut down - the exception reaches
+ * the caller, and what memory holds afterwards depends on what the mutation does (decision
+ * SL196-D1):</p>
+ * <ul>
+ *   <li>A mutation that grants, or that both grants and takes away - a role assignment, a new
+ *       or refreshed session, a new API key or token, the issue of a single-use token, a
+ *       rotation, a registration, an operator unlock of login attempts - is taken back: the
+ *       stores answer with the state before it, and no later write of another store makes it
+ *       durable. Until 00.87.00 it stayed in force in memory and was stored by whichever write
+ *       succeeded next.</li>
+ *   <li>A mutation that only takes access away - a failed login, a rate-limit event or block,
+ *       a revocation, a deletion, a security-version bump, the removal of expired entries, the
+ *       claim of a single-use token or reset link - keeps restricting in this process and is
+ *       stored with the next successful write, as before. Taking it back would lift a lockout
+ *       or a revocation, or reopen a burnt token, exactly while the storage cannot write. A
+ *       claim only closes the token; what it grants, the caller grants after the claim has
+ *       returned, and a failed claim grants nothing. A restart before that write loses the
+ *       mutation: the caller was told that it failed.</li>
+ *   <li>Kept as well, as they cannot lift a lockout or grant anything: the successful login
+ *       and the abandoned attempt of the login-attempt store, its operator overview, and an
+ *       audit append - often the evidence of a restriction that is kept.</li>
+ * </ul>
+ * <p>A taken-back mutation is logged at ERROR level with {@code persistence/write-rolled-back}.
+ * The order in which a rate-limit key was last used is working state and follows the insertion
+ * order again after a mutation of its table was taken back, as after a restart.</p>
+ *
  * <h2>Bounds</h2>
  * <p>The stores whose keys arrive with requests — sessions, remember-me
  * tokens and their rotation trail, password-reset and email-verification
@@ -202,6 +230,12 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   static final String STORAGE_DIVERGED_CODE = "persistence/storage-diverged";
 
   /**
+   * Stable code of the log line that reports a write operation whose transaction failed and
+   * whose change was therefore taken back in memory (SL196).
+   */
+  static final String WRITE_ROLLED_BACK_CODE = "persistence/write-rolled-back";
+
+  /**
    * Stable code of the log line that reports rate-limit buckets of a storage written before
    * 00.85.00 moved to the layout of chunks when the storage was opened (SB85).
    */
@@ -242,8 +276,32 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   private final EmbeddedStorageManager manager;
   private final EclipseStoreJCustosRoot root;
   private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
-  /** Objects changed by the running write operation; guarded by the write lock. */
+  /**
+   * Objects changed and not stored yet; guarded by the write lock. Normally those of the running
+   * write operation; after a failed commit of a restriction also those it kept (SL196).
+   */
   private final Set<Object> changed = Collections.newSetFromMap(new IdentityHashMap<>());
+  /** Objects the running write operation reported first; dropped from {@link #changed} on roll-back. */
+  private final Set<Object> reportedByOperation =
+      Collections.newSetFromMap(new IdentityHashMap<>());
+  /** Objects the running write operation preserved; guarded by the write lock (SL196). */
+  private final Set<Object> preserved = Collections.newSetFromMap(new IdentityHashMap<>());
+  /** Restore actions of the running write operation, in the order they were preserved. */
+  private final List<Runnable> restores = new ArrayList<>();
+  /** Depth of the running write operation; a nested one is part of the outermost. */
+  private int writeDepth;
+  /** The journal the stored structures and the adapters report to (SL196). */
+  private final WriteJournal journal = new WriteJournal() {
+    @Override
+    public void changed(Object object) {
+      markChanged(object);
+    }
+
+    @Override
+    public void preserve(Object object, Supplier<Runnable> snapshot) {
+      EclipseStoreJCustosStorage.this.preserve(object, snapshot);
+    }
+  };
   private final int maxEntries;
   private final Clock clock;
   /** Directory locks released by {@link #close()} after the shutdown (SB58). */
@@ -521,53 +579,53 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   }
 
   private void attach(Tables tables) {
-    tables.auditEnvelopes.attach(this::markChanged);
-    tables.sessions.attach(this::markChanged, null);
-    tables.loginAttempts.attach(this::markChanged, null);
-    tables.roleAssignments.attach(this::markChanged, null);
-    tables.bootstrapStates.attach(this::markChanged, null);
-    tables.rememberMeTokens.attach(this::markChanged, RememberMeTokenRecord::expiresAt);
-    tables.rememberMeRotated.attach(this::markChanged, trail -> trail.record().expiresAt());
+    tables.auditEnvelopes.attach(journal);
+    tables.sessions.attach(journal, null);
+    tables.loginAttempts.attach(journal, null);
+    tables.roleAssignments.attach(journal, null);
+    tables.bootstrapStates.attach(journal, null);
+    tables.rememberMeTokens.attach(journal, RememberMeTokenRecord::expiresAt);
+    tables.rememberMeRotated.attach(journal, trail -> trail.record().expiresAt());
     if (tables.rememberMeInvalidBefore == null) { // a storage written before the table existed
       tables.rememberMeInvalidBefore = new StoredTable<>();
       markChanged(tables);
     }
-    tables.rememberMeInvalidBefore.attach(this::markChanged, null);
-    tables.passwordResetTokens.attach(this::markChanged,
+    tables.rememberMeInvalidBefore.attach(journal, null);
+    tables.passwordResetTokens.attach(journal,
         record -> record.isConsumed() ? Instant.MIN : record.expiresAt());
-    tables.emailVerificationTokens.attach(this::markChanged,
+    tables.emailVerificationTokens.attach(journal,
         record -> record.isConsumed() ? Instant.MIN : record.expiresAt());
-    tables.apiKeys.attach(this::markChanged, null);
-    tables.refreshTokens.attach(this::markChanged, RefreshTokenRecord::expiresAt);
-    tables.refreshTokenInvalidBefore.attach(this::markChanged, null);
-    tables.rateLimitBuckets.attach(this::markChanged, RateLimitBucket::deadAt);
-    tables.securityVersions.attach(this::markChanged, null);
+    tables.apiKeys.attach(journal, null);
+    tables.refreshTokens.attach(journal, RefreshTokenRecord::expiresAt);
+    tables.refreshTokenInvalidBefore.attach(journal, null);
+    tables.rateLimitBuckets.attach(journal, RateLimitBucket::deadAt);
+    tables.securityVersions.attach(journal, null);
     // ER07-B.3: null in a storage written before 00.86.00 and in a fresh root, until
     // createSingleUseTables() creates them
     if (tables.singleUseTokens != null) {
-      tables.singleUseTokens.attach(this::markChanged, null);
+      tables.singleUseTokens.attach(journal, null);
       for (SingleUsePurposeTable purposeTable : tables.singleUseTokens.values()) {
-        purposeTable.attach(this::markChanged);
+        purposeTable.attach(journal);
       }
     }
     if (tables.resetStatusBeforeReset != null) {
-      tables.resetStatusBeforeReset.attach(this::markChanged, null);
+      tables.resetStatusBeforeReset.attach(journal, null);
     }
     // T2: null until createTotpTable() creates it
     if (tables.totpCredentials != null) {
-      tables.totpCredentials.attach(this::markChanged, null);
+      tables.totpCredentials.attach(journal, null);
     }
     // S7: null until the accessor of the store creates them; the indexes are working state
     if (tables.webAuthnCredentials != null) {
-      tables.webAuthnCredentials.attach(this::markChanged, null);
+      tables.webAuthnCredentials.attach(journal, null);
       EclipseStoreWebAuthnCredentialStore.rebuildIndex(root);
     }
     if (tables.securityKeyAccountStates != null) {
-      tables.securityKeyAccountStates.attach(this::markChanged, null);
+      tables.securityKeyAccountStates.attach(journal, null);
       EclipseStoreSecurityKeyAccountStateStore.rebuildIndex(root);
     }
     if (tables.authenticationAssurances != null) {
-      tables.authenticationAssurances.attach(this::markChanged, null);
+      tables.authenticationAssurances.attach(journal, null);
     }
   }
 
@@ -588,13 +646,23 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
     }
     update(() -> {
       if (!present.get()) {
+        preserveTableFields();
         StoredTable<?, ?> table = new StoredTable<>();
-        table.attach(this::markChanged, null);
+        table.attach(journal, null);
         install.accept(table);
         markChanged(root.tables); // a new field value: the tables object itself is written again
         afterwards.run();
       }
     });
+  }
+
+  /**
+   * SL196: preserves the fields of {@link Tables} that hold the tables created on first use,
+   * before one of them is set, so that a failed write leaves the field as it was.
+   */
+  private void preserveTableFields() {
+    Tables tables = root.tables;
+    preserve(tables, tables::fieldRestorer);
   }
 
   /** S7: creates {@code Tables.webAuthnCredentials} and its per-account index when missing. */
@@ -639,9 +707,10 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
     }
     update(() -> {
       if (tables.totpCredentials == null) {
+        preserveTableFields();
         StoredTable<EclipseStoreJCustosRoot.TotpAccountKey, StoredTotpCredential> credentials =
             new StoredTable<>();
-        credentials.attach(this::markChanged, null);
+        credentials.attach(journal, null);
         tables.totpCredentials = credentials;
         markChanged(tables); // a new field value: the tables object itself is written again
       }
@@ -684,15 +753,16 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
       return;
     }
     update(() -> {
+      preserveTableFields();
       if (tables.resetStatusBeforeReset == null) {
         StoredTable<String, CredentialStatus> statuses = new StoredTable<>();
-        statuses.attach(this::markChanged, null);
+        statuses.attach(journal, null);
         tables.resetStatusBeforeReset = statuses;
         markChanged(tables); // a new field value: the tables object itself is written again
       }
       if (tables.singleUseTokens == null) {
         StoredTable<String, SingleUsePurposeTable> purposes = new StoredTable<>();
-        purposes.attach(this::markChanged, null);
+        purposes.attach(journal, null);
         tables.singleUseTokens = purposes;
         markChanged(tables);
       }
@@ -729,6 +799,12 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   }
 
   private void setEarlierTokensPending(TokenPurpose purpose, boolean pending) {
+    boolean before = earlierTokensPending(purpose);
+    preserve(purpose, () -> () -> setPendingFlag(purpose, before)); // SL196
+    setPendingFlag(purpose, pending);
+  }
+
+  private void setPendingFlag(TokenPurpose purpose, boolean pending) {
     if (TokenPurpose.PASSWORD_RESET_SUBJECT.equals(purpose)) {
       passwordResetTokensPending = pending;
     } else if (TokenPurpose.EMAIL_VERIFICATION.equals(purpose)) {
@@ -833,7 +909,7 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
       } else {
         if (table == null) {
           table = new SingleUsePurposeTable(recordType.getName());
-          table.attach(this::markChanged);
+          table.attach(journal);
           purposes.put(purpose.name(), table);
         }
         table.insert(converted);
@@ -1037,26 +1113,21 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * Runs {@code operation} under the write lock and stores what it changed in one
    * transaction (JS-SEC-125). What the operation changed before it threw is stored as well,
    * so that memory and disk do not part.
+   *
+   * <p>SL196 (CWE-460): should that transaction fail, the change is taken back before the
+   * failure reaches the caller - every object the operation preserved is restored, and what it
+   * reported is no longer noted for storing - so memory holds the state before the operation
+   * again, and no later write of another store makes the failed change durable. Use this for
+   * every operation that grants, or that both grants and takes away: a role assignment, a new
+   * session, key or token, the issue of a single-use token, a rotation. An operation that only
+   * takes access away - the claim of a single-use token included - uses
+   * {@link #writeRestriction(Supplier)} instead.
+   *
+   * <p>A write operation started inside another is part of it: it is stored, or taken back,
+   * with the outermost one.
    */
   <R> R write(Supplier<R> operation) {
-    lock.writeLock().lock();
-    try {
-      R result;
-      try {
-        result = operation.get();
-      } catch (RuntimeException | Error failure) {
-        try {
-          storeChanged();
-        } catch (RuntimeException storeFailure) {
-          failure.addSuppressed(storeFailure);
-        }
-        throw failure;
-      }
-      storeChanged();
-      return result;
-    } finally {
-      lock.writeLock().unlock();
-    }
+    return write(operation, false);
   }
 
   /** {@link #write(Supplier)} for an operation without a result. */
@@ -1068,33 +1139,112 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   }
 
   /**
+   * Runs an operation that only takes access away - counts a failed login, records a
+   * rate-limit event or block, revokes or deletes, bumps a security version, drops what has
+   * expired, claims (closes) a single-use token - or that grants nothing, such as an audit
+   * append, under the write lock and stores what it changed in one transaction, like
+   * {@link #write(Supplier)}. Should the transaction fail, the change is not taken back
+   * (SL196, decision SL196-D1): it keeps restricting in this process, and its objects stay
+   * noted, so that the next successful transaction stores them. Taking it back would lift a
+   * lockout, a block or a revocation, or reopen a burnt token, exactly while the storage cannot
+   * write - a full volume would then hand an attacker unlimited password or second-factor
+   * guesses.
+   */
+  <R> R writeRestriction(Supplier<R> operation) {
+    return write(operation, true);
+  }
+
+  /** {@link #writeRestriction(Supplier)} for an operation without a result. */
+  void updateRestriction(Runnable operation) {
+    writeRestriction(() -> {
+      operation.run();
+      return null;
+    });
+  }
+
+  private <R> R write(Supplier<R> operation, boolean restriction) {
+    lock.writeLock().lock();
+    try {
+      if (writeDepth > 0) {
+        return operation.get(); // part of the running operation, stored or taken back with it
+      }
+      writeDepth = 1;
+      try {
+        R result;
+        try {
+          result = operation.get();
+        } catch (RuntimeException | Error failure) {
+          try {
+            storeChanged(restriction);
+          } catch (RuntimeException | Error storeFailure) {
+            failure.addSuppressed(storeFailure);
+          }
+          throw failure;
+        }
+        storeChanged(restriction);
+        return result;
+      } finally {
+        writeDepth = 0;
+        reportedByOperation.clear();
+        preserved.clear();
+        restores.clear();
+      }
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  /**
    * Reports an object the running write operation changed in place. The tables report their
    * own segments and slots; an adapter reports a value it mutated instead of replacing —
    * Eclipse Store does not write an object again just because its container is stored (R002).
    */
   void markChanged(Object object) {
-    changed.add(object);
+    if (changed.add(object) && writeDepth > 0) {
+      reportedByOperation.add(object);
+    }
   }
 
   /**
-   * Caller holds the write lock. A failed store keeps the objects for the next attempt.
+   * SL196: preserves the state {@code object} has before the running write operation changes
+   * it in place, so that a failed transaction can restore it. Call it before the change; see
+   * {@link WriteJournal#preserve}. Outside a write operation nothing is preserved.
+   *
+   * @param object   the object about to change; identity decides whether it was preserved
+   * @param snapshot takes the snapshot and returns the action that restores it
+   */
+  void preserve(Object object, Supplier<Runnable> snapshot) {
+    if (writeDepth > 0 && preserved.add(object)) {
+      restores.add(snapshot.get());
+    }
+  }
+
+  /** @return the journal the stored structures created by an adapter are attached to */
+  WriteJournal journal() {
+    return journal;
+  }
+
+  /**
+   * Caller holds the write lock. Stores the noted objects in one transaction. Should it fail,
+   * a {@code restriction} keeps its change and its objects stay noted for the next attempt;
+   * any other operation is taken back ({@link #rollBack}).
    *
    * <p>SB58: a write the storage channel refuses because its files changed underneath it is
    * reported at ERROR level with {@value #STORAGE_DIVERGED_CODE}. The directory lock keeps a
    * second jCustos process out; what remains is a tool that wrote to the directory around the
    * lock, and once that happened every later write of this process fails as well.
    */
-  private void storeChanged() {
+  private void storeChanged(boolean restriction) {
     if (changed.isEmpty()) {
       return;
     }
-    Storer storer = manager.createStorer();
-    for (Object object : changed) {
-      storer.store(object);
-    }
     try {
+      Storer storer = manager.createStorer();
+      for (Object object : changed) {
+        storer.store(object);
+      }
       storer.commit();
-    } catch (RuntimeException commitFailure) {
+    } catch (RuntimeException | Error commitFailure) {
       if (causedByForeignWrite(commitFailure)) {
         logger().error("{}: the security store could not write - its files changed underneath it."
             + " Most likely another process wrote to the storage directory; this process holds"
@@ -1102,9 +1252,35 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
             + " on a directory that only it uses: {}", STORAGE_DIVERGED_CODE,
             commitFailure.toString());
       }
+      if (!restriction) {
+        rollBack(commitFailure);
+      }
       throw commitFailure;
     }
     changed.clear();
+  }
+
+  /**
+   * SL196 (CWE-460): takes back the running write operation after its transaction failed. The
+   * preserved objects are restored in the reverse order of their preservation - the stored
+   * structures preserve their working state first, so it is rebuilt after the stored objects
+   * are back - and the objects the operation reported first are no longer noted, so the next
+   * successful transaction does not store them. What earlier restrictions kept stays noted. A
+   * failure of a restore is attached to the commit failure as suppressed; the caller has to see
+   * the storage failure.
+   */
+  private void rollBack(Throwable commitFailure) {
+    for (int i = restores.size() - 1; i >= 0; i--) {
+      try {
+        restores.get(i).run();
+      } catch (RuntimeException | Error restoreFailure) {
+        commitFailure.addSuppressed(restoreFailure);
+      }
+    }
+    changed.removeAll(reportedByOperation);
+    logger().error("{}: the security store could not store a write operation; its change was"
+        + " taken back, the store holds the state before it: {}", WRITE_ROLLED_BACK_CODE,
+        commitFailure.toString());
   }
 
   /** @return whether a write failed because the storage files changed underneath it */

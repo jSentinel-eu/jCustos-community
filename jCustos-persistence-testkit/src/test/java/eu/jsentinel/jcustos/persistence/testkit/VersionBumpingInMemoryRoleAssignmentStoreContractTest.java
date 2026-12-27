@@ -26,6 +26,12 @@ import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
  * of the in-memory store it wraps.
  */
 class VersionBumpingInMemoryRoleAssignmentStoreContractTest implements RoleAssignmentStoreContract {
+
+  /** The store under test lives as long as its process; its restart tests read it again (SL199). */
+  @Override
+  public boolean processScoped() {
+    return true;
+  }
   @Override
   public RoleAssignmentStore newStore() {
     return new VersionBumpingRoleAssignmentStore(new InMemoryRoleAssignmentStore(),

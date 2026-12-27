@@ -1433,6 +1433,40 @@ deploy.
 | Event-bus guide | Section 5 states the exact spelling and the order "reload, then bind". |
 | Tests | `ProducerKeyBindingTest` (+3, real two-producer PKCS12 store): `Vaadin-Client` and `no-such-alias` are refused, the message names the key id and the lower-case rule; an empty binding under `vaadin-client` makes `mayVerify` false for every producer, and a real consume pipeline answers a `vaadin-client` envelope with `KeyNotAuthorizedForProducer` while `rest-primary` stays `Valid`. |
 
+### The token contracts race revocation against rotation and guarded saves (SL198)
+
+| Area | Change |
+|---|---|
+| `RefreshTokenStoreContract` (`jCustos-persistence-testkit`, CWE-362, CWE-613) | New `revocationAndRotationDoNotInterleave`: 200 rounds of `rotate` racing the marking `deleteBySubject(tenant, subject, now)`; neither the old record nor the successor may survive. Up to 00.86.00 only `RememberMeTokenStoreContract` had this race, so a refresh-token store that checks the old record and then writes the successor passed while a sign-out everywhere could leave the successor alive. New `revocationAndGuardedSaveDoNotInterleave` in both token contracts: 200 rounds of `saveUnlessInvalidated` of a record created a millisecond before the mark, racing the marking `deleteBySubject`; the record must not be stored. The class Javadoc names the concurrency cases covered. |
+| Tests | `TokenStoreContractsCatchTwoStepRevocationTest` (new): a refresh-token and a remember-me store whose atomic operations check, pause and then write pass every sequential test of those operations and fail the new races. |
+
+### The role, version and audit contracts check concurrent writes (SL200)
+
+| Area | Change |
+|---|---|
+| `RoleAssignmentStoreContract` (`jCustos-persistence-testkit`, CWE-362) | New `revocationSurvivesConcurrentAssignment`: in 50 rounds `revokeRole(ADMIN)` races `assignRole(VIEWER)` on one key; the result is exactly `{VIEWER}`. New `concurrentAssignmentsAreAllKept`: 16 concurrent `assignRole` calls of different roles all report `true` and are all kept. Up to 00.86.00 a store that reads the role set, changes the copy and writes it back passed, and could bring a revoked `ADMIN` back. |
+| `JCustosVersionStoreContract` | New `concurrentIncrementsAreDistinct`: 16 concurrent `increment` calls return the versions 1 to 16 and leave 16 as current. A read-add-write store hands two sessions the same version, so a credential change meant to invalidate one of them does not. |
+| `AuditEventStoreContract` | New `concurrentAppendsAreAllKept`: 16 concurrent appends get distinct ids and the query returns all 16. |
+| Tests | `ConcurrencyContractsCatchReadModifyWriteStoresTest` (new): three read-modify-write stores without a lock pass the sequential tests of their contract and fail the new races. |
+
+### The older store contracts restart the store (SL199, decision SL199-D1)
+
+| Area | Change |
+|---|---|
+| Nine contracts (`jCustos-persistence-testkit`, CWE-693, CWE-636), new hooks, experimental | `LoginAttemptStoreContract`, `RateLimitStoreContract`, `RefreshTokenStoreContract`, `RememberMeTokenStoreContract`, `SessionStoreContract`, `RoleAssignmentStoreContract`, `ApiKeyStoreContract`, `CredentialStoreContract` and `JCustosVersionStoreContract` take the SB90 pattern: `reopen(store)` (default: the store itself) and `processScoped()` (default `false`). Each restart test reads through `StoreRestart.requireRestarted` and fails with the SB90 message when a binding declares neither. Up to 00.86.00 these contracts had no restart test, so a store meant to be durable that kept lockouts, blocks, invalid-before marks, revocations or versions only in process memory passed them all, although the SPIs promise that this state survives a restart. |
+| New restart tests | An account and an address lockout are still in force and end on time, an operator unlock stays in force (`LoginAttempt`); a full window still refuses and a block still holds (`RateLimit`); the invalid-before mark still refuses an older record, deleted tokens stay deleted and a rotation stays spent (`RefreshToken`, `RememberMe` with its trail); a revoked session, role or key stays revoked (`Session`, `RoleAssignment`, `ApiKey`); a `COMPROMISED` status keeps its `compromisedSince` (`Credential`); the version does not fall back (`JCustosVersion`). |
+| Shared backend | `sl199SecondNodeIsASharedBackend` in `LoginAttemptStoreContract` and `RateLimitStoreContract` is aborted with "not a shared backend" while `secondNodeStore(store)` returns the store itself, and otherwise checks that node B sees what node A recorded. The JS-SEC-166 two-node tests still run against one instance (SL199-D1, option a), so their atomicity check within a JVM is kept. |
+| Bindings | The Eclipse-Store bindings override `reopen`: they close the storage and open it again at the same directory (`EclipseStoreContractTestBase.restart`). The in-memory and test bindings of the testkit return `true` from `processScoped()`. The module-internal `EclipseStore*RestartTest` classes stay as additional coverage. |
+| Tests | `RestartContractsCatchVolatileStateTest` (new) with `ForgetfulRestartBackend`: a real in-memory store behind a JDK proxy whose logged calls are played into a fresh store on `reopen`, except the calls whose effect a faulty store would cache. With nothing forgotten the restart tests pass; with the lockout, unlock, block, mark, revocation, compromise or increment forgotten they fail; a binding without a hook fails with `StoreRestart.UNDECLARED`; the shared-backend tests are aborted for one instance. |
+
+### A write the Eclipse-Store security store cannot store is taken back, unless it only restricts (SL196, decision SL196-D1)
+
+| Area | Change |
+|---|---|
+| `EclipseStoreJCustosStorage` (`jCustos-persistence-eclipsestore`, CWE-460), behaviour change | When the transaction of a mutation fails - full or read-only volume, I/O error, a storage directory changed from outside (SB58), a manager that was shut down - a mutation that grants, or that both grants and takes away, is taken back before the exception reaches the caller: a role assignment, a new or refreshed session, a new API key, refresh or remember-me token, the issue of a single-use token or reset link, a rotation, a registration, an operator unlock of login attempts (`reset`, `resetAccount`). The stores answer with the state before it, and its objects are no longer noted, so no later write of another store makes it durable. Up to 00.86.00 every failed mutation stayed in force in memory ("A failed store keeps the objects for the next attempt") and was stored by whichever write succeeded next - an `assignRole(ADMIN)` reported as failed took effect at once and became durable with the next anonymous rate-limit event. A mutation that only takes access away - a failed login, a rate-limit event or block, a revocation, a deletion, a security-version bump, the removal of expired entries, the claim of a single-use token or reset link - keeps restricting in this process and is stored with the next successful write, as before (decision SL196-D1, option c): taking it back would lift a lockout or a revocation, or reopen a burnt token, exactly while the storage cannot write. A claim only closes the token; what it grants, the caller grants after the claim has returned, so a failed claim grants nothing. `RestSecondFactorTokens` burns an interim token through `claim` when a failed factor cannot be counted, and swallows the failure: the token stays closed, and the bound of `MAX_FAILURES` holds while the volume is full. Kept as well, because they lift no lockout and grant nothing: the successful login (which never lifts a live lockout), the abandoned attempt and the operator overview of the login-attempt store, and an audit append, which is often the evidence of a restriction that is kept. A taken-back mutation is logged at ERROR level with `persistence/write-rolled-back`. |
+| `StoredTable`, `StoredLog`, `SingleUsePurposeTable`, adapters | Preserve each stored object before they change it, once per operation, through a `WriteJournal`; the facade restores those objects in reverse order and the tables rebuild their indexes, the login-attempt store puts the counters of the keys an unlock touched back into its working state - every other key keeps its attempts in flight - and the security-key stores rebuild their indexes from the restored data. After a taken-back mutation of a table, its order of use (the least recently used rate-limit key) follows the insertion order again, as after a restart. |
+| Tests | `EclipseStoreFailedCommitTest` (new; a real manager behind a JDK proxy whose commits fail on demand, and a manager that was really shut down): a failed `assignRole` is gone in memory and absent on disk after a later successful write of the rate-limit store; after a shutdown a new role, API key and session are gone while a revocation and a failed login keep restricting until the restart and none of it reaches the disk; a failed revocation is kept and stored with the next write, also when a failing grant follows it; a session that evicted another to make room is taken back with the eviction, in the original order; a failed rotation leaves the old refresh token active and no successor; a failed rate-limit purge is taken back, a failed audit append is kept and stored with the next write; a single-use token and a reset link claimed while the commit fails stay closed, also after the reopen; a failed operator overview, abandoned attempt or success keeps the attempts in flight of every other key; a failed `resetAccount` and `reset` are taken back for the account they touched and leave the attempts in flight of other keys alone. `RestSecondFactorTokensFailedCommitTest` (`jCustos-dx-rest`, new): the real `RestSecondFactorTokens` over the Eclipse-Store single-use store - a failed factor that cannot be counted while every commit fails burns the interim token, and ten further `peek` and `redeem` calls are refused, in memory and after the reopen; the `SecondFactorFailedAfterPassword` envelope is kept and stored. `CommitFailingStorages` (test jar of `jCustos-persistence-eclipsestore`) opens a storage over the failing manager for other modules. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1567,12 +1601,37 @@ maintainer's confirmation:
 | SL163-D1 (`85f6c22f`) | With which result does the consume pipeline reject a payload digest outside the allow-list? | (b) `InvalidSignature("unsupported payload hash algorithm")`, as for an unregistered signature algorithm; no new variant of the sealed result |
 | SL166-D1 (`65ef5bc6`) | Does 00.87.00 ship a bridge that ends Vaadin sessions on `SessionRevokedEvent`, or only correct the promise? | (b) Correct the Javadoc and the guide and document a listener that ends the session; a bridge can follow as a feature |
 | SL170-D1 (`1a13c921`) | Does `withProducerBinding` refuse every key id the key store does not list in exactly this spelling, one not loaded yet included? | (a) Yes, every one; a successor key is bound after the reload that brings it. The optional alias check in the constructor is not added |
+| SL196-D1 (`5c94ebf2`) | What does the Eclipse-Store security store hold in memory when the commit of a mutation fails? | (c) Mutations that grant, or grant and take away, are taken back; mutations that only take access away - the claim of a single-use token included - keep restricting and are stored with the next successful write, as do audit appends and the login-attempt operations that cannot lift a lockout |
+| SL199-D1 (`d0db091e`) | How does the contract show that `secondNodeStore` returns the store itself? | (a) A test of its own, aborted with "not a shared backend"; the JS-SEC-166 tests keep running against the one instance |
 
 ## Upgrading
 
 Raise the jCustos modules to 00.87.00 and resolve from `repo.jsentinel.eu/releases` first. Before
 deploying, check:
 
+- **The store contracts restart the store (SL199), breaking for store implementors.** A binding
+  of `LoginAttemptStoreContract`, `RateLimitStoreContract`, `RefreshTokenStoreContract`,
+  `RememberMeTokenStoreContract`, `SessionStoreContract`, `RoleAssignmentStoreContract`,
+  `ApiKeyStoreContract`, `CredentialStoreContract` or `JCustosVersionStoreContract` that
+  overrides neither `reopen(store)` nor `processScoped()` now fails the new restart tests with
+  the SB90 message. A durable store overrides `reopen`: close the store and return a new
+  instance over the same storage. A store that lives as long as its process returns `true`
+  from `processScoped()`. The tests `sl199SecondNodeIsASharedBackend` are reported as aborted
+  until `secondNodeStore(store)` returns a second client of the same backend.
+- **The token, role, version and audit contracts race concurrent writes (SL198, SL200),
+  stricter tests.** A store whose `rotate` or `saveUnlessInvalidated` checks and then writes in
+  two steps, or whose `assignRole`, `revokeRole`, `increment` or `append` reads, changes and
+  writes back without a lock or a compare-and-set, now fails. Make the operation one atomic step
+  (a transaction with a row lock, a conditional update or a version column).
+- **A failed write of the Eclipse-Store security store is taken back (SL196), behaviour change.**
+  When `EclipseStoreJCustosStorage` cannot store a role assignment, a new session, key or token,
+  a rotation or an operator unlock of login attempts, the operation throws as before, and now
+  its change is gone in memory as well. Code that caught the exception and relied on the
+  change being in force anyway (for instance by reading it back) repeats the operation
+  instead. Revocations, failed logins, rate-limit events and blocks, claims of single-use
+  tokens and reset links and audit appends keep their effect in this process after a failed
+  write, as before. Alerts that watch the ERROR line `persistence/storage-diverged` add
+  `persistence/write-rolled-back`.
 - **`DeadLetteredEvent` has a fourth component (SL156), source change.** Record patterns that
   deconstruct `DeadLetteredEvent` add `unauthenticated`; the three-argument constructor remains.
   The canonical form of a dead letter about an authenticated envelope is unchanged. Alert

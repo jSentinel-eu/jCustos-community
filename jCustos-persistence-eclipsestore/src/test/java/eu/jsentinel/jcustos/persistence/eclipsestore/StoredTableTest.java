@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -42,10 +43,22 @@ class StoredTableTest {
   private static final Instant T0 = Instant.parse("2026-01-01T00:00:00Z");
 
   private final List<Object> reported = new ArrayList<>();
+  /** Records what the table reports; outside a write operation nothing is preserved. */
+  private final WriteJournal journal = new WriteJournal() {
+    @Override
+    public void changed(Object object) {
+      reported.add(object);
+    }
+
+    @Override
+    public void preserve(Object object, Supplier<Runnable> snapshot) {
+      // no write operation: nothing to take back
+    }
+  };
 
   private StoredTable<String, String> table() {
     StoredTable<String, String> table = new StoredTable<>();
-    table.attach(reported::add, null);
+    table.attach(journal, null);
     return table;
   }
 
@@ -137,7 +150,7 @@ class StoredTableTest {
     assertEquals("a", table.eldestKey());
 
     // what a restart does: the index is rebuilt from the segments and the sequence numbers
-    table.attach(reported::add, null);
+    table.attach(journal, null);
     assertEquals(List.of("a", "c", "b"), table.keys());
     List<String> values = new ArrayList<>();
     table.values().forEach(values::add);
@@ -159,7 +172,7 @@ class StoredTableTest {
     assertTrue(reported.isEmpty());
     assertEquals(List.of("b", "c", "a"), table.keys());
     assertEquals("b", table.eldestKey());
-    table.attach(reported::add, null);
+    table.attach(journal, null);
     assertEquals(List.of("a", "b", "c"), table.keys());
   }
 
@@ -167,7 +180,7 @@ class StoredTableTest {
   @DisplayName("makeRoomFor leaves a table below its bound and a known key alone, drops dead entries first and the eldest last")
   void makeRoomDropsDeadEntriesFirst() {
     StoredTable<String, Instant> table = new StoredTable<>();
-    table.attach(reported::add, deadline -> deadline);
+    table.attach(journal, deadline -> deadline);
     table.put("live-old", T0.plusSeconds(1_000));
     table.put("dead", T0.plusSeconds(10));
     table.put("live-new", T0.plusSeconds(1_000));
@@ -195,7 +208,7 @@ class StoredTableTest {
   void dropDeadSkipsPointlessScans() {
     AtomicInteger deadlineLookups = new AtomicInteger();
     StoredTable<String, Instant> table = new StoredTable<>();
-    table.attach(reported::add, deadline -> {
+    table.attach(journal, deadline -> {
       deadlineLookups.incrementAndGet();
       return deadline;
     });

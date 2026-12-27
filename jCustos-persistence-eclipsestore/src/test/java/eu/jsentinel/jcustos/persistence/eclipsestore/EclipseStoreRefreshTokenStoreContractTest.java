@@ -26,6 +26,12 @@ class EclipseStoreRefreshTokenStoreContractTest
     extends EclipseStoreContractTestBase
     implements RefreshTokenStoreContract {
 
+  /** Closes the storage and opens it again at the same directory: a real restart (SL199). */
+  @Override
+  public RefreshTokenStore reopen(RefreshTokenStore store) {
+    return restart(EclipseStoreJCustosStorage::refreshTokenStore);
+  }
+
   @Override
   public RefreshTokenStore newStore() {
     return storage.refreshTokenStore();

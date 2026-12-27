@@ -37,6 +37,12 @@ import static java.util.Objects.requireNonNull;
  */
 class MillisecondLoginAttemptStoreContractTest implements AtomicLoginAttemptStoreContract {
 
+  /** The store under test lives as long as its process; its restart tests read it again (SL199). */
+  @Override
+  public boolean processScoped() {
+    return true;
+  }
+
   @Override
   public LoginAttemptStore newStore() {
     return new MillisecondStore(new InMemoryLoginAttemptStore());

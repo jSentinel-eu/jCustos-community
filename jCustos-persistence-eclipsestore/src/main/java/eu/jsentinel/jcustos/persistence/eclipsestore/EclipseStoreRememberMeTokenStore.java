@@ -106,7 +106,7 @@ final class EclipseStoreRememberMeTokenStore implements RememberMeTokenStore, Ha
   @Override
   public boolean deleteByHash(String tokenHash) {
     requireNonBlank(tokenHash);
-    return storage.write(() -> storage.tables().rememberMeTokens.remove(tokenHash) != null);
+    return storage.writeRestriction(() -> storage.tables().rememberMeTokens.remove(tokenHash) != null);
   }
 
   @Override
@@ -115,7 +115,7 @@ final class EclipseStoreRememberMeTokenStore implements RememberMeTokenStore, Ha
     requireNonNull(at, "at must not be null");
     // JS-SEC-128: claim and trail under one write lock and in one transaction. Whoever
     // presents the token second finds no live record and, through findRotated, the trail.
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       RememberMeTokenRecord live = storage.tables().rememberMeTokens.remove(tokenHash);
       if (live == null) {
         return false;
@@ -184,7 +184,7 @@ final class EclipseStoreRememberMeTokenStore implements RememberMeTokenStore, Ha
   public int deleteBySubject(TenantId tenant, SubjectId subjectId) {
     requireNonNull(tenant, "tenant must not be null");
     requireNonNull(subjectId, "subjectId must not be null");
-    return storage.write(() -> removeSubject(tenant, subjectId));
+    return storage.writeRestriction(() -> removeSubject(tenant, subjectId));
   }
 
   @Override
@@ -194,7 +194,7 @@ final class EclipseStoreRememberMeTokenStore implements RememberMeTokenStore, Ha
     requireNonNull(invalidBefore, "invalidBefore must not be null");
     // JS-SEC-129 (CWE-613): deletion and "invalid before" mark under the same write lock as
     // rotate and saveUnlessInvalidated; the mark is persisted, so it holds across a restart.
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       StoredTable<RememberMeTokenScope, Instant> marks = storage.tables().rememberMeInvalidBefore;
       RememberMeTokenScope key = scope(tenant, subjectId);
       Instant known = marks.get(key);
@@ -217,7 +217,7 @@ final class EclipseStoreRememberMeTokenStore implements RememberMeTokenStore, Ha
   @Override
   public int purgeExpired(Instant now) {
     requireNonNull(now, "now must not be null");
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       int removed = storage.tables().rememberMeTokens
           .removeIf((hash, record) -> record.isExpired(now));
       storage.tables().rememberMeRotated

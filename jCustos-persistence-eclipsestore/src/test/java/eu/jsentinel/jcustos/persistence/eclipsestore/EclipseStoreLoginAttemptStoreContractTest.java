@@ -25,6 +25,12 @@ class EclipseStoreLoginAttemptStoreContractTest
     extends EclipseStoreContractTestBase
     implements AtomicLoginAttemptStoreContract {
 
+  /** Closes the storage and opens it again at the same directory: a real restart (SL199). */
+  @Override
+  public LoginAttemptStore reopen(LoginAttemptStore store) {
+    return restart(EclipseStoreJCustosStorage::loginAttemptStore);
+  }
+
   @Override
   public LoginAttemptStore newStore() {
     return storage.loginAttemptStore();

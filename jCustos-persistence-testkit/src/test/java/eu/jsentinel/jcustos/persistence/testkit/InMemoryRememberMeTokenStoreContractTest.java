@@ -20,6 +20,12 @@ import eu.jsentinel.jcustos.authentication.InMemoryRememberMeTokenStore;
 import eu.jsentinel.jcustos.authentication.RememberMeTokenStore;
 
 class InMemoryRememberMeTokenStoreContractTest implements RememberMeTokenStoreContract {
+
+  /** The store under test lives as long as its process; its restart tests read it again (SL199). */
+  @Override
+  public boolean processScoped() {
+    return true;
+  }
   @Override
   public RememberMeTokenStore newStore() {
     return new InMemoryRememberMeTokenStore();

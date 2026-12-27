@@ -57,6 +57,12 @@ import java.util.Optional;
  * capacity check, the retirement of the siblings and the insertion, or the consumption and the
  * retirement of the siblings, reach the disk together or not at all.</p>
  *
+ * <p><strong>A failed transaction (SL196, decision SL196-D1).</strong> An issue grants: should
+ * its transaction fail, it is taken back - the new records are gone and the retired siblings
+ * are open again. {@link #claim}, {@link #retireOpen} and {@link #purgeExpired} only close or
+ * remove records: they keep their effect in this process and are stored with the next
+ * successful write.</p>
+ *
  * <p><strong>Bounds.</strong> Each purpose holds at most
  * {@link EclipseStoreJCustosStorage#maxEntries()} records, of every state; a full purpose
  * purges records that are no longer open or have expired before it refuses with
@@ -197,6 +203,15 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
    *
    * <p>Under the write lock and in one transaction: the comparison with {@code verified}, the
    * state check, the transition and the retirement of the siblings are one step.</p>
+   *
+   * <p>SL196, decision SL196-D1: a claim only closes records - it consumes or expires the
+   * verified one and retires its siblings; whatever the token grants, the caller grants after
+   * the claim has returned. Should the transaction fail, the closure is therefore kept in this
+   * process and stored with the next successful write, like a revocation: the caller sees the
+   * failure and grants nothing, and the token stays closed. A caller that claims in order to
+   * burn a token - such as the interim token of a second factor used up by failed attempts -
+   * relies on that; taking the claim back would reopen the token while the storage cannot
+   * write.</p>
    */
   @Override
   public ClaimOutcome<R> claim(R verified, Instant now, SiblingRule siblings) {
@@ -205,7 +220,7 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
     Objects.requireNonNull(siblings, "siblings");
     TokenPurpose purpose = verified.purpose();
     String lookupKey = verified.lookupKey();
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       storage.moveEarlierTokens(purpose, recordType);
       SingleUsePurposeTable table = tableOf(purpose);
       R current = table == null ? null : cast(table.get(lookupKey));
@@ -273,7 +288,7 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
     Objects.requireNonNull(owner, "owner");
     Objects.requireNonNull(purpose, "purpose");
     Objects.requireNonNull(now, "now");
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       storage.moveEarlierTokens(purpose, recordType);
       SingleUsePurposeTable table = tableOf(purpose);
       return table == null ? 0 : close(table, openRecordsOf(table, owner), now);
@@ -289,7 +304,7 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
   @Override
   public int purgeExpired(Instant now) {
     Objects.requireNonNull(now, "now");
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       int removed = 0;
       for (SingleUsePurposeTable table : storage.tables().singleUseTokens.values()) {
         if (table.recordType().equals(recordType.getName())) {
@@ -333,7 +348,7 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
   /** Creates, attaches and stores the table of {@code purpose}. Caller holds the write lock. */
   private SingleUsePurposeTable createTable(TokenPurpose purpose) {
     SingleUsePurposeTable table = new SingleUsePurposeTable(recordType.getName());
-    table.attach(storage::markChanged);
+    table.attach(storage.journal());
     storage.tables().singleUseTokens.put(purpose.name(), table);
     return table;
   }

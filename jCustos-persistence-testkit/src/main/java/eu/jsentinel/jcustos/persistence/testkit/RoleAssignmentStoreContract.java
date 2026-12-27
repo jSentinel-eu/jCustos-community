@@ -24,7 +24,10 @@ import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -34,6 +37,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Contract every {@link RoleAssignmentStore} implementation must
  * satisfy.
+ *
+ * <p>Concurrency cases covered (SL200, since 00.87.00): a revocation racing an
+ * assignment of another role to the same key, in 50 rounds
+ * ({@code revocationSurvivesConcurrentAssignment}), and {@value #CONCURRENT_CALLS}
+ * concurrent assignments of different roles to one key
+ * ({@code concurrentAssignmentsAreAllKept}). A store that reads the role set,
+ * changes the copy and writes it back without a lock passes every sequential
+ * test and fails them: it brings a revoked role back or loses an
+ * assignment.</p>
+ *
+ * <p>Restart (SL199, since 00.87.00): {@code sl199RevocationSurvivesARestart} restarts the
+ * store with {@link #reopen(RoleAssignmentStore)}: a revoked role and cleared roles do not come
+ * back, granted ones are still there. A durable store overrides {@code reopen}, a store that
+ * lives as long as its process {@link #processScoped()}; a binding that does neither fails it
+ * (see {@link StoreRestart}).</p>
  */
 @DisplayName("RoleAssignmentStore — contract")
 public interface RoleAssignmentStoreContract {
@@ -188,5 +206,87 @@ public interface RoleAssignmentStoreContract {
     assertThrows(NullPointerException.class, () -> store.revokeRole(key("a"), null));
     assertThrows(NullPointerException.class, () -> store.clearRoles(null));
     assertThrows(NullPointerException.class, () -> store.setRoles(null, Set.of()));
+  }
+
+  /**
+   * Number of concurrent calls of the SL200 races.
+   *
+   * @since 00.87.00
+   */
+  int CONCURRENT_CALLS = 16;
+
+  @Test
+  @DisplayName("SL200: a revocation racing an assignment of another role is never undone, in 50 rounds")
+  default void revocationSurvivesConcurrentAssignment() throws Exception {
+    RoleAssignmentStore store = newStore();
+    for (int round = 0; round < 50; round++) {
+      RoleAssignmentKey key = key("racer-" + round);
+      store.setRoles(key, Set.of(ADMIN));
+      ContractRace.<Boolean>run(2, i -> i == 0
+          ? () -> store.revokeRole(key, ADMIN)
+          : () -> store.assignRole(key, VIEWER));
+      assertEquals(Set.of(VIEWER), store.findRoles(key),
+          "round " + round + ": the revoked role came back or the assignment was lost");
+    }
+  }
+
+  @Test
+  @DisplayName("SL200: concurrent assignments of different roles to one key are all kept")
+  default void concurrentAssignmentsAreAllKept() throws Exception {
+    RoleAssignmentStore store = newStore();
+    RoleAssignmentKey key = key("alice");
+    List<Boolean> outcomes = ContractRace.run(CONCURRENT_CALLS,
+        i -> () -> store.assignRole(key, new RoleName("ROLE_" + i)));
+
+    assertEquals(CONCURRENT_CALLS, outcomes.stream().filter(Boolean::booleanValue).count(),
+        "every assignment of a new role reports true");
+    assertEquals(IntStream.range(0, CONCURRENT_CALLS)
+            .mapToObj(i -> new RoleName("ROLE_" + i))
+            .collect(Collectors.toSet()),
+        store.findRoles(key), "an assignment was lost");
+  }
+
+  // ── SL199: restart (the SB90 pattern) ─────────────────────────────────
+
+  /**
+   * The store after a restart, for the restart tests of SL199 (since 00.87.00); see
+   * {@link StoreRestart}. A durable store closes {@code store} and returns a new instance over
+   * the same storage; a store that lives as long as its process overrides
+   * {@link #processScoped()} instead. A binding that does neither fails the restart tests with
+   * {@link StoreRestart#UNDECLARED}.
+   *
+   * @param store the store the test wrote to
+   * @return the restarted store
+   * @since 00.87.00
+   */
+  default RoleAssignmentStore reopen(RoleAssignmentStore store) {
+    return store;
+  }
+
+  /**
+   * @return {@code true} for a store that lives as long as its process, whose restart tests then
+   *     read from the same instance; {@code false} (the default) for a durable store
+   * @since 00.87.00
+   */
+  default boolean processScoped() {
+    return false;
+  }
+
+  @Test
+  @DisplayName("SL199: a revoked role and cleared roles stay gone after a restart")
+  default void sl199RevocationSurvivesARestart() {
+    RoleAssignmentStore store = newStore();
+    store.setRoles(key("alice"), Set.of(ADMIN, VIEWER));
+    assertTrue(store.revokeRole(key("alice"), ADMIN));
+    assertTrue(store.assignRole(key("bob"), EDITOR));
+    store.setRoles(key("carol"), Set.of(ADMIN));
+    store.clearRoles(key("carol"));
+
+    RoleAssignmentStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    assertEquals(Set.of(VIEWER), restarted.findRoles(key("alice")),
+        "a revoked role came back or a granted one was lost in the restart");
+    assertEquals(Set.of(EDITOR), restarted.findRoles(key("bob")));
+    assertTrue(restarted.findRoles(key("carol")).isEmpty(), "cleared roles came back");
   }
 }

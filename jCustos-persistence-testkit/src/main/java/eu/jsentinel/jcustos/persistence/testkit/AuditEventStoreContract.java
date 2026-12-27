@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -49,6 +50,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@link AuditEventStore#append(TenantId, AuditEvent, String)}. A store that
  * inherits the default of that method drops it and fails
  * {@link #appendKeepsTheCorrelationId()}.
+ * <p>
+ * Concurrency case covered (SL200, since 00.87.00): {@value #CONCURRENT_CALLS}
+ * concurrent appends get distinct ids and are all returned by the query
+ * ({@code concurrentAppendsAreAllKept}). A store that derives the id from a
+ * count it read, or that copies its list and writes the copy back without a
+ * lock, passes the sequential tests and fails it: it loses an event of the
+ * trail or gives two events one id.
  */
 @DisplayName("AuditEventStore — contract")
 public interface AuditEventStoreContract {
@@ -234,5 +242,28 @@ public interface AuditEventStoreContract {
   default void purgeOlderThanRejectsNull() {
     AuditEventStore store = newStore();
     assertThrows(NullPointerException.class, () -> store.purgeOlderThan(null));
+  }
+
+  /**
+   * Number of concurrent appends of the SL200 race.
+   *
+   * @since 00.87.00
+   */
+  int CONCURRENT_CALLS = 16;
+
+  @Test
+  @DisplayName("SL200: concurrent appends get distinct ids and are all kept")
+  default void concurrentAppendsAreAllKept() throws Exception {
+    AuditEventStore store = newStore();
+    Instant at = Instant.parse("2026-01-01T00:00:00Z");
+    List<AuditEnvelope> appended = ContractRace.run(CONCURRENT_CALLS,
+        i -> () -> store.append(TenantId.DEFAULT, sampleEvent(at.plusSeconds(i), "user-" + i)));
+
+    assertEquals(CONCURRENT_CALLS,
+        appended.stream().map(AuditEnvelope::id).distinct().count(),
+        "two appends got the same id");
+    List<AuditEnvelope> stored = store.query(TenantId.DEFAULT, AuditQuery.all());
+    assertEquals(CONCURRENT_CALLS, stored.size(), "an append was lost");
+    assertEquals(Set.copyOf(appended), Set.copyOf(stored));
   }
 }

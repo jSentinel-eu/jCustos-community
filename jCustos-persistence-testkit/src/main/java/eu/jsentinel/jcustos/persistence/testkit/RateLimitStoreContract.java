@@ -24,6 +24,7 @@ import eu.jsentinel.jcustos.ratelimiting.RateLimitEscalation;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitKey;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitStore;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitWindowSharing;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -112,6 +113,15 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * again, keep two long scopes with one beginning apart and keep a scope at the bound
  * literally - so it persists the bounded scope of the key and nothing it derives from the
  * caller's text.</p>
+ *
+ * <p>Restart (SL199, since 00.87.00): the SPI promises that a persisted block is not lifted by a
+ * restart. {@code sl199BlockAndFullWindowSurviveARestart} restarts the store with
+ * {@link #reopen(RateLimitStore)}: a full window still refuses, and a block (for a store that
+ * {@link #keepsBlocks()}) still holds until its time. A durable store overrides {@code reopen},
+ * a store that lives as long as its process {@link #processScoped()}; a binding that does
+ * neither fails it (see {@link StoreRestart}). {@code sl199SecondNodeIsASharedBackend} is
+ * aborted, not passed, while {@link #secondNodeStore(RateLimitStore)} returns the store
+ * itself.</p>
  */
 @DisplayName("RateLimitStore — contract")
 public interface RateLimitStoreContract {
@@ -1111,5 +1121,77 @@ public interface RateLimitStoreContract {
       sb10Admit(store, blocked, T0.plusSeconds(1), minute);
       sb10Admit(store, blocked, T0.plusSeconds(2), minute);
     }), "a block applies no window");
+  }
+
+  // ── SL199: restart (the SB90 pattern) ─────────────────────────────────
+
+  /**
+   * The store after a restart, for the restart tests of SL199 (since 00.87.00); see
+   * {@link StoreRestart}. A durable store closes {@code store} and returns a new instance over
+   * the same storage; a store that lives as long as its process overrides
+   * {@link #processScoped()} instead. A binding that does neither fails the restart tests with
+   * {@link StoreRestart#UNDECLARED}.
+   *
+   * @param store the store the test wrote to
+   * @return the restarted store
+   * @since 00.87.00
+   */
+  default RateLimitStore reopen(RateLimitStore store) {
+    return store;
+  }
+
+  /**
+   * @return {@code true} for a store that lives as long as its process, whose restart tests then
+   *     read from the same instance; {@code false} (the default) for a durable store
+   * @since 00.87.00
+   */
+  default boolean processScoped() {
+    return false;
+  }
+
+  @Test
+  @DisplayName("SL199: a full window and a block survive a restart")
+  default void sl199BlockAndFullWindowSurviveARestart() {
+    RateLimitStore store = newStore();
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    Duration window = Duration.ofMinutes(10);
+    int limit = 3;
+    RateLimitKey full = key("ip:198.51.100.1");
+    RateLimitKey blocked = key("ip:198.51.100.2");
+    for (int i = 0; i < limit; i++) {
+      Instant at = t0.plusSeconds(i);
+      assertTrue(store.tryAdmit(full, at, at.minus(window), limit).admitted(), "event " + (i + 1));
+    }
+    Instant until = t0.plus(Duration.ofHours(1));
+    if (keepsBlocks()) {
+      store.block(blocked, until);
+    }
+
+    RateLimitStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    Instant now = t0.plusSeconds(60);
+    assertEquals(limit, restarted.countSince(full, now.minus(window)),
+        "the events of the window were lost in the restart");
+    assertFalse(restarted.tryAdmit(full, now, now.minus(window), limit).admitted(),
+        "a full window admits again after a restart");
+    if (keepsBlocks()) {
+      assertEquals(Optional.of(until), restarted.blockedUntil(blocked),
+          "the block was lost in the restart");
+    }
+  }
+
+  @Test
+  @DisplayName("SL199: node B of the two-node tests is a second client of a shared backend")
+  default void sl199SecondNodeIsASharedBackend() {
+    RateLimitStore store = newStore();
+    RateLimitStore second = secondNodeStore(store);
+    if (second == store) {
+      Assumptions.abort(StoreRestart.NOT_SHARED_BACKEND);
+    }
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    RateLimitKey shared = key("ip:198.51.100.3");
+    store.recordEvent(shared, t0);
+    assertEquals(1, second.countSince(shared, t0.minusSeconds(1)),
+        "node B does not see the event node A recorded");
   }
 }

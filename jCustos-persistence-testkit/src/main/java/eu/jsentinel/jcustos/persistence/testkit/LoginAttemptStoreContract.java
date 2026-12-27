@@ -29,11 +29,12 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptKey;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptLimits;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
-import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.AttemptLimits;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.AttemptStatus;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore;
 import eu.jsentinel.jcustos.bruteforce.StoreBackedLoginAttemptPolicy;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -127,6 +128,15 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * CWE-770). Every binding declares its bound through {@link #newBoundedStore(int)}; the
  * capacity tests are in {@link AtomicLoginAttemptStoreContract}, because only an atomic
  * store can refuse a new key when it is full of lockouts.
+ *
+ * <p>Restart (SL199, since 00.87.00): the SPI promises that a lockout survives the process. The
+ * tests whose name starts with {@code sl199} write through {@link #newStore()}, restart the
+ * store with {@link #reopen(LoginAttemptStore)} and read from the store it returns: an account
+ * and an address lockout are still in force and end on time, and an operator unlock stays in
+ * force. A durable store overrides {@code reopen}, a store that lives as long as its process
+ * {@link #processScoped()}; a binding that does neither fails them (see {@link StoreRestart}).
+ * {@code sl199SecondNodeIsASharedBackend} is aborted, not passed, while
+ * {@link #secondNodeStore(LoginAttemptStore)} returns the store itself.</p>
  */
 @DisplayName("LoginAttemptStore — contract")
 public interface LoginAttemptStoreContract {
@@ -1060,5 +1070,106 @@ public interface LoginAttemptStoreContract {
             scenario + ": and clears the account");
       }
     }
+  }
+
+  // ── SL199: restart (the SB90 pattern) ─────────────────────────────────
+
+  /**
+   * The store after a restart, for the restart tests of SL199 (since 00.87.00); see
+   * {@link StoreRestart}. A durable store closes {@code store} and returns a new instance over
+   * the same storage; a store that lives as long as its process overrides
+   * {@link #processScoped()} instead. A binding that does neither fails the restart tests with
+   * {@link StoreRestart#UNDECLARED}.
+   *
+   * @param store the store the test wrote to
+   * @return the restarted store
+   * @since 00.87.00
+   */
+  default LoginAttemptStore reopen(LoginAttemptStore store) {
+    return store;
+  }
+
+  /**
+   * @return {@code true} for a store that lives as long as its process, whose restart tests then
+   *     read from the same instance; {@code false} (the default) for a durable store
+   * @since 00.87.00
+   */
+  default boolean processScoped() {
+    return false;
+  }
+
+  /** Fails {@code limits.failureThreshold()} attempts on {@code key} from {@code t0} on; returns the last. */
+  private static Instant lockOut(LoginAttemptStore store, LoginAttemptKey key, AttemptLimits limits,
+      Instant t0) {
+    Instant at = t0;
+    for (int i = 0; i < limits.failureThreshold(); i++) {
+      at = t0.plusSeconds(i);
+      assertFalse(store.tryBeginAttempt(key, at, limits).blocked(), "attempt " + (i + 1));
+      store.completeFailure(key, at, limits);
+    }
+    return at;
+  }
+
+  @Test
+  @DisplayName("SL199: an account lockout and an address lockout survive a restart and end on time")
+  default void sl199LockoutsSurviveARestart() {
+    LoginAttemptStore store = newStore();
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    LoginAttemptKey account = LoginAttemptKey.forAccount(TenantId.DEFAULT, "alice");
+    LoginAttemptKey address = LoginAttemptKey.forAddress(TenantId.DEFAULT, "203.0.113.7");
+    Instant accountEnd = lockOut(store, account, limits(), t0).plus(limits().lockout());
+    Instant addressEnd = lockOut(store, address, addressLimits(), t0)
+        .plus(addressLimits().lockout());
+
+    LoginAttemptStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    Instant during = t0.plusSeconds(60);
+    AttemptStatus accountStatus = restarted.tryBeginAttempt(account, during, limits());
+    assertTrue(accountStatus.blocked(), "the account lockout was lost in the restart");
+    assertEquals(Optional.of(accountEnd), accountStatus.blockedUntil());
+    AttemptStatus addressStatus = restarted.tryBeginAttempt(address, during, addressLimits());
+    assertTrue(addressStatus.blocked(), "the address lockout was lost in the restart");
+    assertEquals(Optional.of(addressEnd), addressStatus.blockedUntil());
+    assertFalse(restarted.tryBeginAttempt(account, accountEnd.plusSeconds(1), limits()).blocked(),
+        "the account lockout ends at its time after a restart");
+    assertFalse(restarted.tryBeginAttempt(address, addressEnd.plusSeconds(1), addressLimits())
+        .blocked(), "the address lockout ends at its time after a restart");
+  }
+
+  @Test
+  @DisplayName("SL199: an operator unlock survives a restart")
+  default void sl199UnlockSurvivesARestart() {
+    LoginAttemptStore store = newStore();
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    LoginAttemptKey alice = LoginAttemptKey.forAccount(TenantId.DEFAULT, "alice");
+    LoginAttemptKey bob = LoginAttemptKey.forAccount(TenantId.DEFAULT, "bob");
+    lockOut(store, alice, limits(), t0);
+    lockOut(store, bob, limits(), t0);
+    Instant unlockedAt = t0.plusSeconds(30);
+    assertTrue(store.resetAccount(TenantId.DEFAULT, "alice", unlockedAt) >= 1);
+
+    LoginAttemptStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    Instant later = unlockedAt.plusSeconds(1);
+    assertEquals(0, restarted.failureCount(alice), "the unlock was lost in the restart");
+    assertFalse(restarted.tryBeginAttempt(alice, later, limits()).blocked(),
+        "the unlocked account is locked again after a restart");
+    assertTrue(restarted.tryBeginAttempt(bob, later, limits()).blocked(),
+        "the lockout the operator did not lift is still in force");
+  }
+
+  @Test
+  @DisplayName("SL199: node B of the two-node tests is a second client of a shared backend")
+  default void sl199SecondNodeIsASharedBackend() {
+    LoginAttemptStore store = newStore();
+    LoginAttemptStore second = secondNodeStore(store);
+    if (second == store) {
+      Assumptions.abort(StoreRestart.NOT_SHARED_BACKEND);
+    }
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    LoginAttemptKey alice = LoginAttemptKey.forAccount(TenantId.DEFAULT, "alice");
+    Instant last = lockOut(store, alice, limits(), t0);
+    AttemptStatus seen = second.tryBeginAttempt(alice, last.plusSeconds(1), limits());
+    assertTrue(seen.blocked(), "node B does not see the lockout node A recorded");
   }
 }

@@ -40,6 +40,10 @@ import static java.util.Objects.requireNonNull;
  * bounded: an audit trail is not shortened behind the operator's back, and
  * {@link #purgeOlderThan(Instant)} is the retention the application has to
  * schedule.</p>
+ *
+ * <p>SL196 (CWE-460), decision SL196-D1: an append whose transaction fails stays in the log of
+ * this process and is stored with the next successful write; a purge whose transaction fails
+ * is taken back, so that no envelope is lost to a write the storage could not store.</p>
  */
 final class EclipseStoreAuditEventStore implements AuditEventStore {
 
@@ -65,7 +69,11 @@ final class EclipseStoreAuditEventStore implements AuditEventStore {
     requireNonNull(event, "event must not be null");
     AuditEnvelope envelope =
         new AuditEnvelope(UUID.randomUUID().toString(), tenant, event, correlationId);
-    storage.update(() -> storage.tables().auditEnvelopes.append(envelope));
+    // SL196, decision SL196-D1: an append grants nothing and is often the evidence of a
+    // restriction that is kept - a failed login, a revoked role. Should the transaction fail,
+    // the envelope stays in the log of this process and is stored with the next successful
+    // write, as up to 00.86.00, instead of losing the evidence of what is still in force.
+    storage.updateRestriction(() -> storage.tables().auditEnvelopes.append(envelope));
     return envelope;
   }
 

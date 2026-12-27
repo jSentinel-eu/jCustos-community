@@ -210,7 +210,7 @@ final class EclipseStoreRefreshTokenStore implements RefreshTokenStore, HasLogge
       throw new IllegalArgumentException("newHash must not be blank");
     }
     requireNonNull(at, "at must not be null");
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       RefreshTokenRecord prev = storage.tables().refreshTokens.get(oldHash);
       if (prev == null || prev.isReplaced()) {
         return false;
@@ -224,7 +224,7 @@ final class EclipseStoreRefreshTokenStore implements RefreshTokenStore, HasLogge
   public boolean markRevoked(String tokenHash, Instant at) {
     requireNonBlank(tokenHash);
     requireNonNull(at, "at must not be null");
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       RefreshTokenRecord prev = storage.tables().refreshTokens.get(tokenHash);
       if (prev == null || prev.isRevoked()) {
         return false;
@@ -238,7 +238,7 @@ final class EclipseStoreRefreshTokenStore implements RefreshTokenStore, HasLogge
   public int deleteBySubject(TenantId tenant, SubjectId subjectId) {
     requireNonNull(tenant, "tenant must not be null");
     requireNonNull(subjectId, "subjectId must not be null");
-    return storage.write(() -> removeTokensOf(tenant, subjectId));
+    return storage.writeRestriction(() -> removeTokensOf(tenant, subjectId));
   }
 
   @Override
@@ -249,7 +249,7 @@ final class EclipseStoreRefreshTokenStore implements RefreshTokenStore, HasLogge
     // JS-SEC-129 (CWE-613): deletion and "invalid before" mark under the same
     // write lock as rotate and saveUnlessInvalidated; the mark is persisted so
     // that it also holds across a restart.
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       StoredTable<RefreshTokenScope, Instant> marks = storage.tables().refreshTokenInvalidBefore;
       RefreshTokenScope key = scope(tenant, subjectId);
       Instant known = marks.get(key);
@@ -269,7 +269,7 @@ final class EclipseStoreRefreshTokenStore implements RefreshTokenStore, HasLogge
   @Override
   public int purgeExpired(Instant now) {
     requireNonNull(now, "now must not be null");
-    return storage.write(() ->
+    return storage.writeRestriction(() ->
         storage.tables().refreshTokens.removeIf((hash, record) -> record.isExpired(now)));
   }
 

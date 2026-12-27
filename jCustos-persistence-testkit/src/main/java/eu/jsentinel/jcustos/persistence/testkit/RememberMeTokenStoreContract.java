@@ -68,6 +68,22 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * {@code StoreBackedRememberMeService.revoke} with the token a client held before a concurrent
  * rotation reaches the live successor; the test {@code sl020RotationTrailNamesTheSuccessor}
  * checks it for every store with atomic rotation.</p>
+ *
+ * <p>Concurrency cases covered (since 00.87.00, SL198): a revocation of the
+ * subject racing a rotation ({@code revocationAndRotationDoNotInterleave}) and a
+ * revocation racing {@link RememberMeTokenStore#saveUnlessInvalidated} of a token
+ * created before it ({@code revocationAndGuardedSaveDoNotInterleave}), 200 rounds
+ * each; a store whose atomic operations check and write in two steps fails
+ * them.</p>
+ *
+ * <p>Restart (SL199, since 00.87.00): the SPI promises that the invalid-before mark survives a
+ * restart of a persistent store. {@code sl199MarkAndRotationTrailSurviveARestart} restarts the
+ * store with {@link #reopen(RememberMeTokenStore)}: the deleted tokens stay deleted, the mark
+ * still refuses a token created before it, and - for a store that
+ * {@link #implementsRotationTrail()} - the trail of a rotation still names the successor. A
+ * durable store overrides {@code reopen}, a store that lives as long as its process
+ * {@link #processScoped()}; a binding that does neither fails it (see
+ * {@link StoreRestart}).</p>
  */
 @DisplayName("RememberMeTokenStore — contract")
 public interface RememberMeTokenStoreContract {
@@ -510,6 +526,24 @@ public interface RememberMeTokenStoreContract {
   }
 
   @Test
+  @DisplayName("SL198: a token created before a racing revocation is never stored after it, in 200 rounds")
+  default void revocationAndGuardedSaveDoNotInterleave() throws Exception {
+    assumeTrue(implementsAtomicRotation());
+    RememberMeTokenStore store = newStore();
+    for (int round = 0; round < 200; round++) {
+      String hash = "issued-" + round;
+      Instant revokedAt = T0.plusSeconds(round + 1L);
+      RememberMeTokenRecord issued = new RememberMeTokenRecord(hash, TenantId.DEFAULT, ALICE,
+          revokedAt.minusMillis(1), EXPIRY);
+      ContractRace.<Object>run(2, i -> i == 0
+          ? () -> store.saveUnlessInvalidated(issued)
+          : () -> store.deleteBySubject(TenantId.DEFAULT, ALICE, revokedAt));
+      assertTrue(store.findByHash(hash).isEmpty(),
+          "round " + round + ": a token read before the revocation outlived it");
+    }
+  }
+
+  @Test
   @DisplayName("JS-SEC-129: invalid arguments of the atomic operations are rejected")
   default void atomicOperationsRejectInvalidArguments() {
     assumeTrue(implementsAtomicRotation());
@@ -523,5 +557,59 @@ public interface RememberMeTokenStoreContract {
     assertThrows(NullPointerException.class, () -> store.saveUnlessInvalidated(null));
     assertThrows(NullPointerException.class,
         () -> store.deleteBySubject(TenantId.DEFAULT, ALICE, null));
+  }
+
+  // ── SL199: restart (the SB90 pattern) ─────────────────────────────────
+
+  /**
+   * The store after a restart, for the restart tests of SL199 (since 00.87.00); see
+   * {@link StoreRestart}. A durable store closes {@code store} and returns a new instance over
+   * the same storage; a store that lives as long as its process overrides
+   * {@link #processScoped()} instead. A binding that does neither fails the restart tests with
+   * {@link StoreRestart#UNDECLARED}.
+   *
+   * @param store the store the test wrote to
+   * @return the restarted store
+   * @since 00.87.00
+   */
+  default RememberMeTokenStore reopen(RememberMeTokenStore store) {
+    return store;
+  }
+
+  /**
+   * @return {@code true} for a store that lives as long as its process, whose restart tests then
+   *     read from the same instance; {@code false} (the default) for a durable store
+   * @since 00.87.00
+   */
+  default boolean processScoped() {
+    return false;
+  }
+
+  @Test
+  @DisplayName("SL199: the invalid-before mark and the rotation trail survive a restart")
+  default void sl199MarkAndRotationTrailSurviveARestart() {
+    assumeTrue(implementsAtomicRotation());
+    RememberMeTokenStore store = newStore();
+    store.save(token("bob-1", TenantId.DEFAULT, BOB));
+    assertTrue(store.rotate("bob-1", token("bob-2", TenantId.DEFAULT, BOB), T0.plusSeconds(10)));
+    store.save(token("alice-1", TenantId.DEFAULT, ALICE));
+    Instant revokedAt = T0.plusSeconds(100);
+    assertEquals(1, store.deleteBySubject(TenantId.DEFAULT, ALICE, revokedAt));
+
+    RememberMeTokenStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    assertTrue(restarted.findByHash("alice-1").isEmpty(),
+        "a token deleted before the restart came back");
+    assertFalse(restarted.saveUnlessInvalidated(new RememberMeTokenRecord("alice-older",
+            TenantId.DEFAULT, ALICE, revokedAt.minusMillis(1), EXPIRY)),
+        "the invalid-before mark was lost in the restart");
+    assertTrue(restarted.findByHash("alice-older").isEmpty());
+    assertTrue(restarted.findByHash("bob-1").isEmpty(), "a rotated token came back");
+    assertTrue(restarted.findByHash("bob-2").isPresent(), "the successor was lost in the restart");
+    if (implementsRotationTrail()) {
+      RememberMeTokenStore.RotatedToken trail = restarted.findRotated("bob-1")
+          .orElseThrow(() -> new AssertionError("the rotation trail was lost in the restart"));
+      assertEquals("bob-2", trail.successorHash());
+    }
   }
 }

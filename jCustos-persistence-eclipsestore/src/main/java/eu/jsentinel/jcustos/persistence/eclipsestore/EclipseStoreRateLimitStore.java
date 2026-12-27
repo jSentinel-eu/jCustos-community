@@ -140,7 +140,7 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
   public void recordEvent(RateLimitKey key, Instant at) {
     requireNonNull(key, "key must not be null");
     requireNonNull(at, "at must not be null");
-    storage.update(() -> {
+    storage.updateRestriction(() -> {
       RateLimitBucket bucket = bucket(key);
       if (bucket == null) {
         addBucket(key, at, withEvent(at, 0L));
@@ -165,7 +165,7 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
     long applied = windowMillis(at, since);
     long[] widerBefore = {0L};
     // JS-SEC-118 (CWE-367): one critical section for count, prune and record.
-    Admission admission = storage.write(() -> {
+    Admission admission = storage.writeRestriction(() -> {
       sweepDeadBuckets(at);
       RateLimitBucket bucket = bucket(key);
       int current = 0;
@@ -243,6 +243,7 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
           return false;
         }
         changedInPlace.clear();
+        storage.preserve(bucket, bucket::restorer); // SL196: a failed purge is taken back
         purged[0] += bucket.dropEventsBefore(cutoff, changedInPlace::add);
         boolean blockEnded = bucket.blockedUntil != null && bucket.blockedUntil.isBefore(cutoff);
         if (blockEnded) {
@@ -294,7 +295,7 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
   public Instant block(RateLimitKey key, Instant until) {
     requireNonNull(key, "key must not be null");
     requireNonNull(until, "until must not be null");
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       RateLimitBucket bucket = bucket(key);
       if (bucket == null) {
         RateLimitBucket blocked = new RateLimitBucket();

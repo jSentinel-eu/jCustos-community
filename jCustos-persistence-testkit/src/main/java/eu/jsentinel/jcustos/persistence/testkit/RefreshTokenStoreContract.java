@@ -67,6 +67,25 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * must stay within its bound, keep the newest token rotatable and still
  * recognise the replay of the token consumed last. It runs for a store that
  * {@link #newBoundedStore(int)} can build with an explicit bound.</p>
+ *
+ * <p>Concurrency cases covered (SL198, since 00.87.00): concurrent rotations of
+ * one record ({@code concurrentRotateHasOneWinner}), a revocation of the
+ * subject racing a rotation ({@code revocationAndRotationDoNotInterleave}) and
+ * a revocation racing {@link RefreshTokenStore#saveUnlessInvalidated} of a
+ * record created before it ({@code revocationAndGuardedSaveDoNotInterleave}).
+ * Each race runs 200 rounds; a store whose atomic operations check and write in
+ * two steps fails them. A revocation of one token
+ * ({@link RefreshTokenStore#markRevoked}) racing its rotation has no single
+ * correct outcome and is checked sequentially only
+ * ({@code rotateRefusesInactiveRecord}).</p>
+ *
+ * <p>Restart (SL199, since 00.87.00): the SPI promises that the invalid-before mark survives a
+ * restart of a persistent store. {@code sl199MarkAndRotationSurviveARestart} restarts the store
+ * with {@link #reopen(RefreshTokenStore)}: the deleted tokens stay deleted, the mark still
+ * refuses a record created before it, and a rotated record still names its successor and
+ * cannot be rotated again. A durable store overrides {@code reopen}, a store that lives as long
+ * as its process {@link #processScoped()}; a binding that does neither fails it (see
+ * {@link StoreRestart}).</p>
  */
 @DisplayName("RefreshTokenStore — contract")
 public interface RefreshTokenStoreContract {
@@ -100,6 +119,12 @@ public interface RefreshTokenStoreContract {
 
   Instant T0 = Instant.parse("2026-01-01T00:00:00Z");
   Instant EXPIRY = T0.plusSeconds(3600);
+  /**
+   * Rounds of the two-thread races of SL198.
+   *
+   * @since 00.87.00
+   */
+  int RACE_ROUNDS = 200;
   SubjectId ALICE = new SubjectId("alice");
   SubjectId BOB = new SubjectId("bob");
 
@@ -343,6 +368,46 @@ public interface RefreshTokenStoreContract {
   }
 
   @Test
+  @DisplayName("SL198: a revocation racing a rotation never leaves a live token of the subject, in 200 rounds")
+  default void revocationAndRotationDoNotInterleave() throws Exception {
+    assumeTrue(implementsAtomicRotation());
+    RefreshTokenStore store = newStore();
+    for (int round = 0; round < RACE_ROUNDS; round++) {
+      String old = "old-" + round;
+      String next = "next-" + round;
+      Instant now = T0.plusSeconds(round);
+      store.save(new RefreshTokenRecord(old, TenantId.DEFAULT, ALICE, now, EXPIRY,
+          Optional.empty(), Optional.empty()));
+      RefreshTokenRecord successor = new RefreshTokenRecord(next, TenantId.DEFAULT, ALICE,
+          now, EXPIRY, Optional.empty(), Optional.empty());
+      ContractRace.<Object>run(2, i -> i == 0
+          ? () -> store.rotate(old, successor, now)
+          : () -> store.deleteBySubject(TenantId.DEFAULT, ALICE, now));
+      assertTrue(store.findByHash(old).isEmpty(), "round " + round);
+      assertTrue(store.findByHash(next).isEmpty(),
+          "round " + round + ": the successor must not survive the revocation");
+    }
+  }
+
+  @Test
+  @DisplayName("SL198: a record created before a racing revocation is never stored after it, in 200 rounds")
+  default void revocationAndGuardedSaveDoNotInterleave() throws Exception {
+    assumeTrue(implementsAtomicRotation());
+    RefreshTokenStore store = newStore();
+    for (int round = 0; round < RACE_ROUNDS; round++) {
+      String hash = "issued-" + round;
+      Instant revokedAt = T0.plusSeconds(round + 1L);
+      RefreshTokenRecord issued = new RefreshTokenRecord(hash, TenantId.DEFAULT, ALICE,
+          revokedAt.minusMillis(1), EXPIRY, Optional.empty(), Optional.empty());
+      ContractRace.<Object>run(2, i -> i == 0
+          ? () -> store.saveUnlessInvalidated(issued)
+          : () -> store.deleteBySubject(TenantId.DEFAULT, ALICE, revokedAt));
+      assertTrue(store.findByHash(hash).isEmpty(),
+          "round " + round + ": a record read before the revocation outlived it");
+    }
+  }
+
+  @Test
   @DisplayName("JS-SEC-129: invalid arguments of the atomic operations are rejected")
   default void atomicOperationsRejectInvalidArguments() {
     assumeTrue(implementsAtomicRotation());
@@ -488,5 +553,58 @@ public interface RefreshTokenStoreContract {
     assertThrows(NullPointerException.class,
         () -> store.deleteBySubject(TenantId.DEFAULT, null));
     assertThrows(NullPointerException.class, () -> store.purgeExpired(null));
+  }
+
+  // ── SL199: restart (the SB90 pattern) ─────────────────────────────────
+
+  /**
+   * The store after a restart, for the restart tests of SL199 (since 00.87.00); see
+   * {@link StoreRestart}. A durable store closes {@code store} and returns a new instance over
+   * the same storage; a store that lives as long as its process overrides
+   * {@link #processScoped()} instead. A binding that does neither fails the restart tests with
+   * {@link StoreRestart#UNDECLARED}.
+   *
+   * @param store the store the test wrote to
+   * @return the restarted store
+   * @since 00.87.00
+   */
+  default RefreshTokenStore reopen(RefreshTokenStore store) {
+    return store;
+  }
+
+  /**
+   * @return {@code true} for a store that lives as long as its process, whose restart tests then
+   *     read from the same instance; {@code false} (the default) for a durable store
+   * @since 00.87.00
+   */
+  default boolean processScoped() {
+    return false;
+  }
+
+  @Test
+  @DisplayName("SL199: the invalid-before mark and a rotation survive a restart")
+  default void sl199MarkAndRotationSurviveARestart() {
+    assumeTrue(implementsAtomicRotation());
+    RefreshTokenStore store = newStore();
+    store.save(token("bob-1", BOB));
+    assertTrue(store.rotate("bob-1", token("bob-2", BOB), T0.plusSeconds(10)));
+    store.save(token("alice-1", ALICE));
+    Instant revokedAt = T0.plusSeconds(100);
+    assertEquals(1, store.deleteBySubject(TenantId.DEFAULT, ALICE, revokedAt));
+
+    RefreshTokenStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    assertTrue(restarted.findByHash("alice-1").isEmpty(),
+        "a token deleted before the restart came back");
+    RefreshTokenRecord older = new RefreshTokenRecord("alice-older", TenantId.DEFAULT, ALICE,
+        revokedAt.minusMillis(1), EXPIRY, Optional.empty(), Optional.empty());
+    assertFalse(restarted.saveUnlessInvalidated(older),
+        "the invalid-before mark was lost in the restart");
+    assertTrue(restarted.findByHash("alice-older").isEmpty());
+    assertEquals(Optional.of("bob-2"), restarted.findByHash("bob-1").orElseThrow().replacedByHash(),
+        "the rotation was lost in the restart");
+    assertFalse(restarted.rotate("bob-1", token("bob-3", BOB), T0.plusSeconds(20)),
+        "a rotated record must stay spent after a restart");
+    assertTrue(restarted.findByHash("bob-2").isPresent());
   }
 }

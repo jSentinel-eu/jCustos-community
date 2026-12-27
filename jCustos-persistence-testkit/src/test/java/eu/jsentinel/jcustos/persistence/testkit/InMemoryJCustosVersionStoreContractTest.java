@@ -20,6 +20,12 @@ import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
 
 class InMemoryJCustosVersionStoreContractTest implements JCustosVersionStoreContract {
+
+  /** The store under test lives as long as its process; its restart tests read it again (SL199). */
+  @Override
+  public boolean processScoped() {
+    return true;
+  }
   @Override
   public JCustosVersionStore newStore() {
     return new InMemoryJCustosVersionStore();

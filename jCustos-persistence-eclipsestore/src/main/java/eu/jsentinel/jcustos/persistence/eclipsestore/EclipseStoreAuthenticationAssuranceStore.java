@@ -180,7 +180,7 @@ final class EclipseStoreAuthenticationAssuranceStore implements AuthenticationAs
     String key = keyOf(sessionId);
     requireNonNull(roles, "roles must not be null");
     requireNonNull(now, "now must not be null");
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       StoredAuthenticationAssurance stored = table().get(key);
       if (stored == null) {
         return Result.failure(new AssuranceStoreRefusal.NotFound());
@@ -219,21 +219,21 @@ final class EclipseStoreAuthenticationAssuranceStore implements AuthenticationAs
   @Override
   public boolean remove(SessionId sessionId) {
     String key = keyOf(sessionId);
-    return storage.write(() -> table().remove(key) != null);
+    return storage.writeRestriction(() -> table().remove(key) != null);
   }
 
   @Override
   public int removeAllFor(TenantId tenant, SubjectId subject) {
     String tenantValue = requireNonNull(tenant, "tenant must not be null").value();
     String subjectValue = requireNonNull(subject, "subject must not be null").value();
-    return storage.write(() -> table().removeIf(
+    return storage.writeRestriction(() -> table().removeIf(
         (key, stored) -> stored.belongsTo(tenantValue, subjectValue)));
   }
 
   @Override
   public int purgeUpdatedBefore(Instant cutoff) {
     requireNonNull(cutoff, "cutoff must not be null");
-    return storage.write(() -> table().removeIf(
+    return storage.writeRestriction(() -> table().removeIf(
         (key, stored) -> stored.updatedAt().isBefore(cutoff)));
   }
 

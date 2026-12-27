@@ -23,6 +23,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 
 /**
  * Boilerplate for every contract test that runs an Eclipse-Store-
@@ -35,7 +36,9 @@ import java.util.List;
  * {@code security-persistence-testkit}; the contract's
  * {@code newStore()} factory delegates into {@link #storage}. The
  * {@code newBoundedStore(int)} hooks (SB89) open a storage of their own through
- * {@link #boundedStorage(int)}.
+ * {@link #boundedStorage(int)}. The restart hooks {@code reopen(store)} (SB90, SL199) close
+ * {@link #storage} and open it again at the same directory through {@link #restart(Function)},
+ * so the store after the restart reads what the one before it wrote back from disk.
  */
 abstract class EclipseStoreContractTestBase {
 
@@ -73,5 +76,18 @@ abstract class EclipseStoreContractTestBase {
         tempDir.resolve("bounded-" + bounded.size()), maxEntries);
     bounded.add(small);
     return small;
+  }
+
+  /**
+   * Closes {@link #storage} and opens it again at the same directory: a real restart.
+   *
+   * @param view the store of the reopened storage the test reads from
+   * @param <S>  the store type
+   * @return the store of the reopened storage
+   */
+  protected <S> S restart(Function<EclipseStoreJCustosStorage, S> view) {
+    storage.close();
+    storage = EclipseStoreJCustosStorage.openAt(tempDir);
+    return view.apply(storage);
   }
 }

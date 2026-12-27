@@ -55,6 +55,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@link #markUsedKeepsRevocation()} or
  * {@link #markUsedDoesNotTouchOtherFields()}. There is no opt-out: a store
  * that fails them can lose a revocation.</p>
+ *
+ * <p>Restart (SL199, since 00.87.00): {@code sl199RevocationSurvivesARestart} restarts the
+ * store with {@link #reopen(ApiKeyStore)}: a revoked key is still revoked at its time, a
+ * deleted one stays deleted. A durable store overrides {@code reopen}, a store that lives as
+ * long as its process {@link #processScoped()}; a binding that does neither fails it (see
+ * {@link StoreRestart}).</p>
  */
 @DisplayName("ApiKeyStore — contract")
 public interface ApiKeyStoreContract {
@@ -299,5 +305,52 @@ public interface ApiKeyStoreContract {
         () -> store.revoke("", T0.plusSeconds(60)));
     assertThrows(IllegalArgumentException.class, () -> store.deleteByHash(""));
     assertThrows(NullPointerException.class, () -> store.purgeExpired(null));
+  }
+
+  // ── SL199: restart (the SB90 pattern) ─────────────────────────────────
+
+  /**
+   * The store after a restart, for the restart tests of SL199 (since 00.87.00); see
+   * {@link StoreRestart}. A durable store closes {@code store} and returns a new instance over
+   * the same storage; a store that lives as long as its process overrides
+   * {@link #processScoped()} instead. A binding that does neither fails the restart tests with
+   * {@link StoreRestart#UNDECLARED}.
+   *
+   * @param store the store the test wrote to
+   * @return the restarted store
+   * @since 00.87.00
+   */
+  default ApiKeyStore reopen(ApiKeyStore store) {
+    return store;
+  }
+
+  /**
+   * @return {@code true} for a store that lives as long as its process, whose restart tests then
+   *     read from the same instance; {@code false} (the default) for a durable store
+   * @since 00.87.00
+   */
+  default boolean processScoped() {
+    return false;
+  }
+
+  @Test
+  @DisplayName("SL199: a revoked key stays revoked and a deleted one deleted after a restart")
+  default void sl199RevocationSurvivesARestart() {
+    ApiKeyStore store = newStore();
+    store.save(key("h-revoked", ALICE, "ci"));
+    store.save(key("h-live", ALICE, "cli"));
+    store.save(key("h-deleted", BOB, "old"));
+    Instant revokedAt = T0.plusSeconds(10);
+    assertTrue(store.revoke("h-revoked", revokedAt));
+    assertTrue(store.deleteByHash("h-deleted"));
+
+    ApiKeyStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    ApiKeyRecord revoked = restarted.findByHash("h-revoked")
+        .orElseThrow(() -> new AssertionError("a revoked key was lost in the restart"));
+    assertTrue(revoked.isRevoked(), "a revoked key is valid again after a restart");
+    assertEquals(Optional.of(revokedAt), revoked.revokedAt());
+    assertTrue(restarted.findByHash("h-deleted").isEmpty(), "a deleted key came back");
+    assertFalse(restarted.findByHash("h-live").orElseThrow().isRevoked());
   }
 }

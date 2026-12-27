@@ -29,6 +29,12 @@ import org.junit.jupiter.api.DisplayName;
 @DisplayName("ObservableJCustosVersionStore - JCustosVersionStore contract")
 class ObservableJCustosVersionStoreContractTest implements JCustosVersionStoreContract {
 
+  /** The store under test lives as long as its process; its restart tests read it again (SL199). */
+  @Override
+  public boolean processScoped() {
+    return true;
+  }
+
   @Override
   public JCustosVersionStore newStore() {
     return new ObservableJCustosVersionStore(new InMemoryJCustosVersionStore());

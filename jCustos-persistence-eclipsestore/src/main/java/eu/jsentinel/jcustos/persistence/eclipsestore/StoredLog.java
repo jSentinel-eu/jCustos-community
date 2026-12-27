@@ -19,7 +19,6 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
@@ -36,7 +35,9 @@ import java.util.function.Predicate;
  * stored format.</p>
  *
  * <p>Like {@link StoredTable} the log does not write itself: it reports what
- * has to be stored to the sink handed to {@link #attach}. Readers hold the
+ * has to be stored to the {@link WriteJournal} handed to {@link #attach}, and
+ * it preserves the list of chunks and every chunk before it changes them, so
+ * that a failed write operation can be taken back (SL196). Readers hold the
  * storage's read lock, writers the write lock.</p>
  *
  * @param <E> element type
@@ -48,15 +49,25 @@ final class StoredLog<E> {
 
   private final ArrayList<ArrayList<E>> chunks = new ArrayList<>();
 
-  private transient Consumer<Object> changed;
+  private transient WriteJournal journal;
   private transient int size;
 
   StoredLog() {
   }
 
-  /** Builds the working state; called once per opened storage before the log is used. */
-  void attach(Consumer<Object> changedSink) {
-    this.changed = changedSink;
+  /**
+   * Builds the working state; called once per opened storage before the log is used.
+   *
+   * @param journal receives every object that has to be stored and the previous state of
+   *                every object about to change
+   */
+  void attach(WriteJournal journal) {
+    this.journal = journal;
+    recount();
+  }
+
+  /** Counts the elements again: after attaching, and after a failed write was taken back. */
+  private void recount() {
     int count = 0;
     for (ArrayList<E> chunk : chunks) {
       count += chunk.size();
@@ -64,19 +75,36 @@ final class StoredLog<E> {
     this.size = count;
   }
 
+  /** Preserves a chunk, or the list of chunks, before it changes (SL196). */
+  private void preserve(ArrayList<?> list) {
+    journal.preserve(list, () -> {
+      ArrayList<?> before = new ArrayList<>(list);
+      return () -> restore(list, before);
+    });
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <T> void restore(ArrayList<T> list, ArrayList<?> before) {
+    list.clear();
+    list.addAll((ArrayList<T>) before);
+  }
+
   int size() {
     return size;
   }
 
   void append(E element) {
+    journal.preserve(this, () -> this::recount); // runs after the chunks were restored
     ArrayList<E> last = chunks.isEmpty() ? null : chunks.get(chunks.size() - 1);
     if (last == null || last.size() >= CHUNK_SIZE) {
+      preserve(chunks);
       last = new ArrayList<>(CHUNK_SIZE);
       chunks.add(last);
-      changed.accept(chunks);
+      journal.changed(chunks);
     }
+    preserve(last);
     last.add(element);
-    changed.accept(last);
+    journal.changed(last);
     size++;
   }
 
@@ -109,24 +137,38 @@ final class StoredLog<E> {
   int removeIf(Predicate<E> filter) {
     int removed = 0;
     boolean chunkDropped = false;
+    journal.preserve(this, () -> this::recount); // runs after the chunks were restored
+    preserve(chunks);
     Iterator<ArrayList<E>> all = chunks.iterator();
     while (all.hasNext()) {
       ArrayList<E> chunk = all.next();
+      if (!anyMatches(chunk, filter)) {
+        continue;
+      }
+      preserve(chunk);
       int before = chunk.size();
-      if (chunk.removeIf(filter)) {
-        removed += before - chunk.size();
-        if (chunk.isEmpty()) {
-          all.remove();
-          chunkDropped = true;
-        } else {
-          changed.accept(chunk);
-        }
+      chunk.removeIf(filter);
+      removed += before - chunk.size();
+      if (chunk.isEmpty()) {
+        all.remove();
+        chunkDropped = true;
+      } else {
+        journal.changed(chunk);
       }
     }
     if (chunkDropped) {
-      changed.accept(chunks);
+      journal.changed(chunks);
     }
     size -= removed;
     return removed;
+  }
+
+  private static <E> boolean anyMatches(ArrayList<E> chunk, Predicate<E> filter) {
+    for (E element : chunk) {
+      if (filter.test(element)) {
+        return true;
+      }
+    }
+    return false;
   }
 }

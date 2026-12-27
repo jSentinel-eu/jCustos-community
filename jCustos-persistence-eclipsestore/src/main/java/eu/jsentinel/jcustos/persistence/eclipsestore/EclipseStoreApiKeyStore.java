@@ -87,7 +87,7 @@ final class EclipseStoreApiKeyStore implements ApiKeyStore {
   public boolean revoke(String keyHash, Instant at) {
     requireNonBlank(keyHash);
     requireNonNull(at, "at must not be null");
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       ApiKeyRecord prev = storage.tables().apiKeys.get(keyHash);
       if (prev == null || prev.isRevoked()) {
         return false;
@@ -100,13 +100,13 @@ final class EclipseStoreApiKeyStore implements ApiKeyStore {
   @Override
   public boolean deleteByHash(String keyHash) {
     requireNonBlank(keyHash);
-    return storage.write(() -> storage.tables().apiKeys.remove(keyHash) != null);
+    return storage.writeRestriction(() -> storage.tables().apiKeys.remove(keyHash) != null);
   }
 
   @Override
   public int purgeExpired(Instant now) {
     requireNonNull(now, "now must not be null");
-    return storage.write(() ->
+    return storage.writeRestriction(() ->
         storage.tables().apiKeys.removeIf((hash, record) -> record.isExpired(now)));
   }
 

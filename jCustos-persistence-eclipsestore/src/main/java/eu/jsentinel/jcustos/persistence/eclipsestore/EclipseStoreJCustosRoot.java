@@ -273,6 +273,32 @@ final class EclipseStoreJCustosRoot {
 
     Tables() {
     }
+
+    /**
+     * SL196: the fields a write operation may set - the tables created on first use - as they
+     * are now, and the action that sets them back, for the roll-back of a failed write.
+     *
+     * @return restores the fields to their present values
+     */
+    Runnable fieldRestorer() {
+      StoredTable<RememberMeTokenScope, Instant> rememberMeMarks = rememberMeInvalidBefore;
+      StoredTable<String, SingleUsePurposeTable> singleUse = singleUseTokens;
+      StoredTable<String, CredentialStatus> statuses = resetStatusBeforeReset;
+      StoredTable<TotpAccountKey, StoredTotpCredential> totp = totpCredentials;
+      StoredTable<WebAuthnCredentialKey, StoredWebAuthnCredential> webAuthn = webAuthnCredentials;
+      StoredTable<SecurityKeyAccountKey, StoredSecurityKeyAccountState> accountStates =
+          securityKeyAccountStates;
+      StoredTable<String, StoredAuthenticationAssurance> assurances = authenticationAssurances;
+      return () -> {
+        rememberMeInvalidBefore = rememberMeMarks;
+        singleUseTokens = singleUse;
+        resetStatusBeforeReset = statuses;
+        totpCredentials = totp;
+        webAuthnCredentials = webAuthn;
+        securityKeyAccountStates = accountStates;
+        authenticationAssurances = assurances;
+      };
+    }
   }
 
   /**
@@ -518,6 +544,46 @@ final class EclipseStoreJCustosRoot {
     }
 
     // ── writes; the caller holds the write lock ────────────────────────
+
+    /**
+     * SL196: the stored state of the bucket as it is now - its fields, the list of chunks and
+     * the events of every chunk - and the action that puts it back, for the roll-back of a
+     * failed write. The chunks keep their identity, so a restored bucket refers to the objects
+     * the storage holds; chunks added since are dropped with the list. Proportional to the
+     * events of the key, which {@code maxEventsPerKey} bounds.
+     *
+     * @return restores the bucket to its present state
+     */
+    Runnable restorer() {
+      ArrayList<Instant> earlierEvents = events;
+      ArrayList<ArrayList<Instant>> chunkList = eventChunks;
+      List<ArrayList<Instant>> chunksBefore = chunkList == null ? null : List.copyOf(chunkList);
+      List<List<Instant>> contentsBefore = new ArrayList<>();
+      if (chunksBefore != null) {
+        for (ArrayList<Instant> chunk : chunksBefore) {
+          contentsBefore.add(List.copyOf(chunk));
+        }
+      }
+      int skipBefore = headSkip;
+      long retentionBefore = retentionMillis;
+      Instant blockBefore = blockedUntil;
+      return () -> {
+        events = earlierEvents;
+        eventChunks = chunkList;
+        if (chunkList != null) {
+          chunkList.clear();
+          for (int i = 0; i < chunksBefore.size(); i++) {
+            ArrayList<Instant> chunk = chunksBefore.get(i);
+            chunk.clear();
+            chunk.addAll(contentsBefore.get(i));
+            chunkList.add(chunk);
+          }
+        }
+        headSkip = skipBefore;
+        retentionMillis = retentionBefore;
+        blockedUntil = blockBefore;
+      };
+    }
 
     /**
      * Inserts {@code at} behind every event that is not later, keeping the events ascending.

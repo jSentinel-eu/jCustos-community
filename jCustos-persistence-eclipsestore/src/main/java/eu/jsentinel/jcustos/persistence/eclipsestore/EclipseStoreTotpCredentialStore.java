@@ -135,7 +135,7 @@ final class EclipseStoreTotpCredentialStore implements TotpCredentialStore {
   @Override
   public boolean remove(TenantId tenant, SubjectId subject) {
     TotpAccountKey key = key(tenant, subject);
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       storage.raiseTotpRemovalEpoch();
       return table().remove(key) != null;
     });

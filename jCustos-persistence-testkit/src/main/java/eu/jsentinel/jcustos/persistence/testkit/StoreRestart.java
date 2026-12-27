@@ -21,7 +21,8 @@ import static org.junit.jupiter.api.Assertions.fail;
 /**
  * The restart hook of the contract suites (SB90, CWE-613, CWE-636):
  * {@code reopen(store)} and {@code processScoped()} of
- * {@link RefreshTokenFamilyStoreContract}.
+ * {@link RefreshTokenFamilyStoreContract}, and since 00.87.00 (SL199) of every contract of a
+ * store that keeps security state.
  *
  * <p>Until 00.84.x the default of {@code reopen} returned the store itself, so a
  * binding that forgot to override it got green restart tests that restarted
@@ -40,6 +41,14 @@ final class StoreRestart {
       + " the restart test would restart nothing - override reopen(store) for a durable store"
       + " (close it and return a new instance over the same storage), or processScoped() to"
       + " return true for a store that lives as long as its process";
+
+  /**
+   * Why a test that needs a second client of a shared backend is aborted when
+   * {@code secondNodeStore(store)} returned {@code store} itself (SL199, since 00.87.00).
+   */
+  static final String NOT_SHARED_BACKEND = "not a shared backend: secondNodeStore(store) returned"
+      + " the store under test itself, so the two-node tests prove atomicity within one instance"
+      + " only - override secondNodeStore(store) with a second client of the same backend";
 
   private StoreRestart() {
   }

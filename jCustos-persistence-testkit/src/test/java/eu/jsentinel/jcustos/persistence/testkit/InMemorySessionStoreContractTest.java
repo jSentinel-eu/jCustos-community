@@ -27,6 +27,12 @@ import java.util.Optional;
  */
 class InMemorySessionStoreContractTest implements SessionStoreContract {
 
+  /** The store under test lives as long as its process; its restart tests read it again (SL199). */
+  @Override
+  public boolean processScoped() {
+    return true;
+  }
+
   @Override
   public SessionStore newStore() {
     return new InMemorySessionStore();

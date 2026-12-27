@@ -57,6 +57,9 @@ final class EclipseStoreWebAuthnCredentialStore implements WebAuthnCredentialSto
   /** Diagnostic namespace of the per-account capacity code. */
   static final String ACCOUNT_CAPACITY_NAMESPACE = "persistence/webauthn-credential-store-account";
 
+  /** Identity under which the index is preserved for a failed write (SL196). */
+  private static final Object INDEX_PRESERVATION = new Object();
+
   private final EclipseStoreJCustosStorage storage;
   private final int maxKeysPerAccount;
 
@@ -105,6 +108,15 @@ final class EclipseStoreWebAuthnCredentialStore implements WebAuthnCredentialSto
     root.webAuthnKeysByAccount = index;
   }
 
+  /**
+   * SL196: should the running write operation fail, the index is rebuilt from the restored
+   * table. Called before the table changes, so that the rebuild runs after its restoration.
+   */
+  private void preserveIndex() {
+    EclipseStoreJCustosRoot root = storage.root();
+    storage.preserve(INDEX_PRESERVATION, () -> () -> rebuildIndex(root));
+  }
+
   @Override
   public Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> add(
       WebAuthnCredentialRecord record) {
@@ -116,6 +128,7 @@ final class EclipseStoreWebAuthnCredentialStore implements WebAuthnCredentialSto
     SecurityKeyAccountKey account = account(record.tenant(), record.subject(), record.rpId());
     StoredWebAuthnCredential stored = StoredWebAuthnCredential.of(record);
     return storage.write(() -> {
+      preserveIndex(); // SL196: rebuilt after a failed write was taken back
       if (table().containsKey(key)) {
         return Result.failure(new SecurityKeyStoreRefusal.Duplicate());
       }
@@ -172,6 +185,7 @@ final class EclipseStoreWebAuthnCredentialStore implements WebAuthnCredentialSto
     WebAuthnCredentialKey key = key(expected.rpId(), expected.credentialId());
     StoredWebAuthnCredential successor = StoredWebAuthnCredential.of(updated);
     return storage.write(() -> {
+      preserveIndex(); // SL196: rebuilt after a failed write was taken back
       StoredWebAuthnCredential stored = table().get(key);
       if (stored == null) {
         return Result.failure(new SecurityKeyStoreRefusal.NotFound());
@@ -197,7 +211,7 @@ final class EclipseStoreWebAuthnCredentialStore implements WebAuthnCredentialSto
     }
     SecurityKeyAccountKey account = account(tenant, subject, rpId);
     WebAuthnCredentialKey key = key(rpId, credentialId);
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       LinkedHashSet<WebAuthnCredentialKey> keys = byAccount().get(account);
       if (keys == null || !keys.contains(key)) {
         return Result.failure(new SecurityKeyStoreRefusal.NotFound());
@@ -227,7 +241,7 @@ final class EclipseStoreWebAuthnCredentialStore implements WebAuthnCredentialSto
   @Override
   public int removeAllFor(TenantId tenant, SubjectId subject, String rpId) {
     SecurityKeyAccountKey account = account(tenant, subject, rpId);
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       LinkedHashSet<WebAuthnCredentialKey> keys = byAccount().remove(account);
       if (keys == null) {
         return 0;

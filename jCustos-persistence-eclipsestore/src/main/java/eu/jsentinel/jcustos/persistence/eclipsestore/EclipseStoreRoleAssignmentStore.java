@@ -21,7 +21,9 @@ import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentStore;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -69,6 +71,8 @@ final class EclipseStoreRoleAssignmentStore implements RoleAssignmentStore {
         set = new LinkedHashSet<>();
         storage.tables().roleAssignments.put(key, set);
       }
+      // SL196: should the storage fail to write, the assignment is taken back
+      storage.preserve(set, preserveRoles(set));
       boolean added = set.add(role);
       if (added) {
         // the set is changed in place: it has to be stored itself, storing what
@@ -83,7 +87,7 @@ final class EclipseStoreRoleAssignmentStore implements RoleAssignmentStore {
   public boolean revokeRole(RoleAssignmentKey key, RoleName role) {
     requireNonNull(key, "key must not be null");
     requireNonNull(role, "role must not be null");
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       LinkedHashSet<RoleName> set = storage.tables().roleAssignments.get(key);
       if (set == null) {
         return false;
@@ -100,9 +104,20 @@ final class EclipseStoreRoleAssignmentStore implements RoleAssignmentStore {
     });
   }
 
+  /** @return the snapshot of a role set changed in place, for the roll-back of a failed write */
+  private static Supplier<Runnable> preserveRoles(LinkedHashSet<RoleName> set) {
+    return () -> {
+      List<RoleName> before = List.copyOf(set);
+      return () -> {
+        set.clear();
+        set.addAll(before);
+      };
+    };
+  }
+
   @Override
   public void clearRoles(RoleAssignmentKey key) {
     requireNonNull(key, "key must not be null");
-    storage.update(() -> storage.tables().roleAssignments.remove(key));
+    storage.updateRestriction(() -> storage.tables().roleAssignments.remove(key));
   }
 }

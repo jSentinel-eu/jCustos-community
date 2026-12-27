@@ -33,6 +33,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -49,6 +50,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * still updates the records it holds. A store that evicts its oldest record whatever its
  * status fails them. Every binding declares its bound; an unbounded store returns
  * {@code Optional.empty()}.
+ *
+ * <p>Restart (SL199, since 00.87.00): {@code sl199RevocationSurvivesARestart} restarts the
+ * store with {@link #reopen(SessionStore)}: a revoked session is not active again, a deleted one
+ * stays deleted and an active one is still there. A durable store overrides {@code reopen}, a
+ * store that lives as long as its process {@link #processScoped()}; a binding that does neither
+ * fails it (see {@link StoreRestart}).</p>
  */
 @DisplayName("SessionStore — contract")
 public interface SessionStoreContract {
@@ -331,5 +338,56 @@ public interface SessionStoreContract {
     SessionRecord touched = first.withLastActivityAt(first.lastActivityAt().plusSeconds(5));
     store.save(touched);
     assertEquals(Optional.of(touched), store.findById(new SessionId("r1")));
+  }
+
+  // ── SL199: restart (the SB90 pattern) ─────────────────────────────────
+
+  /**
+   * The store after a restart, for the restart tests of SL199 (since 00.87.00); see
+   * {@link StoreRestart}. A durable store closes {@code store} and returns a new instance over
+   * the same storage; a store that lives as long as its process overrides
+   * {@link #processScoped()} instead. A binding that does neither fails the restart tests with
+   * {@link StoreRestart#UNDECLARED}.
+   *
+   * @param store the store the test wrote to
+   * @return the restarted store
+   * @since 00.87.00
+   */
+  default SessionStore reopen(SessionStore store) {
+    return store;
+  }
+
+  /**
+   * @return {@code true} for a store that lives as long as its process, whose restart tests then
+   *     read from the same instance; {@code false} (the default) for a durable store
+   * @since 00.87.00
+   */
+  default boolean processScoped() {
+    return false;
+  }
+
+  @Test
+  @DisplayName("SL199: a revoked session stays revoked and a deleted one deleted after a restart")
+  default void sl199RevocationSurvivesARestart() {
+    SessionStore store = newStore();
+    SessionRecord active = sampleSession("sid-active", "alice", TenantId.DEFAULT);
+    SessionRecord revoked = sampleSession("sid-revoked", "alice", TenantId.DEFAULT);
+    SessionRecord deleted = sampleSession("sid-deleted", "alice", TenantId.DEFAULT);
+    store.save(active);
+    store.save(revoked);
+    store.save(deleted);
+    store.save(revoked.withStatus(SessionStatus.REVOKED));
+    assertTrue(store.delete(deleted.sessionId()));
+
+    SessionStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    assertNotEquals(Optional.of(SessionStatus.ACTIVE),
+        restarted.findById(revoked.sessionId()).map(SessionRecord::status),
+        "a revoked session is active again after a restart");
+    assertTrue(restarted.findById(deleted.sessionId()).isEmpty(),
+        "a deleted session came back after a restart");
+    assertEquals(Optional.of(SessionStatus.ACTIVE),
+        restarted.findById(active.sessionId()).map(SessionRecord::status),
+        "an active session was lost in the restart");
   }
 }

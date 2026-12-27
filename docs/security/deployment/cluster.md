@@ -419,6 +419,16 @@ locked for good. Keep the nodes synchronised (NTP); the contract tests check a s
 `RateLimitStoreContract` for a `RateLimitStore`, `SessionStoreContract` for a `SessionStore`.
 Implement the contract interface in a test class and return a fresh store from `newStore()`.
 
+Since 00.87.00 (SL199) these contracts, and those of the refresh-token, remember-me, role,
+API-key, credential and security-version stores, also restart the store: override
+`reopen(store)` to close the store and return a new instance over the same backend, so the
+tests can check that lockouts, blocks, invalid-before marks, revocations and versions survive.
+A store that lives only as long as its process returns `true` from `processScoped()` instead; a
+binding that does neither fails the restart tests. For the two-node tests, override
+`secondNodeStore(store)` with a second client of the same backend: while it returns the store
+itself, `sl199SecondNodeIsASharedBackend` is reported as aborted ("not a shared backend") and
+the two-node tests prove atomicity within one instance only.
+
 Since 00.86.00 (S2b) the security-key stores have contracts as well:
 `WebAuthnCredentialStoreContract`, `SecurityKeyAccountStateStoreContract`,
 `AuthenticationAssuranceStoreContract`, and, over a `SingleUseTokenStore`,

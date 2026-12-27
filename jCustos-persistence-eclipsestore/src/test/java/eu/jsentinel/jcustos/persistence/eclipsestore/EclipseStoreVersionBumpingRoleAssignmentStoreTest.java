@@ -47,6 +47,13 @@ class EclipseStoreVersionBumpingRoleAssignmentStoreTest
     extends EclipseStoreContractTestBase
     implements RoleAssignmentStoreContract {
 
+  /** Closes the storage and opens it again at the same directory: a real restart (SL199). */
+  @Override
+  public RoleAssignmentStore reopen(RoleAssignmentStore store) {
+    return restart(reopened -> new VersionBumpingRoleAssignmentStore(
+        reopened.roleAssignmentStore(), reopened.securityVersionStore()));
+  }
+
   private static final RoleName OFFICE = new RoleName("office");
   private static final SubjectId ALICE = new SubjectId("alice");
   private static final RoleAssignmentKey ALICE_ROLES =

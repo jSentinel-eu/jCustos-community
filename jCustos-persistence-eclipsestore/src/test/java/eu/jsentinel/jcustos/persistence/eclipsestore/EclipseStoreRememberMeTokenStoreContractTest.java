@@ -23,6 +23,12 @@ class EclipseStoreRememberMeTokenStoreContractTest
     extends EclipseStoreContractTestBase
     implements RememberMeTokenStoreContract {
 
+  /** Closes the storage and opens it again at the same directory: a real restart (SL199). */
+  @Override
+  public RememberMeTokenStore reopen(RememberMeTokenStore store) {
+    return restart(EclipseStoreJCustosStorage::rememberMeTokenStore);
+  }
+
   @Override
   public RememberMeTokenStore newStore() {
     return storage.rememberMeTokenStore();

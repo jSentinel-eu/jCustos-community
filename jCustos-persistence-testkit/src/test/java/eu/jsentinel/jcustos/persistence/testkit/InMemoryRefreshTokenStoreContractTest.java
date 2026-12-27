@@ -22,6 +22,12 @@ import eu.jsentinel.jcustos.authentication.RefreshTokenStore;
 import java.util.Optional;
 
 class InMemoryRefreshTokenStoreContractTest implements RefreshTokenStoreContract {
+
+  /** The store under test lives as long as its process; its restart tests read it again (SL199). */
+  @Override
+  public boolean processScoped() {
+    return true;
+  }
   @Override
   public RefreshTokenStore newStore() {
     return new InMemoryRefreshTokenStore();

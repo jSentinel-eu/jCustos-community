@@ -28,7 +28,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -82,8 +85,27 @@ import static java.util.Objects.requireNonNull;
  * {@code LoginAttemptAdministration}; the unlock is written through and survives a
  * restart as well, and the overview lists the surviving lockouts right after a
  * restart, before any attempt has run.</p>
+ *
+ * <p>SL196 (CWE-460), decision SL196-D1: when the transaction of an operation fails, an
+ * operation that cannot lift a lockout keeps its effect in the working state and is stored with
+ * the next successful write - an attempt begun, a failure counted, a success (which never lifts
+ * a live lockout), an abandoned attempt, the operator overview. {@link #reset} and
+ * {@link #resetAccount}, which can lift a lockout, are taken back: the counters of the keys they
+ * touched are put back into the working state from the restored table; the working state of
+ * every other key, its attempts in flight included, stays as it is.</p>
  */
 final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
+
+  /**
+   * {@link #mutate} of an operation that cannot lift a lockout (decision SL196-D1): it counts
+   * against a key, releases the attempt in flight of a request that has ended, or clears a
+   * counter below the threshold after a correct password. Kept when the transaction fails.
+   */
+  private static final boolean RESTRICTION = true;
+  /** {@link #mutate} of an operation that can lift a lockout; taken back when the transaction fails. */
+  private static final boolean RELIEF = false;
+  /** Identity under which the working state is preserved for a failed write (SL196). */
+  private static final Object RUNTIME_PRESERVATION = new Object();
 
   private final EclipseStoreJCustosStorage storage;
   private final int maxEntries;
@@ -122,7 +144,7 @@ final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
     requireNonNull(key, "key must not be null");
     requireNonNull(now, "now must not be null");
     requireNonNull(limits, "limits must not be null");
-    return mutate(key, live -> live.tryBeginAttempt(key, now, limits));
+    return mutate(key, RESTRICTION, live -> live.tryBeginAttempt(key, now, limits));
   }
 
   @Override
@@ -130,7 +152,7 @@ final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
     requireNonNull(key, "key must not be null");
     requireNonNull(now, "now must not be null");
     requireNonNull(limits, "limits must not be null");
-    return mutate(key, live -> live.completeFailure(key, now, limits));
+    return mutate(key, RESTRICTION, live -> live.completeFailure(key, now, limits));
   }
 
   @Override
@@ -138,14 +160,17 @@ final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
     requireNonNull(key, "key must not be null");
     requireNonNull(now, "now must not be null");
     requireNonNull(limits, "limits must not be null");
-    return mutate(key, live -> live.completeSuccess(key, now, limits));
+    // SL196: a success never lifts a live lockout (JS-SEC-123); it clears a counter below the
+    // threshold after the password was proven, which may stay in force when the storage fails
+    return mutate(key, RESTRICTION, live -> live.completeSuccess(key, now, limits));
   }
 
   @Override
   public void abandonAttempt(LoginAttemptKey key, Instant now) {
     requireNonNull(key, "key must not be null");
     requireNonNull(now, "now must not be null");
-    mutate(key, live -> {
+    // SL196: releases the reservation of a request that has ended; it lifts no counter
+    mutate(key, RESTRICTION, live -> {
       live.abandonAttempt(key, now);
       return null;
     });
@@ -157,7 +182,7 @@ final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
   public void recordFailure(LoginAttemptKey key, Instant at) {
     requireNonNull(key, "key must not be null");
     requireNonNull(at, "at must not be null");
-    mutate(key, live -> {
+    mutate(key, RESTRICTION, live -> {
       live.recordFailure(key, at);
       return null;
     });
@@ -184,7 +209,7 @@ final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
   @Override
   public void reset(LoginAttemptKey key) {
     requireNonNull(key, "key must not be null");
-    mutate(key, live -> {
+    mutate(key, RELIEF, live -> {
       live.reset(key);
       return null;
     });
@@ -204,14 +229,16 @@ final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
     requireNonNull(now, "now must not be null");
     LoginAttemptKey account = LoginAttemptKey.forAccount(tenant, canonicalUserName);
     String tupleUserId = LoginAttemptKey.accountUserId(canonicalUserName);
+    Predicate<LoginAttemptKey> ofAccount = key -> key.equals(account)
+        || (key.tenant().equals(account.tenant()) && key.userId().equals(tupleUserId));
+    // SL196: an operator unlock lifts lockouts - taken back with the storage, for this account
     return storage.write(() -> {
-      WorkingState runtime = runtime();
+      WorkingState runtime = preservedRuntime(live -> restoreCounters(live, ofAccount));
       int cleared = runtime.live.resetAccount(tenant, canonicalUserName, now);
       StoredTable<LoginAttemptKey, LoginAttemptLedger> persistent = storage.tables().loginAttempts;
       removeDropped(runtime, persistent);
       // the working state holds no counter for these keys any more; neither does the storage
-      persistent.removeIf((key, ledger) -> key.equals(account)
-          || (key.tenant().equals(account.tenant()) && key.userId().equals(tupleUserId)));
+      persistent.removeIf((key, ledger) -> ofAccount.test(key));
       return cleared;
     });
   }
@@ -233,8 +260,9 @@ final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
       throw new IllegalArgumentException("limit must be >= 1: " + limit);
     }
     // the write lock: the first call after a restart builds the working state, and adopting the
-    // limits may let it drop counters that have run out, which the persistent copy follows
-    return storage.write(() -> {
+    // limits may let it drop counters that have run out, which the persistent copy follows.
+    // SL196: that drops only what has expired and lifts no lockout - kept when the storage fails
+    return storage.writeRestriction(() -> {
       WorkingState runtime = runtime();
       List<LockedKey> locked = runtime.live.lockedKeys(now, limit, accountLimits, addressLimits);
       removeDropped(runtime, storage.tables().loginAttempts);
@@ -258,7 +286,7 @@ final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
     if (limit < 1) {
       throw new IllegalArgumentException("limit must be >= 1: " + limit);
     }
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> { // SL196: as above
       WorkingState runtime = runtime();
       List<LockedKey> locked =
           runtime.live.lockedKeys(now, limit, accountLimits, addressLimits, tenant);
@@ -275,9 +303,12 @@ final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
    * because it expired or had to make room. Only those entries are written (JS-SEC-125) - until
    * 00.84.00 every failed login rewrote the map of all tracked keys.
    */
-  private <R> R mutate(LoginAttemptKey key, Function<InMemoryLoginAttemptStore, R> operation) {
-    return storage.write(() -> {
-      WorkingState runtime = runtime();
+  private <R> R mutate(LoginAttemptKey key, boolean restriction,
+                       Function<InMemoryLoginAttemptStore, R> operation) {
+    Supplier<R> write = () -> {
+      WorkingState runtime = restriction
+          ? runtime()
+          : preservedRuntime(live -> restoreCounter(live, key));
       R result = operation.apply(runtime.live);
       StoredTable<LoginAttemptKey, LoginAttemptLedger> persistent = storage.tables().loginAttempts;
       removeDropped(runtime, persistent);
@@ -294,7 +325,52 @@ final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
         persistent.remove(key);
       }
       return result;
+    };
+    // SL196, decision SL196-D1: what cannot lift a lockout keeps its effect when the storage
+    // cannot write; what can lift one is taken back with the storage
+    return restriction ? storage.writeRestriction(write) : storage.write(write);
+  }
+
+  /**
+   * SL196: the working state, preserved for a failed write of an operation that can lift a
+   * lockout. Should the transaction fail, {@code resync} puts the counters of the keys the
+   * operation touched back into the working state from the restored table - after the table,
+   * as it is preserved before the table changes. Every other key keeps its working state,
+   * including its attempts in flight: a failed unlock of one account does not open the gate of
+   * the attempts in flight of any other key. A touched key whose counter is put back loses its
+   * own attempts in flight, as after a restart.
+   *
+   * @param resync puts the touched counters back; runs on the working state, if there is one
+   */
+  private WorkingState preservedRuntime(Consumer<InMemoryLoginAttemptStore> resync) {
+    EclipseStoreJCustosRoot root = storage.root();
+    storage.preserve(RUNTIME_PRESERVATION, () -> () -> {
+      WorkingState runtime = root.loginAttemptRuntime;
+      if (runtime != null) {
+        resync.accept(runtime.live);
+      }
     });
+    return runtime();
+  }
+
+  /** Puts the persisted counter of {@code key}, if there is one, back into {@code live}. */
+  private void restoreCounter(InMemoryLoginAttemptStore live, LoginAttemptKey key) {
+    LoginAttemptLedger ledger = storage.tables().loginAttempts.get(key);
+    if (ledger != null) {
+      live.restore(key, ledger.count(), ledger.lastFailureAt());
+    }
+  }
+
+  /** Puts the persisted counters of the keys matching {@code touched} back into {@code live}. */
+  private void restoreCounters(InMemoryLoginAttemptStore live,
+                               Predicate<LoginAttemptKey> touched) {
+    StoredTable<LoginAttemptKey, LoginAttemptLedger> persistent = storage.tables().loginAttempts;
+    for (LoginAttemptKey key : persistent.keys()) {
+      if (touched.test(key)) {
+        LoginAttemptLedger ledger = persistent.get(key);
+        live.restore(key, ledger.count(), ledger.lastFailureAt());
+      }
+    }
   }
 
   /** Returns the working state, building it from the persistent table on first use. */

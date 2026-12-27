@@ -47,7 +47,7 @@ final class EclipseStoreJCustosVersionStore implements JCustosVersionStore {
   @Override
   public JCustosVersion increment(JCustosVersionKey key) {
     requireNonNull(key, "key must not be null");
-    return storage.write(() -> {
+    return storage.writeRestriction(() -> {
       JCustosVersion prev = storage.tables().securityVersions.get(key);
       JCustosVersion next = prev == null
           ? JCustosVersion.INITIAL.next()

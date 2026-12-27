@@ -25,6 +25,12 @@ class EclipseStoreRateLimitStoreContractTest
     extends EclipseStoreContractTestBase
     implements RateLimitStoreContract {
 
+  /** Closes the storage and opens it again at the same directory: a real restart (SL199). */
+  @Override
+  public RateLimitStore reopen(RateLimitStore store) {
+    return restart(EclipseStoreJCustosStorage::rateLimitStore);
+  }
+
   @Override
   public RateLimitStore newStore() {
     return storage.rateLimitStore();

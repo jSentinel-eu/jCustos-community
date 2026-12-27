@@ -25,7 +25,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiPredicate;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -64,10 +63,16 @@ import java.util.function.Predicate;
  * an Eclipse-Store refactoring mapping.</p>
  *
  * <p>The table does not write. It reports the objects that have to be stored
- * to the sink handed to {@link #attach} —
+ * to the {@link WriteJournal} handed to {@link #attach} —
  * {@link EclipseStoreJCustosStorage} collects them and stores them in one
- * transaction at the end of the write operation. It is not thread-safe
- * either: readers hold the storage's read lock, writers the write lock.</p>
+ * transaction at the end of the write operation. Before it changes a stored
+ * object - the directory, a group, a segment, a slot - it preserves the
+ * object's previous state with the journal; should the transaction fail, the
+ * storage puts those objects back and the table rebuilds its index from the
+ * restored segments (SL196, CWE-460). The order of use that {@link #touch}
+ * kept is lost then: the index follows the insertion order again, as after a
+ * restart. It is not thread-safe either: readers hold the storage's read
+ * lock, writers the write lock.</p>
  *
  * @param <K> key type; {@code equals}/{@code hashCode} as for any map key
  * @param <V> value type
@@ -111,7 +116,7 @@ final class StoredTable<K, V> {
   // ── working state: not persisted, rebuilt by attach ────────────────
   private transient LinkedHashMap<K, Slot<V>> index;
   private transient long nextSequence;
-  private transient Consumer<Object> changed;
+  private transient WriteJournal journal;
   private transient Function<V, Instant> deadline;
   /** No entry has a deadline before this instant; {@code null} when that is not known. */
   private transient Instant noDeadlineBefore;
@@ -128,14 +133,24 @@ final class StoredTable<K, V> {
    * Builds the working state. Called once per opened storage, before the
    * table is used; a table created in this process is attached the same way.
    *
-   * @param changedSink receives every object that has to be stored
-   * @param deadlineOf  the instant from which a value is dead and may be
-   *                    dropped by {@link #dropDead}; {@code null} for a table
-   *                    whose values do not expire
+   * @param journal    receives every object that has to be stored and the
+   *                   previous state of every object about to change
+   * @param deadlineOf the instant from which a value is dead and may be
+   *                   dropped by {@link #dropDead}; {@code null} for a table
+   *                   whose values do not expire
    */
-  void attach(Consumer<Object> changedSink, Function<V, Instant> deadlineOf) {
-    this.changed = changedSink;
+  void attach(WriteJournal journal, Function<V, Instant> deadlineOf) {
+    this.journal = journal;
     this.deadline = deadlineOf;
+    reindex();
+  }
+
+  /**
+   * Rebuilds the index, the next sequence number and the slots' segment numbers from the
+   * segments, and forgets the earliest deadline - the working state after a restart. Runs when
+   * the table is attached and when the storage took back a failed write operation (SL196).
+   */
+  private void reindex() {
     this.noDeadlineBefore = null;
     List<Map.Entry<K, Slot<V>>> all = new ArrayList<>();
     for (int segment = 0; segment < SEGMENTS; segment++) {
@@ -168,17 +183,57 @@ final class StoredTable<K, V> {
     int groupNumber = number / SEGMENTS_PER_GROUP;
     HashMap<K, Slot<V>>[] group = segments[groupNumber];
     if (group == null) {
+      preserveArray(segments);
       group = new HashMap[SEGMENTS_PER_GROUP];
       segments[groupNumber] = group;
-      changed.accept(segments);
+      journal.changed(segments);
     }
     HashMap<K, Slot<V>> entries = group[number % SEGMENTS_PER_GROUP];
     if (entries == null) {
+      preserveArray(group);
       entries = new HashMap<>(4);
       group[number % SEGMENTS_PER_GROUP] = entries;
-      changed.accept(group);
+      journal.changed(group);
     }
     return entries;
+  }
+
+  // ── preservation for a failed write operation (SL196) ──────────────
+
+  /**
+   * Preserves the key set of the table: should the write operation fail, the index is rebuilt
+   * after the segments were restored. Called before the first change of a segment, so that the
+   * rebuild runs after their restoration.
+   */
+  private void preserveKeys() {
+    journal.preserve(this, () -> this::reindex);
+  }
+
+  /** Preserves the entries of a segment before one is added or removed. */
+  private void preserveSegment(HashMap<K, Slot<V>> segment) {
+    journal.preserve(segment, () -> {
+      HashMap<K, Slot<V>> before = new HashMap<>(segment);
+      return () -> {
+        segment.clear();
+        segment.putAll(before);
+      };
+    });
+  }
+
+  /** Preserves the directory or a group before a new group or segment is set into it. */
+  private void preserveArray(Object[] array) {
+    journal.preserve(array, () -> {
+      Object[] before = array.clone();
+      return () -> System.arraycopy(before, 0, array, 0, before.length);
+    });
+  }
+
+  /** Preserves the value of a slot before it is replaced. */
+  private void preserveSlot(Slot<V> slot) {
+    journal.preserve(slot, () -> {
+      V before = slot.value;
+      return () -> slot.value = before;
+    });
   }
 
   // ── reads ──────────────────────────────────────────────────────────
@@ -238,28 +293,34 @@ final class StoredTable<K, V> {
     Slot<V> slot = index.get(key);
     if (slot != null) {
       V previous = slot.value;
+      preserveSlot(slot);
       slot.value = value;
-      changed.accept(slot);
+      journal.changed(slot);
       return previous;
     }
+    preserveKeys();
     slot = new Slot<>(nextSequence++, value);
     slot.segment = (int) (slot.sequence % SEGMENTS); // round robin: every segment gets its share
     HashMap<K, Slot<V>> entries = segmentForInsert(slot.segment);
+    preserveSegment(entries);
     entries.put(key, slot);
     index.put(key, slot);
-    changed.accept(entries);
+    journal.changed(entries);
     return null;
   }
 
   /** @return the removed value, or {@code null} when the key was unknown */
   V remove(K key) {
-    Slot<V> slot = index.remove(key);
+    Slot<V> slot = index.get(key);
     if (slot == null) {
       return null;
     }
+    preserveKeys();
+    index.remove(key);
     HashMap<K, Slot<V>> entries = segment(slot.segment);
+    preserveSegment(entries);
     entries.remove(key);
-    changed.accept(entries);
+    journal.changed(entries);
     return slot.value;
   }
 
@@ -271,10 +332,12 @@ final class StoredTable<K, V> {
       Map.Entry<K, Slot<V>> entry = entries.next();
       Slot<V> slot = entry.getValue();
       if (filter.test(entry.getKey(), slot.value)) {
+        preserveKeys();
         entries.remove();
         HashMap<K, Slot<V>> segment = segment(slot.segment);
+        preserveSegment(segment);
         segment.remove(entry.getKey());
-        changed.accept(segment);
+        journal.changed(segment);
         removed++;
       }
     }
@@ -382,10 +445,12 @@ final class StoredTable<K, V> {
       Map.Entry<K, Slot<V>> entry = entries.next();
       Slot<V> slot = entry.getValue();
       if (evictable.test(slot.value)) {
+        preserveKeys();
         entries.remove();
         HashMap<K, Slot<V>> segment = segment(slot.segment);
+        preserveSegment(segment);
         segment.remove(entry.getKey());
-        changed.accept(segment);
+        journal.changed(segment);
         evicted++;
       }
     }
