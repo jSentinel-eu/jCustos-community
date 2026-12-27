@@ -238,9 +238,10 @@ public class AuditView extends Composite<VerticalLayout> {
       case SessionCreated e -> "session=" + sessionRef(e.sessionId());
       case SessionInvalidated e -> "session=" + sessionRef(e.sessionId())
           + " reason=" + e.reason();
-      case RoleAssigned e -> "role=" + e.role();
-      case RoleRevoked e -> "role=" + e.role();
-      case UserCreated e -> "role=" + nullToDash(e.role());
+      // SL114: every change of the role administration names its actor; "-" is the system
+      case RoleAssigned e -> "role=" + e.role() + " by=" + nullToDash(e.assignedBy());
+      case RoleRevoked e -> "role=" + e.role() + " by=" + nullToDash(e.revokedBy());
+      case UserCreated e -> "role=" + nullToDash(e.role()) + " by=" + nullToDash(e.createdBy());
       case UserDeleted e -> "by=" + nullToDash(e.deletedBy());
       default -> event.toString();
     };

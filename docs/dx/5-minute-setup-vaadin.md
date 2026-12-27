@@ -195,7 +195,13 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
   login therefore fails once and works on the next reload.
 - **Session cookie.** Give the application its own cookie name in `web.xml`
   (`<cookie-config><name>MYAPP_SESSION</name><http-only>true</http-only><secure>true</secure>`),
-  never the shared `JSESSIONID`.
+  never the shared `JSESSIONID`, and let the session id travel in that cookie alone: add
+  `<tracking-mode>COOKIE</tracking-mode>` after `</cookie-config>` inside `<session-config>`
+  (SL116). Without it Jetty 12 also accepts `;jsessionid=<id>` in the URL and writes the id into
+  URLs it encodes - `HttpOnly`, `Secure` and `SameSite` protect the cookie only, so an id in the
+  URL leaks into access logs, the browser history and `Referer` headers, and a link can start a
+  visitor's first request in a session the sender knows. The Vaadin demos and the `jcustos-vaadin`
+  skill template declare the element.
 - **Unhandled errors.** The starter's `JCustosErrorHandler` (experimental, see below; installed
   by `VaadinJCustosStarter.serviceInit(...)`): an exception that escapes a listener shows the
   user a reference instead of its message, and the log keeps the stack trace under that

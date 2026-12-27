@@ -268,7 +268,8 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
 
   @Override
   public Result<{{SUBJECT_TYPE}}, UserDirectoryError> createUser(String username, String plaintextPassword,
-                                                     String name, Set<AuthorizationRole> roles) {
+                                                     String name, Set<AuthorizationRole> roles,
+                                                     String actorId) {
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(plaintextPassword, "plaintextPassword");
     Objects.requireNonNull(name, "name");
@@ -277,26 +278,36 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     if (!passesPasswordPolicy(plaintextPassword)) {
       return Result.failure(UserDirectoryError.PASSWORD_POLICY_VIOLATION);
     }
-    return createAccount(username, plaintextPassword, name, roles);
+    return createAccount(username, plaintextPassword, name, roles, actorId);
   }
 
   /** Issues the id and stores the account under the lock (RF10, SB38-B). */
   private synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> createAccount(String username,
                                                                       String plaintextPassword,
                                                                       String name,
-                                                                      Set<AuthorizationRole> roles) {
+                                                                      Set<AuthorizationRole> roles,
+                                                                      String actorId) {
     if (byUsername.containsKey(username)) {
       return Result.failure(UserDirectoryError.USERNAME_TAKEN);
     }
     EnumSet<AuthorizationRole> roleSet = EnumSet.noneOf(AuthorizationRole.class);
     roleSet.addAll(roles);
     {{SUBJECT_TYPE}} created = new {{SUBJECT_TYPE}}(highestIssuedId + 1, name, roleSet);
-    addUser(username, plaintextPassword, created);
+    storeAccount(username, plaintextPassword, created, actorId);
     return Result.success(created);
   }
 
   @Override
   public synchronized void addUser(String username, String plaintextPassword, {{SUBJECT_TYPE}} user) {
+    // SL114: the start accounts are the system's - the only accounts audited without an actor
+    storeAccount(username, plaintextPassword, user, null);
+  }
+
+  /**
+   * Hashes the password and stores the account; audits {@code UserCreated} with
+   * {@code actorId} as {@code createdBy} (SL114). The caller holds the lock.
+   */
+  private void storeAccount(String username, String plaintextPassword, {{SUBJECT_TYPE}} user, String actorId) {
     Objects.requireNonNull(username);
     Objects.requireNonNull(plaintextPassword);
     Objects.requireNonNull(user);
@@ -309,7 +320,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
       Arrays.fill(raw, '\0');
     }
     commit(next -> next.put(username, new StoredUser(user, hash)), user.id());
-    audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
+    audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), actorId));
   }
 
   @Override
@@ -319,7 +330,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   }
 
   @Override
-  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> deleteUser(Long id) {
+  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> deleteUser(Long id, String actorId) {
     {{SUBJECT_TYPE}} current = id == null ? null : byId.get(id);
     if (current == null) {
       return Result.failure(UserDirectoryError.UNKNOWN_USER);
@@ -332,13 +343,14 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
         .map(Map.Entry::getKey).findFirst().orElse(null);
     commit(next -> next.values().removeIf(stored -> stored.user().equals(current)), highestIssuedId);
     if (username != null) {
-      audit(new UserDeleted(Instant.now(Clock.systemUTC()), username, null));
+      audit(new UserDeleted(Instant.now(Clock.systemUTC()), username, actorId));
     }
     return Result.success(current);
   }
 
   @Override
-  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> assignRole(Long id, AuthorizationRole role) {
+  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> assignRole(Long id, AuthorizationRole role,
+                                                                  String actorId) {
     Objects.requireNonNull(role, "role");
     {{SUBJECT_TYPE}} current = id == null ? null : byId.get(id);
     if (current == null) {
@@ -352,12 +364,13 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     {{SUBJECT_TYPE}} changed = new {{SUBJECT_TYPE}}(current.id(), current.name(), next);
     commit(accounts -> replace(accounts, current, changed), highestIssuedId);
     audit(new RoleAssigned(Instant.now(Clock.systemUTC()),
-        current.id().toString(), role.name(), null));
+        current.id().toString(), role.name(), actorId));
     return Result.success(changed);
   }
 
   @Override
-  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> revokeRole(Long id, AuthorizationRole role) {
+  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> revokeRole(Long id, AuthorizationRole role,
+                                                                  String actorId) {
     Objects.requireNonNull(role, "role");
     {{SUBJECT_TYPE}} current = id == null ? null : byId.get(id);
     if (current == null) {
@@ -374,7 +387,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     {{SUBJECT_TYPE}} changed = new {{SUBJECT_TYPE}}(current.id(), current.name(), next);
     commit(accounts -> replace(accounts, current, changed), highestIssuedId);
     audit(new RoleRevoked(Instant.now(Clock.systemUTC()),
-        current.id().toString(), role.name(), null));
+        current.id().toString(), role.name(), actorId));
     return Result.success(changed);
   }
 

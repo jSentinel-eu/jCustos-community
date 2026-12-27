@@ -143,7 +143,8 @@ src/main/java/<base>/
 │   ├── services/
 │   │   ├── My<...>AuthenticationService.java ← @JCustosAutoService
 │   │   ├── My<...>AuthorizationService.java  ← @JCustosAutoService
-│   │   └── SessionStoreProvider.java
+│   │   ├── SessionStoreProvider.java
+│   │   └── SessionInventory.java         ← the record of an ended session leaves the store (SL107)
 │   └── bootstrap/
 │       └── JCustosBootstrapInitListener.java ← VaadinServiceInitListener: bootstrap once, then VaadinJCustosStarter.serviceInit(event, MyLoginView.class)
 └── views/
@@ -317,10 +318,11 @@ Template-to-target file mapping (apply after substitution):
 | `AuthenticationService.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/services/{{SUBJECT_PREFIX}}AuthenticationService.java` |
 | `AuthorizationService.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/services/{{SUBJECT_PREFIX}}AuthorizationService.java` |
 | `SessionStoreProvider.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/services/SessionStoreProvider.java` |
+| `SessionInventory.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/services/SessionInventory.java` |
 | `BootstrapExtension.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/BootstrapExtension.java` |
 | `BootstrapBuilder.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/BootstrapBuilder.java` |
 | `DefaultBootstrapExtension.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/DefaultBootstrapExtension.java` |
-| `JCustosBootstrapInitListener.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/JCustosBootstrapInitListener.java` |
+| `JSentinelBootstrapInitListener.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/JCustosBootstrapInitListener.java` |
 | `services-BootstrapExtension.tmpl` | `src/main/resources/META-INF/services/{{BASE_PACKAGE}}.security.bootstrap.BootstrapExtension` |
 | `LoginListenerImpl.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/{{SUBJECT_PREFIX}}LoginListener.java` |
 | `MyLoginView.java.tmpl` | `src/main/java/{{BASE_PATH}}/views/{{SUBJECT_PREFIX}}LoginView.java` |
@@ -701,6 +703,25 @@ the lifetime of the JVM. Do not enable the idle sweep: nothing advances
 `lastActivityAt` (SB71). Projects generated from an older version of
 this skill apply both changes to their own copies.
 
+Since 00.87.00 (SL107, CWE-613, CWE-770) the record of a session that
+ends leaves the store. `SessionInventory` holds the rule: the login view
+notes the record id in the Vaadin session (`SessionInventory.remember`),
+`MainLayout`'s "Sign out" removes the `ACTIVE` record before it calls the
+logout service, and `JCustosBootstrapInitListener` registers
+`SessionInventory::forgetEndedSession` as session-destroy listener on
+every Vaadin service, so a session the container ends (idle timeout,
+invalidation) takes its record with it. A `REVOKED` record - an
+administrator's revocation - stays until the sweep drops it: it tells
+every node to refuse the session. A sign-out deletes the record rather
+than marking it `REVOKED` (decision SL107-D1): a persistent store never
+evicts a `REVOKED` record within its retention, so a mark per sign-out
+would let any signed-in user fill the store until new logins are refused.
+Until 00.86.00 an ended session stayed `ACTIVE` in `/admin/sessions` for
+good. Projects generated from an older version take
+`SessionInventory.java.tmpl`, `MyLoginView.java.tmpl`, `MainLayout.java.tmpl`
+and `JSentinelBootstrapInitListener.java.tmpl` again, or add the three calls
+to their own copies.
+
 ### Role changes end the user's sessions
 
 Since 00.84.30 (SB31, CWE-613, CWE-863) a role change reaches the
@@ -811,6 +832,26 @@ from an earlier version: take `UserDirectory.java.tmpl`,
 `UserDirectoryError.java.tmpl`, `InMemoryUserDirectory.java.tmpl` and
 `AdminRolesView.java.tmpl` again; a directory of your own changes the
 three return types.
+
+### Every change of the role administration names its administrator
+
+Since 00.87.00 (SL114, CWE-778) `UserDirectory.createUser`, `deleteUser`,
+`assignRole` and `revokeRole` take the subject id of the acting
+administrator as last parameter (`actorId`) and audit it as `createdBy`,
+`deletedBy`, `assignedBy` and `revokedBy`. `AdminRolesView` reads the
+signed-in administrator once per action and refuses the change when the
+session has no subject any more, instead of auditing it as "anonymous or
+system" - the meaning of a `null` actor in the audit events of
+`jCustos-core`. `AuditView` shows the actor of all four events
+(`by=...`; `-` is the system). Only the start accounts of `addUser` are
+audited without an actor. The signatures without `actorId` remain as
+deprecated `default` methods that pass `null`; they are for the system
+path only. Until 00.86.00 all four events carried `null`, and two
+administrators could not be told apart in the audit trail. Projects
+generated from an earlier version take `UserDirectory.java.tmpl`,
+`InMemoryUserDirectory.java.tmpl`, `AdminRolesView.java.tmpl` and
+`AuditView.java.tmpl` again; a directory or an admin view of their own
+passes the actor the same way.
 
 ### A login sees a deletion or revocation made while it runs
 

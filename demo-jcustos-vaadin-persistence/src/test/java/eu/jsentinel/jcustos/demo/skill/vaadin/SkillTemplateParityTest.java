@@ -29,11 +29,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * SB31: the skill templates are what consumer projects copy, so the role administration and the
- * authorisation service of the templates must be the code this demo tests. Each template,
- * rendered with the demo's slot values, must equal the demo source byte for byte. SB40 adds the
- * login path: the user directory, the authentication service and the login view. RF10 adds the
- * directory contract that issues the user ids. SL084 adds the role access evaluator, which
- * authenticates before it reads the role list.
+ * authorisation service of the templates must be the code this demo tests. Each template, rendered
+ * with the demo's slot values, must equal the demo source byte for byte. SB40 adds the login path:
+ * the user directory, the authentication service and the login view. RF10 adds the directory
+ * contract that issues the user ids. SL084 adds the role access evaluator, which authenticates
+ * before it reads the role list. SL107 adds the swept session store, the session inventory and the
+ * layout's sign-out; SL114 the audit view, which shows the actor of a change.
  */
 @DisplayName("SB31 — skill templates render to the demo source")
 class SkillTemplateParityTest {
@@ -52,7 +53,11 @@ class SkillTemplateParityTest {
       "jcustos-vaadin/references/UserDirectory.java.tmpl, security/model/UserDirectory.java",
       "jcustos-vaadin/references/UserDirectoryError.java.tmpl, security/model/UserDirectoryError.java",
       "jcustos-vaadin-persistence/references/InMemoryUserDirectoryPersistence.java.tmpl, security/model/InMemoryUserDirectoryPersistence.java",
-      "jcustos-vaadin-persistence/references/AdministratorAccountStoreImpl.java.tmpl, security/bootstrap/AdministratorAccountStoreImpl.java"
+      "jcustos-vaadin-persistence/references/AdministratorAccountStoreImpl.java.tmpl, security/bootstrap/AdministratorAccountStoreImpl.java",
+      "jcustos-vaadin-persistence/references/SessionStoreProvider.java.tmpl, security/services/SessionStoreProvider.java",
+      "jcustos-vaadin/references/SessionInventory.java.tmpl, security/services/SessionInventory.java",
+      "jcustos-vaadin/references/MainLayout.java.tmpl, views/MainLayout.java",
+      "jcustos-vaadin/references/AuditView.java.tmpl, views/admin/AuditView.java"
   })
   void templateRendersToTheDemoSource(String template, String source) throws IOException {
     String rendered = Files.readString(skillsDirectory().resolve(template))
@@ -63,7 +68,10 @@ class SkillTemplateParityTest {
         .replace("{{ADMIN_USERNAME}}", "admin")
         .replace("{{ADMIN_PASSWORD}}", "admin")
         .replace("{{USER_USERNAME}}", "user")
-        .replace("{{USER_PASSWORD}}", "user");
+        .replace("{{USER_PASSWORD}}", "user")
+        .replace("{{APP_TITLE}}", "jCustos Vaadin Demo")
+        .replace("{{BOOTSTRAP_PROFILE}}", "developmentDefaults")
+        .replace("{{STORAGE_DIR}}", "./data/jcustos-vaadin-persistence");
     assertEquals(rendered, Files.readString(SOURCES.resolve(source)),
         template + " and the demo's " + source + " differ - regenerate the template from the demo");
   }

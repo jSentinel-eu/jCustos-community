@@ -37,6 +37,16 @@ import java.util.stream.Stream;
  * {@code BootstrapBuilder.MIN_PASSWORD_LENGTH} code points and - in the
  * hardening layer - the {@code PasswordPreflight}. The rule lives in the
  * directory, so no caller can create an account past it.
+ *
+ * <p>Every change an administrator makes names the administrator (SL114,
+ * CWE-778): {@link #createUser(String, String, String, Set, String)},
+ * {@link #deleteUser(Long, String)}, {@link #assignRole(Long, AuthorizationRole, String)}
+ * and {@link #revokeRole(Long, AuthorizationRole, String)} take the subject id
+ * of the acting account and audit it as {@code createdBy}, {@code deletedBy},
+ * {@code assignedBy} and {@code revokedBy}. In the audit contract of
+ * {@code jCustos-core} a {@code null} actor means "anonymous or system"; only
+ * the system path - the start accounts of {@link #addUser} - audits one. The
+ * signatures without an actor remain for that path and are deprecated.
  */
 public interface UserDirectory {
 
@@ -71,18 +81,36 @@ public interface UserDirectory {
    *     {@link UserDirectoryError#USERNAME_TAKEN} when the name is in use -
    *     in both cases nothing is hashed, written or audited, and an existing
    *     account stays as it is
-   * @since 00.84.30 (the password policy since 00.87.00)
+   * @param actorId the subject id of the administrator who creates the
+   *     account, audited as {@code UserCreated.createdBy} (SL114); {@code null}
+   *     only for the system
+   * @since 00.84.30 (the password policy since 00.87.00, the actor since 00.87.00)
    */
   Result<User, UserDirectoryError> createUser(String username, String plaintextPassword,
-                                              String name, Set<AuthorizationRole> roles);
+                                              String name, Set<AuthorizationRole> roles,
+                                              String actorId);
+
+  /**
+   * Creates an account on behalf of the system: audited with the actor
+   * {@code null}, "anonymous or system".
+   *
+   * @deprecated since 00.87.00 (SL114): an administrator's change names the
+   *     administrator - use {@link #createUser(String, String, String, Set, String)}
+   */
+  @Deprecated(since = "00.87.00")
+  default Result<User, UserDirectoryError> createUser(String username, String plaintextPassword,
+                                                      String name, Set<AuthorizationRole> roles) {
+    return createUser(username, plaintextPassword, name, roles, null);
+  }
 
   /**
    * Adds a user with a caller-chosen id. Prefer
-   * {@link #createUser(String, String, String, Set)}, which issues the id.
+   * {@link #createUser(String, String, String, Set, String)}, which issues the id.
    *
    * <p>Internal path for fixed start accounts (the development seed): it does
    * <strong>not</strong> apply {@link #passwordPolicy()} (SL066). Never hand a
-   * password a person chose to it.
+   * password a person chose to it. It is the system's path, so it audits
+   * {@code UserCreated} with the actor {@code null} (SL114).
    *
    * @throws IllegalStateException when the user name is in use, or when
    *     the id is not above the highest id the directory has ever issued
@@ -119,9 +147,22 @@ public interface UserDirectory {
    *     {@link UserDirectoryError#LAST_ADMINISTRATOR} for the last account
    *     with the {@code ADMIN} role (SB38-B) - a refused deletion writes and
    *     audits nothing
-   * @since 00.85.00 (returns {@code Result}; before, {@code void})
+   * @param actorId the subject id of the administrator who deletes the
+   *     account, audited as {@code UserDeleted.deletedBy} (SL114); {@code null}
+   *     only for the system
+   * @since 00.85.00 (returns {@code Result}; before, {@code void}; the actor since 00.87.00)
    */
-  Result<User, UserDirectoryError> deleteUser(Long id);
+  Result<User, UserDirectoryError> deleteUser(Long id, String actorId);
+
+  /**
+   * Deletes the account {@code id} on behalf of the system.
+   *
+   * @deprecated since 00.87.00 (SL114): use {@link #deleteUser(Long, String)}
+   */
+  @Deprecated(since = "00.87.00")
+  default Result<User, UserDirectoryError> deleteUser(Long id) {
+    return deleteUser(id, null);
+  }
 
   /** @return {@code true} if at least one user has the {@code ADMIN} role */
   boolean hasAnyAdministrator();
@@ -130,10 +171,24 @@ public interface UserDirectory {
    * Grants {@code role} to the account {@code id}; a role it already has
    * leaves it unchanged.
    *
+   * @param actorId the subject id of the administrator who grants the role,
+   *     audited as {@code RoleAssigned.assignedBy} (SL114); {@code null} only
+   *     for the system
    * @return the user after the change, or {@link UserDirectoryError#UNKNOWN_USER}
-   * @since 00.85.00 (returns {@code Result}; before, {@code void})
+   * @since 00.85.00 (returns {@code Result}; before, {@code void}; the actor since 00.87.00)
    */
-  Result<User, UserDirectoryError> assignRole(Long id, AuthorizationRole role);
+  Result<User, UserDirectoryError> assignRole(Long id, AuthorizationRole role, String actorId);
+
+  /**
+   * Grants {@code role} to the account {@code id} on behalf of the system.
+   *
+   * @deprecated since 00.87.00 (SL114): use
+   *     {@link #assignRole(Long, AuthorizationRole, String)}
+   */
+  @Deprecated(since = "00.87.00")
+  default Result<User, UserDirectoryError> assignRole(Long id, AuthorizationRole role) {
+    return assignRole(id, role, null);
+  }
 
   /**
    * Takes {@code role} from the account {@code id}; a role it does not have
@@ -143,9 +198,23 @@ public interface UserDirectory {
    *     or {@link UserDirectoryError#LAST_ADMINISTRATOR} when the last
    *     administrator would lose the {@code ADMIN} role (SB38-B) - a refused
    *     revocation writes and audits nothing
-   * @since 00.85.00 (returns {@code Result}; before, {@code void})
+   * @param actorId the subject id of the administrator who takes the role,
+   *     audited as {@code RoleRevoked.revokedBy} (SL114); {@code null} only
+   *     for the system
+   * @since 00.85.00 (returns {@code Result}; before, {@code void}; the actor since 00.87.00)
    */
-  Result<User, UserDirectoryError> revokeRole(Long id, AuthorizationRole role);
+  Result<User, UserDirectoryError> revokeRole(Long id, AuthorizationRole role, String actorId);
+
+  /**
+   * Takes {@code role} from the account {@code id} on behalf of the system.
+   *
+   * @deprecated since 00.87.00 (SL114): use
+   *     {@link #revokeRole(Long, AuthorizationRole, String)}
+   */
+  @Deprecated(since = "00.87.00")
+  default Result<User, UserDirectoryError> revokeRole(Long id, AuthorizationRole role) {
+    return revokeRole(id, role, null);
+  }
 
   /**
    * The credential pipeline this directory hashes and verifies with - the

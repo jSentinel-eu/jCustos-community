@@ -54,16 +54,38 @@ sessions.setSessionCookie("MYAPP_SESSION");
 sessions.setHttpOnly(true);
 sessions.setSecureCookies(true);
 sessions.setSameSite(HttpCookie.SameSite.LAX);           // org.eclipse.jetty.http.HttpCookie
+sessions.setSessionTrackingModes(EnumSet.of(SessionTrackingMode.COOKIE)); // jakarta.servlet
 ```
 
-A WAR with a `web.xml` sets the same through `<session-config><cookie-config>`; every Vaadin demo
-of this repository does, and `docs/dx/5-minute-setup-vaadin.md` (section 3) shows the block.
-Verify the result on the public URL:
+The last line keeps the session id in the cookie alone (SL116). Without it Jetty 12 tracks the
+session by URL as well: a request without a cookie that carries `;jsessionid=<id>` in its path is
+bound to that session, `encodeURL(...)` writes the id into generated URLs, and the response then
+sets the hardened cookie with the id taken from the URL. The three cookie attributes do not reach
+an id in a URL; it ends up in access logs of the proxy and the server, in the browser history and in
+`Referer` headers, and a prepared link starts a visitor's first request in a session the sender
+knows. The login rotation keeps such an id out of the signed-in session, but not out of what the
+application keeps in the session before the login.
+
+A WAR with a `web.xml` sets the same through `<session-config>`: the `<cookie-config>` block and,
+after it, `<tracking-mode>COOKIE</tracking-mode>`; every Vaadin demo of this repository does, and
+`docs/dx/5-minute-setup-vaadin.md` (section 3) shows both. Verify the result on the public URL:
 
 ```
 curl -sI https://app.example/ | grep -i set-cookie
 # Set-Cookie: MYAPP_SESSION=…; Path=/; Secure; HttpOnly; SameSite=Lax
+
+# an id in the URL must be ignored: take the live id the server has just issued ...
+id=$(curl -sI https://app.example/ | sed -n 's/^[Ss]et-[Cc]ookie: MYAPP_SESSION=\([^;]*\).*/\1/p')
+# ... and send it in the URL without a cookie: the response must set a different id
+curl -sI "https://app.example/;jsessionid=$id" | grep -i set-cookie
+# Set-Cookie: MYAPP_SESSION=<an id other than $id>; Path=/; Secure; HttpOnly; SameSite=Lax
 ```
+
+The second request has to carry an id that belongs to a live session. Jetty adopts a requested id
+only when a session with that id exists (`DefaultSessionIdManager.newSessionId`); an invented id
+such as `;jsessionid=planted-id` is replaced with a fresh one whether URL tracking is on or not, so
+it proves nothing. With URL tracking still on, the response sets `MYAPP_SESSION=$id`, the id from
+the URL.
 
 Some browsers discard a `Secure` cookie on `http://localhost`; during local development without
 TLS, test against `https://` or accept that the session cookie is dropped.

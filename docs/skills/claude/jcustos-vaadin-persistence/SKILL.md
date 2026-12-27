@@ -1,6 +1,6 @@
 ---
 name: jcustos-vaadin-persistence
-description: Layer-2 follow-up to the `jcustos-vaadin` skill — swaps the in-memory audit + session stores for the Eclipse-Store-backed persistence module and replaces the plaintext admin-seed in `InMemoryUserDirectory` with the V00.70 first-admin bootstrap flow (`InitialAdminBootstrapService` + `BootstrapStateService` + token-based `SetupView`). **Additive via the layer-1 `BootstrapExtension` SPI** — no overwrite of `JCustosBootstrapInitListener.java`; the persistence layer ships a `PersistenceBootstrapExtension` that gets picked up by `BootstrapBuilder.apply(...)` alongside any other layer's contributions. Order is therefore irrelevant — applying hardening before or after this skill gives the same result. Prerequisite: a project that already ran `jcustos-vaadin`. Use PROACTIVELY when the user mentions persistent stores, eclipse-store, `EclipseStoreJCustosStorage`, "users survive restart", "audit log persistence", token-based first-admin bootstrap, `InitialAdminBootstrapService`, `BootstrapStateService`, `SetupView`, `BootstrapWiring`, `PERSISTENT_FILE` mode, `AdministratorAccountStore`, "remove the plaintext admin seed", or "production-ready user store". Adds 1 dependency (`jCustos-persistence-eclipsestore`), 6 new templates (`JCustosStorageProvider`, `AdministratorAccountStoreImpl`, `BootstrapWiring`, `SetupView`, `PersistentUserDirectory`, `PersistenceBootstrapExtension`) and 3 replacement templates (`InMemoryUserDirectory` becomes `PersistentUserDirectory`; `SessionStoreProvider` returns the storage's session store; `MyLoginView` gets a `BeforeEnterObserver` redirect to `/setup`). Plus 1 META-INF/services file (`BootstrapExtension`) — append-safe: if hardening already wrote the file, the persistence line is added; otherwise the file is created. Does NOT cover modern crypto (Argon2id via BouncyCastle), HIBP leak check, drift detection, rate limiting — those are the layer-3 `jcustos-vaadin-hardening` skill.
+description: Layer-2 follow-up to the `jcustos-vaadin` skill — swaps the in-memory audit + session stores for the Eclipse-Store-backed persistence module and replaces the plaintext admin-seed in `InMemoryUserDirectory` with the V00.70 first-admin bootstrap flow (`InitialAdminBootstrapService` + `BootstrapStateService` + token-based `SetupView`). **Additive via the layer-1 `BootstrapExtension` SPI** — no overwrite of `JCustosBootstrapInitListener.java`; the persistence layer ships a `PersistenceBootstrapExtension` that gets picked up by `BootstrapBuilder.apply(...)` alongside any other layer's contributions. Order is therefore irrelevant — applying hardening before or after this skill gives the same result. Prerequisite: a project that already ran `jcustos-vaadin`. Use PROACTIVELY when the user mentions persistent stores, eclipse-store, `EclipseStoreJCustosStorage`, "users survive restart", "audit log persistence", token-based first-admin bootstrap, `InitialAdminBootstrapService`, `BootstrapStateService`, `SetupView`, `BootstrapWiring`, `PERSISTENT_FILE` mode, `AdministratorAccountStore`, "remove the plaintext admin seed", or "production-ready user store". Adds 1 dependency (`jCustos-persistence-eclipsestore`), 6 new templates (`JCustosStorageProvider`, `AdministratorAccountStoreImpl`, `BootstrapWiring`, `SetupView`, `PersistentUserDirectory`, `PersistenceBootstrapExtension`) and 3 replacement templates (`InMemoryUserDirectory` becomes `PersistentUserDirectory`; `SessionStoreProvider` returns one `SweepingSessionStore` over the storage's session store; `MyLoginView` gets a `BeforeEnterObserver` redirect to `/setup`). Plus 1 META-INF/services file (`BootstrapExtension`) — append-safe: if hardening already wrote the file, the persistence line is added; otherwise the file is created. Does NOT cover modern crypto (Argon2id via BouncyCastle), HIBP leak check, drift detection, rate limiting — those are the layer-3 `jcustos-vaadin-hardening` skill.
 metadata:
   jcustos-version: "00.87.00"
 ---
@@ -102,7 +102,7 @@ Add ONE dependency under `<dependencies>`:
 | `PersistentUserDirectory.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/PersistentUserDirectory.java` **— delete the old `InMemoryUserDirectory.java`** |
 | `PersistenceBootstrapExtension.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/PersistenceBootstrapExtension.java` |
 | `UserDirectoryProvider.java.tmpl` | OVERWRITE existing |
-| `SessionStoreProvider.java.tmpl` | OVERWRITE existing |
+| `SessionStoreProvider.java.tmpl` | OVERWRITE existing (one `SweepingSessionStore` over the Eclipse-Store session store, SL107) |
 | `MyLoginView.java.tmpl` | OVERWRITE existing (adds `BeforeEnterObserver` redirect to `/setup`) |
 | `services-BootstrapExtension.tmpl` | **APPEND** to `src/main/resources/META-INF/services/{{BASE_PACKAGE}}.security.bootstrap.BootstrapExtension` |
 
@@ -316,6 +316,22 @@ a restart. Projects generated from an earlier version: take
 `AdministratorAccountStoreImpl.java.tmpl` again, together with
 `UserDirectory.java.tmpl`, `UserDirectoryError.java.tmpl` and
 `AdminRolesView.java.tmpl` of `jcustos-vaadin`.
+
+### The session inventory is swept and follows the end of a session (SL107)
+
+Since 00.87.00 (SL107, CWE-613, CWE-770) `SessionStoreProvider` hands out one
+`SweepingSessionStore` over `TimeoutSessionPolicy.secureDefault(...)` per
+storage - the same instance for the bootstrap (`storeBacked(...)`), the
+per-request revocation check and `/admin/sessions`. The Eclipse-Store session
+store retires nothing by itself: until 00.86.00 a record stayed `ACTIVE` for
+good, also across restarts, until it was evicted as the oldest `ACTIVE` record
+at the capacity bound. Now a record past the absolute lifetime reads as
+`EXPIRED` and a terminal record is dropped after the retention period. The
+login, the sign-out and the session-destroy listener keep the inventory in
+step through the layer-1 class `SessionInventory` (see "SL107" in
+`jcustos-vaadin`): the record of a session that ends is removed, a
+`REVOKED` record stays. After the update, records that a former run left
+`ACTIVE` read as `EXPIRED` once their absolute lifetime (12 h) is over.
 
 ### A change that cannot be stored is not applied (SB77)
 

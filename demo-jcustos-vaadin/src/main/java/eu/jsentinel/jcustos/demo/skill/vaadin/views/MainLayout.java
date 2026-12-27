@@ -19,7 +19,9 @@ import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.BeforeEnterObserver;
 import com.vaadin.flow.router.RouterLink;
+import com.vaadin.flow.server.VaadinSession;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.User;
+import eu.jsentinel.jcustos.demo.skill.vaadin.security.services.SessionInventory;
 import eu.jsentinel.jcustos.demo.skill.vaadin.views.admin.AdminRolesView;
 import eu.jsentinel.jcustos.demo.skill.vaadin.views.admin.AuditView;
 import eu.jsentinel.jcustos.demo.skill.vaadin.views.admin.SessionsView;
@@ -139,6 +141,16 @@ public class MainLayout extends AppLayout implements HasLogger, BeforeEnterObser
     SubjectId subjectId = SubjectStores.subjectStore().currentSubject(User.class)
         .map(u -> SubjectId.of(String.valueOf(u.id())))
         .orElse(SubjectId.of("anonymous"));
+    // SL107 (CWE-613): the session ends here, so its inventory record goes with it - an ended
+    // session no longer shows as ACTIVE in /admin/sessions. The record is removed before the
+    // logout closes the session; a store that fails is logged and does not stop the logout,
+    // and the sweep of the store retires the record at the end of its absolute lifetime.
+    try {
+      SessionInventory.forget(VaadinSession.getCurrent());
+    } catch (RuntimeException failure) {
+      HasLogger.staticLogger().warn("Sign-out: the inventory record of the session could not be"
+          + " removed ({})", failure.getClass().getName());
+    }
     // The service the bootstrap registered with .logout(...): subject cleared,
     // Vaadin session closed, HTTP session invalidated, back to the login route.
     LogoutService logoutService = JCustosServiceResolver.logoutService();

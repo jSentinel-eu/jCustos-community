@@ -3,6 +3,8 @@ package eu.jsentinel.jcustos.demo.skill.vaadin.views.admin;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import com.vaadin.flow.component.Composite;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.button.ButtonVariant;
@@ -83,12 +85,28 @@ import java.util.OptionalInt;
  * as such, and deleting the last account with the {@code ADMIN} role or
  * revoking that role from it is refused with a warning. A refused change
  * writes nothing and ends no session.
+ *
+ * <p>Every change names the administrator who made it (SL114, CWE-778): the
+ * view reads the signed-in administrator once per action and hands the
+ * subject id to the directory, which audits it as {@code createdBy},
+ * {@code deletedBy}, {@code assignedBy} or {@code revokedBy}. Without a
+ * signed-in subject - the session ended while the view was open - the
+ * change is refused instead of being audited as "anonymous or system".
  */
 @Route(value = AdminRolesView.NAV, layout = MainLayout.class)
 @RequiresPermission("admin:roles")
 public class AdminRolesView extends Composite<VerticalLayout> {
 
   public static final String NAV = "admin/roles";
+
+  /**
+   * SL114: the notice of a change refused because the session has no signed-in administrator.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String NO_ACTING_ADMINISTRATOR =
+      "Your session has no signed-in administrator any more - sign in again. Nothing was changed.";
 
   private final Grid<User> grid = new Grid<>(User.class, false);
 
@@ -141,8 +159,13 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("Already assigned.");
         return;
       }
+      Optional<String> actor = actingAdministrator();
+      if (actor.isEmpty()) {
+        warn(NO_ACTING_ADMINISTRATOR);
+        return;
+      }
       Optional<UserDirectoryError> refused =
-          refusalOf(UserDirectoryProvider.directory().assignRole(user.id(), role));
+          refusalOf(UserDirectoryProvider.directory().assignRole(user.id(), role, actor.get()));
       if (refused.isPresent()) {
         reportRefusal(refused.get(), user);
         return;
@@ -162,8 +185,13 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("Not assigned.");
         return;
       }
+      Optional<String> actor = actingAdministrator();
+      if (actor.isEmpty()) {
+        warn(NO_ACTING_ADMINISTRATOR);
+        return;
+      }
       Optional<UserDirectoryError> refused =
-          refusalOf(UserDirectoryProvider.directory().revokeRole(user.id(), role));
+          refusalOf(UserDirectoryProvider.directory().revokeRole(user.id(), role, actor.get()));
       if (refused.isPresent()) {
         reportRefusal(refused.get(), user);
         return;
@@ -193,9 +221,14 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     dialog.setConfirmText("Delete");
     dialog.setConfirmButtonTheme("error primary");
     dialog.addConfirmListener(e -> {
+      Optional<String> actor = actingAdministrator();
+      if (actor.isEmpty()) {
+        warn(NO_ACTING_ADMINISTRATOR);
+        return;
+      }
       Optional<UserDirectoryError> refused;
       try {
-        refused = refusalOf(UserDirectoryProvider.directory().deleteUser(user.id()));
+        refused = refusalOf(UserDirectoryProvider.directory().deleteUser(user.id(), actor.get()));
       } catch (RuntimeException | Error failure) {
         endSessionsAfterFailedDeletion(user);
         throw failure;
@@ -242,12 +275,17 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       }
       String display = displayName.getValue() == null || displayName.getValue().isBlank()
           ? u : displayName.getValue();
+      Optional<String> actor = actingAdministrator();
+      if (actor.isEmpty()) {
+        warn(NO_ACTING_ADMINISTRATOR);
+        return;
+      }
       try {
         // RF10: the directory issues the id - never one a deleted account held
         // SL066: the directory applies its password policy before it hashes anything
         UserDirectory directory = UserDirectoryProvider.directory();
         Optional<UserDirectoryError> refused = directory
-            .createUser(u, p, display, EnumSet.of(AuthorizationRole.USER, r))
+            .createUser(u, p, display, EnumSet.of(AuthorizationRole.USER, r), actor.get())
             .fold(created -> Optional.empty(), Optional::of);
         if (refused.isPresent()) {
           warn(refused.get() == UserDirectoryError.PASSWORD_POLICY_VIOLATION
@@ -332,6 +370,16 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       }
     }
     return ended;
+  }
+
+  /**
+   * SL114 (CWE-778): the subject id of the signed-in administrator, the actor every change
+   * of this view is audited with. Empty when the session has no subject any more; the caller
+   * refuses the change then.
+   */
+  private static Optional<String> actingAdministrator() {
+    return SubjectStores.subjectStore().currentSubject(User.class)
+        .map(administrator -> String.valueOf(administrator.id()));
   }
 
   /** The directory's refusal, or empty when it made the change. */

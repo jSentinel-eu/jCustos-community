@@ -11,6 +11,7 @@ import eu.jsentinel.jcustos.logout.vaadin.VaadinLogoutService;
 import eu.jsentinel.jcustos.starter.profile.VaadinJCustosStarter;
 import com.vaadin.flow.server.ServiceInitEvent;
 import com.vaadin.flow.server.VaadinServiceInitListener;
+import eu.jsentinel.jcustos.demo.skill.vaadin.security.services.SessionInventory;
 
 import java.util.ServiceLoader;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -47,6 +48,11 @@ public class JCustosBootstrapInitListener implements VaadinServiceInitListener, 
 
   @Override
   public void serviceInit(ServiceInitEvent event) {
+    // SL107 (CWE-613, CWE-770): per service, not once per JVM - every Vaadin service ends its
+    // own sessions, and a session the container ends takes its inventory record with it
+    if (event != null) {
+      event.getSource().addSessionDestroyListener(SessionInventory::forgetEndedSession);
+    }
     if (!DONE.compareAndSet(false, true)) {
       return;
     }

@@ -11,6 +11,7 @@ import eu.jsentinel.jcustos.logout.vaadin.VaadinLogoutService;
 import eu.jsentinel.jcustos.starter.profile.VaadinJCustosStarter;
 import com.vaadin.flow.server.ServiceInitEvent;
 import com.vaadin.flow.server.VaadinServiceInitListener;
+import eu.jsentinel.jcustos.demo.skill.vaadin.security.services.SessionInventory;
 import eu.jsentinel.jcustos.demo.skill.vaadin.views.MyLoginView;
 
 import java.util.ServiceLoader;
@@ -77,6 +78,11 @@ public class JCustosBootstrapInitListener implements VaadinServiceInitListener, 
     // an open session of a user whose roles change ends at once, over @Push (R8) - and the
     // reference error handler (JS-SEC-067). Per service, after the bootstrap.
     VaadinJCustosStarter.serviceInit(event, MyLoginView.class);
+    // SL107 (CWE-613, CWE-770): per service, not once per JVM - every Vaadin service ends its
+    // own sessions, and a session the container ends takes its inventory record with it
+    if (event != null) {
+      event.getSource().addSessionDestroyListener(SessionInventory::forgetEndedSession);
+    }
   }
 
   /**

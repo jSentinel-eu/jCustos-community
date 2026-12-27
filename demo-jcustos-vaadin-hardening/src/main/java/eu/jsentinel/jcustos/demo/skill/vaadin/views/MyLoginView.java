@@ -1,7 +1,6 @@
 package eu.jsentinel.jcustos.demo.skill.vaadin.views;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
-import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.LoginView;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -17,12 +16,14 @@ import com.vaadin.flow.component.notification.Notification;
 import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.BeforeEnterObserver;
 import com.vaadin.flow.router.Route;
+import com.vaadin.flow.server.VaadinSession;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.bootstrap.BootstrapWiring;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.Credentials;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.User;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.UserDirectoryProvider;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.services.MyAuthenticationService;
+import eu.jsentinel.jcustos.demo.skill.vaadin.security.services.SessionInventory;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.services.SessionStoreProvider;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 
@@ -195,6 +196,11 @@ public class MyLoginView
    * {@code VaadinSessionRevocation.revoke} look the live session up by the
    * same reference.
    * <p>
+   * SL107 (CWE-613, CWE-770): the record id is noted in the Vaadin session
+   * ({@link SessionInventory#remember}), so the record leaves the inventory
+   * when the session ends - at sign-out and when the container ends the
+   * session - instead of staying {@code ACTIVE}.
+   * <p>
    * SL106 (CWE-390): a failure is not swallowed. It is logged at WARN with the class of the
    * exception only - neither the message nor the session id, which is the session cookie -
    * and reported as {@code false}, so {@link #onSessionRotated(String, String)} ends the
@@ -206,13 +212,15 @@ public class MyLoginView
     if (sessionId == null || sessionId.isBlank()) return true;
     try {
       Instant now = Instant.now(Clock.systemUTC());
+      SessionId record = SessionInventory.recordIdOf(sessionId);
       SessionStoreProvider.sessionStore().save(new SessionRecord(
-          SessionId.of(SessionRef.of(sessionId)),
+          record,
           SubjectId.of(user.id().toString()),
           TenantId.DEFAULT,
           now, now,
           JCustosVersion.INITIAL,
           SessionStatus.ACTIVE));
+      SessionInventory.remember(VaadinSession.getCurrent(), record);
       return true;
     } catch (RuntimeException failure) {
       logger().warn("The session could not be recorded in the session inventory ({}); the "

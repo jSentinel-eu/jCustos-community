@@ -13,8 +13,8 @@ import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
  * <p>The records are kept under the reference of the session id, never
  * under the session cookie itself: the login view records each session
  * under {@code SessionRef.of(id)} (JS-SEC-117). The library matches live
- * sessions by that reference, so no decorating store is needed. The
- * bootstrap registers this store for the per-request revocation check
+ * sessions by that reference, so no decorating store is needed for that
+ * matching. The bootstrap registers this store for the per-request revocation check
  * ({@code DefaultBootstrapExtension}).
  *
  * <p>SL106 (CWE-770, CWE-613): the store is bounded. A
@@ -24,7 +24,9 @@ import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
  * record after {@link SweepingSessionStore#DEFAULT_TERMINAL_RETENTION}, so a
  * session whose end was never reported does not stay {@code ACTIVE} for the
  * lifetime of the JVM. The idle sweep stays off: nothing advances
- * {@code lastActivityAt} (SB71).
+ * {@code lastActivityAt} (SB71). SL107: the record of a session that ends -
+ * at sign-out or when the container ends it - leaves the store at once
+ * ({@link SessionInventory}).
  *
  * <p>Demo-only: in-memory, dropped on JVM exit. Swap in
  * {@code EclipseStoreSessionStore} (from

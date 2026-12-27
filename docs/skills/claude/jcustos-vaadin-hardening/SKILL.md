@@ -132,7 +132,7 @@ inherited from the previous skill output.
 | `security/services/PasswordPreflight.java` | **NEW** — local blocklist + (optional) HIBP check; applied to every new account through the directory's account policy (`PreflightPasswordPolicy.forAccounts`, `screenAccount`) and, through `PreflightPasswordPolicy`, to the first-administrator setup. local list and HIBP combined by `CompositeCompromisedPasswordChecker`, local first. `-Djcustos.demo.hibpEndpoint=<url>` points the range query at a mirror (HTTPS, or HTTP on loopback with `-Djcustos.dev=true`) |
 | `security/services/PreflightPasswordPolicy.java` | **NEW** — `PasswordPolicy` for the first-administrator setup: minimum length + `PasswordPreflight`; `forAccounts(base)` is the account policy of the user directory (SL066) |
 | `META-INF/services/eu.jsentinel.jcustos.bootstrap.PasswordPolicy` | **NEW** — points at `PreflightPasswordPolicy` |
-| `views/admin/AdminRolesView.java` | `assignRole / revokeRole / deleteUser` now call `VersionBumper.bump(user)` after the mutation |
+| `views/admin/AdminRolesView.java` | `assignRole / revokeRole / deleteUser` now call `VersionBumper.bump(user)` after the mutation; like the layer-1 view, every change passes the signed-in administrator as `actorId` and is refused without one (SL114) |
 | `META-INF/services/eu.jsentinel.jcustos.session.JCustosVersionStore` | **NEW** — `eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore` |
 | `META-INF/services/eu.jsentinel.jcustos.authorization.api.SubjectIdResolver` | **NEW** — points at `SubjectIdResolverImpl` |
 
