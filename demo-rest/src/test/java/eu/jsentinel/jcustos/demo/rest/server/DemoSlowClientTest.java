@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.bootstrap.BootstrapConfiguration;
+import eu.jsentinel.jcustos.bootstrap.UsernameRule;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
@@ -243,8 +244,11 @@ class DemoSlowClientTest {
         userJson(tooLong, "Long Name")).statusCode());
     assertEquals(BAD_REQUEST.code(), client.call("POST", DemoEndpoints.ADMIN_USERS, admin,
         userJson("long-display", tooLong)).statusCode());
+    // SL097: a user name of 256 characters passes SB74's bound but not the 64 of UsernameRule
+    assertEquals(BAD_REQUEST.code(), client.call("POST", DemoEndpoints.ADMIN_USERS, admin,
+        userJson(atLimit, "Long Name")).statusCode());
     assertEquals(CREATED.code(), client.call("POST", DemoEndpoints.ADMIN_USERS, admin,
-        userJson(atLimit, atLimit)).statusCode());
+        userJson("m".repeat(UsernameRule.MAX_LENGTH), atLimit)).statusCode());
 
     assertEquals(BAD_REQUEST.code(), client.call("POST", DemoEndpoints.DOCUMENTS, admin,
         DemoJson.encode(Map.of("title", tooLong))).statusCode());
@@ -298,9 +302,10 @@ class DemoSlowClientTest {
     return socket;
   }
 
-  private static byte[] head(String method, String path, String bodyHeader) {
+  /** SL077: {@code Host} names the bound port, as an HTTP client sends it. */
+  private byte[] head(String method, String path, String bodyHeader) {
     return (method + " " + path + " HTTP/1.1\r\n"
-        + "Host: 127.0.0.1\r\n"
+        + "Host: 127.0.0.1:" + server.port() + "\r\n"
         + "Content-Type: " + MediaType.APPLICATION_JSON.mime() + "\r\n"
         + bodyHeader + "\r\n"
         + "\r\n").getBytes(StandardCharsets.US_ASCII);

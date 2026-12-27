@@ -402,7 +402,12 @@ local instance, the development switch
 users `editor/editor` and `viewer/viewer`, and together with
 `-Dsecurity.bootstrap.mode=DISABLED` also `admin/admin`. Bootstrap mode
 `DISABLED` without the switch refuses to start, because nothing could
-create an administrator. Walkthrough:
+create an administrator. The loopback binding does not protect against
+requests a browser on the same machine sends for a foreign page (a
+cross-site form post, DNS rebinding): since 00.87.00 the server answers a
+foreign `Host` with `421`, a foreign `Origin` with `403` and a body without
+`Content-Type: application/json` with `415`. Further host names go into
+`-Djcustos.demo.rest.allowed-hosts`. Walkthrough:
 [`docs/demo-rest.md`](docs/v00.50.00/demo-rest.md).
 
 ### `demo-vaadin-rest-client` — Vaadin UI + REST backend

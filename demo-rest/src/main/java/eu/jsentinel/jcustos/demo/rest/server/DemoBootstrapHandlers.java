@@ -110,18 +110,39 @@ public final class DemoBootstrapHandlers {
 
     // JS-SEC-123: the allowed attempt is a reservation - every path that ends without a
     // verdict on the token gives it back, otherwise it would hold a slot until it lapses.
+    // SL079 (CWE-755): the reservation is given back in a finally block, so an exit by an
+    // Error or an unexpected exception gives it back too - until 00.86.00 only the
+    // RuntimeException of the JSON decoder did, and a StackOverflowError kept the slot.
+    boolean reported = false;
+    try {
+      reported = attemptWithReservation(request, response, attempt, clientAddress);
+    } finally {
+      if (!reported) {
+        bootstrapAttemptPolicy.abandonAttempt(attempt);
+      }
+    }
+  }
+
+  /**
+   * The bootstrap attempt after the throttle let it through.
+   *
+   * @return {@code true} when the outcome was reported to the throttle
+   *         ({@code recordSuccess}, {@code recordFailure} or {@code abandonAttempt}); on
+   *         {@code false}, and on any exit by a throwable, the caller gives the reservation
+   *         back
+   */
+  private boolean attemptWithReservation(RestRequest request, RestResponse response,
+                                         LoginAttemptContext attempt, String clientAddress) {
     if (!(request instanceof BodyRestRequest bodyRequest)) {
-      bootstrapAttemptPolicy.abandonAttempt(attempt);
       writeJson(response, HttpStatus.BAD_REQUEST.code(), Map.of("error", "bad_request"));
-      return;
+      return false;
     }
     Map<String, Object> body;
     try {
       body = DemoJson.decodeObject(bodyRequest.bodyAsUtf8());
     } catch (RuntimeException e) {
-      bootstrapAttemptPolicy.abandonAttempt(attempt);
       writeJson(response, HttpStatus.BAD_REQUEST.code(), Map.of("error", "bad_request"));
-      return;
+      return false;
     }
     String token = string(body, "bootstrapToken");
     String username = string(body, "username");
@@ -129,9 +150,8 @@ public final class DemoBootstrapHandlers {
     String displayName = string(body, "displayName");
     String email = string(body, "email");
     if (token == null || username == null || password == null) {
-      bootstrapAttemptPolicy.abandonAttempt(attempt);
       writeJson(response, HttpStatus.BAD_REQUEST.code(), Map.of("error", "bad_request"));
-      return;
+      return false;
     }
     char[] pwd = password.toCharArray();
     // SL001 (CWE-778): the resolved address reaches the bootstrap audit events
@@ -162,6 +182,7 @@ public final class DemoBootstrapHandlers {
       }
     }
     writeJson(response, status, payload);
+    return true;
   }
 
   private static String string(Map<String, Object> body, String key) {

@@ -97,6 +97,26 @@ bootstrap token — see [`docs/bootstrap.md`](bootstrap.md) and the CLI
 command `init-admin`. The example sessions below assume the switch (and,
 for `login admin` with the password `admin`, bootstrap mode `DISABLED`).
 
+### Requests a browser sends (since 00.87.00, SL077)
+
+The loopback binding keeps other machines out, but not a page in a
+browser on the same machine: its requests come from `127.0.0.1` as well.
+The router therefore checks every request before it routes it:
+
+- the `Host` header must name `localhost`, `127.0.0.1` or `[::1]` with
+  the server's port, otherwise the answer is `421` - this closes DNS
+  rebinding. A further name (a container alias, a reverse proxy) is
+  allowed with `-Djcustos.demo.rest.allowed-hosts=<host:port,...>`;
+- a foreign `Origin` (or `Sec-Fetch-Site: cross-site`) is `403` and is
+  audited as `AccessDenied` with reason `csrf:origin-mismatch`;
+- a request body needs `Content-Type: application/json`, otherwise the
+  answer is `415`; a `POST` without body may omit the header.
+
+`curl` sends a matching `Host` by itself; add
+`-H 'Content-Type: application/json'` to every call with a body. JSON
+bodies are parsed strictly: more than 32 levels of nesting, data after
+the object and repeated keys are `400` (SL079).
+
 ## Demo permissions and role mapping
 
 Permissions live in `demo-rest/.../domain/DemoPermission.java`:
@@ -139,7 +159,7 @@ not be moved into `jSentinel-core`, `jSentinel-vaadin`, or `jSentinel-rest`.
 | GET    | `/api/documents/inspect` | `@RequiresAnyPermission({"document:read", "document:create"})` |
 | GET    | `/api/owned-documents/{id}` | `@RequiresPolicy("document.owner-or-admin")` |
 | GET    | `/api/admin/status`     | `@RequiresPermission("admin:access")`    |
-| GET, POST | `/api/admin/users`   | `@RequiresPermission("admin:roles")`     |
+| GET, POST | `/api/admin/users`   | `@RequiresPermission("admin:roles")`; `POST` needs a name of 1-64 characters of `[A-Za-z0-9._-]` and a password of at least eight characters (`400`), a case twin of an existing name is `409` (since 00.87.00) |
 | PUT, DELETE | `/api/admin/users/{username}` | `@RequiresPermission("admin:roles")`; `409` for the last administrator (since 00.87.00) |
 | GET    | `/api/audit`            | `@RequiresPermission("audit:read")`      |
 | GET, POST | `/api/admin/api-keys` | `@RequiresPermission("admin:roles")`; GET lists the keys without their plain value (since 00.87.00) |

@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.audit.UserCreated;
 import eu.jsentinel.jcustos.audit.UserDeleted;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.bootstrap.UsernameRule;
 import eu.jsentinel.jcustos.credential.password.ConstantCostCredentialCheck;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
@@ -76,6 +77,11 @@ import java.util.Optional;
  * changed while the password was being checked, the check is no verdict
  * ({@link CredentialVerificationUnavailableException}). A rehash is stored only when the hash
  * is still the one that was verified.
+ * <p>
+ * SL097 (CWE-1289), since 00.87.00: a new account is refused when its name equals an existing
+ * one without regard to case ({@link UsernameRule#canonical(String)}) - {@code Admin} next to
+ * {@code admin} read as one account in the audit trail. Until 00.86.00 only the exact name was
+ * compared. Names are stored as given; sign-in still matches them exactly.
  */
 public final class DemoUserStore implements CredentialStore, HasLogger {
 
@@ -235,8 +241,17 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     return user == null ? Optional.empty() : Optional.of(user.passwordHash());
   }
 
+  /**
+   * Stores a prepared account (its hash computed by the caller) and emits a
+   * {@link UserCreated} audit event. The name is not checked against {@link UsernameRule}, so a
+   * caller can bring in accounts of an earlier store.
+   *
+   * @param user the account; non-null
+   * @throws IllegalStateException when an account of the same name exists - since 00.87.00
+   *                               compared without regard to case (SL097)
+   */
   public synchronized void register(DemoUser user) {
-    if (users.containsKey(user.username())) {
+    if (nameTaken(user.username())) {
       throw new IllegalStateException("user already exists: " + user.username());
     }
     put(user);
@@ -247,7 +262,8 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
 
   /**
    * Hashes the plaintext password and registers the new user. Throws
-   * {@link IllegalStateException} if the username already exists. Emits
+   * {@link IllegalStateException} if the username already exists - since 00.87.00 compared
+   * without regard to case, so {@code ADMIN} is refused next to {@code admin} (SL097). Emits
    * a {@link UserCreated} audit event on success.
    */
   public DemoUser create(
@@ -256,7 +272,7 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     Objects.requireNonNull(plaintextPassword, "password");
     Objects.requireNonNull(role, "role");
     synchronized (this) {
-      if (users.containsKey(username)) {
+      if (nameTaken(username)) {
         throw new IllegalStateException("user already exists: " + username);
       }
     }
@@ -266,7 +282,7 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     DemoUser user = new DemoUser(
         username, displayName == null ? username : displayName, hash, role);
     synchronized (this) {
-      if (users.containsKey(username)) {
+      if (nameTaken(username)) {
         throw new IllegalStateException("user already exists: " + username);
       }
       put(user);
@@ -305,6 +321,19 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     audit(new UserDeleted(
         Instant.now(Clock.systemUTC()), username, null));
     return Result.success(existing);
+  }
+
+  /**
+   * SL097 (CWE-1289): whether an account of this name exists, without regard to case. Caller
+   * holds the monitor.
+   */
+  private boolean nameTaken(String username) {
+    if (users.containsKey(username)) {
+      return true;
+    }
+    String canonical = UsernameRule.canonical(username);
+    return users.keySet().stream()
+        .anyMatch(existing -> UsernameRule.canonical(existing).equals(canonical));
   }
 
   /** Caller holds the monitor. */

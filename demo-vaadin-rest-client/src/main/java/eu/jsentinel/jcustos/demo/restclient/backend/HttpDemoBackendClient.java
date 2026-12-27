@@ -28,9 +28,11 @@ import eu.jsentinel.jcustos.net.TrustedProxyClientAddressResolver;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -44,6 +46,19 @@ import java.util.stream.Collectors;
  * The single class in this module that knows about HTTP, JSON and
  * endpoint paths. Maps domain calls onto {@code demo-rest} endpoints and
  * translates responses into {@link DemoBackendClient} domain types.
+ * <p>
+ * SL112 (CWE-116, CWE-74), since 00.87.00: a user name travels as one percent-encoded path
+ * segment ({@link #userPath(String)}), so {@code ?}, {@code #}, {@code %}, {@code /} and white
+ * space in a name are data and the request reaches exactly the account the view shows. Until
+ * 00.86.00 the name was appended as it was: a delete of {@code bob?x} removed {@code bob}, and
+ * a name with a space threw an {@link IllegalArgumentException} the views did not catch. A
+ * request URI that still cannot be built is a {@link BackendException} of kind
+ * {@link BackendException.Kind#BadRequest}.
+ * <p>
+ * SL079 (CWE-674), since 00.87.00: an answer the bounded {@link DemoJson} decoder refuses - too
+ * deep, too long, trailing data, a repeated key - is a {@link BackendException} of kind
+ * {@link BackendException.Kind#ServerError} with the message {@value #UNREADABLE_BODY_REASON};
+ * a hostile backend could end a call with a {@link StackOverflowError} before.
  */
 public final class HttpDemoBackendClient implements DemoBackendClient {
 
@@ -64,6 +79,8 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
   static final String MISSING_TOKEN_REASON = "missing_token";
   /** Reason of the {@code Unavailable} login result when a 200 answer cannot be read. */
   static final String UNREADABLE_BODY_REASON = "unreadable_body";
+  /** Message of the {@code BadRequest} for a request URI that cannot be built (SL112). */
+  static final String INVALID_REQUEST_URI = "invalid_request_uri";
   /** Longest IP literal accepted for {@code X-Forwarded-For}: a full IPv6 address with an IPv4 tail. */
   private static final int MAX_ADDRESS_LENGTH = 45;
 
@@ -88,7 +105,7 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
     HttpResponse<String> response = sendOrTransport("GET",
         DemoEndpoints.BOOTSTRAP_STATUS, null, null);
     if (response.statusCode() != 200) throw fromStatus(response);
-    Map<String, Object> body = DemoJson.decodeObject(response.body());
+    Map<String, Object> body = decode(response.body());
     boolean required = Boolean.TRUE.equals(body.get("bootstrapRequired"));
     String modeRaw = body.get("mode") == null ? "DISABLED" : body.get("mode").toString();
     BootstrapMode mode;
@@ -268,7 +285,7 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
   public RemoteUser currentUser(String token) {
     HttpResponse<String> response = send("GET", DemoEndpoints.ME, token, null);
     if (response.statusCode() != 200) throw fromStatus(response);
-    Map<String, Object> payload = DemoJson.decodeObject(response.body());
+    Map<String, Object> payload = decode(response.body());
     String subjectId = stringOf(payload.get("subjectId"));
     String displayName = stringOf(payload.get("displayName"));
     return remoteUserFrom(displayName, subjectId == null ? "?" : subjectId, payload);
@@ -289,7 +306,7 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
   public List<RemoteOperation> visibleOperations(String token) {
     HttpResponse<String> response = send("GET", DemoEndpoints.OPERATIONS, token, null);
     if (response.statusCode() != 200) throw fromStatus(response);
-    Map<String, Object> payload = DemoJson.decodeObject(response.body());
+    Map<String, Object> payload = decode(response.body());
     Object value = payload.get("operations");
     if (!(value instanceof List<?> list)) return List.of();
     return list.stream()
@@ -313,7 +330,7 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
   public List<RemoteDocument> listDocuments(String token) {
     HttpResponse<String> response = send("GET", DemoEndpoints.DOCUMENTS, token, null);
     if (response.statusCode() != 200) throw fromStatus(response);
-    Map<String, Object> payload = DemoJson.decodeObject(response.body());
+    Map<String, Object> payload = decode(response.body());
     Object value = payload.get("documents");
     if (!(value instanceof List<?> list)) return List.of();
     return list.stream()
@@ -331,7 +348,7 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
     String body = DemoJson.encode(Map.of("title", title));
     HttpResponse<String> response = send("POST", DemoEndpoints.DOCUMENTS, token, body);
     if (response.statusCode() != 201) throw fromStatus(response);
-    Map<String, Object> payload = DemoJson.decodeObject(response.body());
+    Map<String, Object> payload = decode(response.body());
     return new RemoteDocument(longOf(payload.get("id")), stringOf(payload.get("title")));
   }
 
@@ -348,7 +365,7 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
   public RemoteAdminStatus adminStatus(String token) {
     HttpResponse<String> response = send("GET", DemoEndpoints.ADMIN_STATUS, token, null);
     if (response.statusCode() != 200) throw fromStatus(response);
-    Map<String, Object> payload = DemoJson.decodeObject(response.body());
+    Map<String, Object> payload = decode(response.body());
     return new RemoteAdminStatus(
         stringOf(payload.get("status")),
         stringOf(payload.get("message")));
@@ -358,7 +375,7 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
   public List<RemoteUserEntry> listUsers(String token) {
     HttpResponse<String> response = send("GET", DemoEndpoints.ADMIN_USERS, token, null);
     if (response.statusCode() != 200) throw fromStatus(response);
-    Map<String, Object> payload = DemoJson.decodeObject(response.body());
+    Map<String, Object> payload = decode(response.body());
     Object value = payload.get("users");
     if (!(value instanceof List<?> list)) return List.of();
     return list.stream()
@@ -377,10 +394,9 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
   @Override
   public RemoteUserEntry setUserRole(String token, String username, String role) {
     String body = DemoJson.encode(Map.of("role", role));
-    HttpResponse<String> response = send("PUT",
-        DemoEndpoints.ADMIN_USER_BY_NAME + username, token, body);
+    HttpResponse<String> response = send("PUT", userPath(username), token, body);
     if (response.statusCode() != 200) throw fromStatus(response);
-    Map<String, Object> payload = DemoJson.decodeObject(response.body());
+    Map<String, Object> payload = decode(response.body());
     return new RemoteUserEntry(
         stringOf(payload.get("username")),
         stringOf(payload.get("displayName")),
@@ -401,7 +417,7 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
     HttpResponse<String> response = send("POST",
         DemoEndpoints.ADMIN_USERS, token, body);
     if (response.statusCode() != 201) throw fromStatus(response);
-    Map<String, Object> payload = DemoJson.decodeObject(response.body());
+    Map<String, Object> payload = decode(response.body());
     return new RemoteUserEntry(
         stringOf(payload.get("username")),
         stringOf(payload.get("displayName")),
@@ -410,12 +426,36 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
 
   @Override
   public void deleteUser(String token, String username) {
-    HttpResponse<String> response = send("DELETE",
-        DemoEndpoints.ADMIN_USER_BY_NAME + username, token, null);
+    HttpResponse<String> response = send("DELETE", userPath(username), token, null);
     if (response.statusCode() != 204) throw fromStatus(response);
   }
 
   // ── Helpers ──────────────────────────────────────────────────
+
+  /**
+   * SL112 (CWE-116): the path of {@code /api/admin/users/{username}} with the name as one
+   * percent-encoded segment - UTF-8, a space as {@code %20}. The backend decodes the path and
+   * sees the name as it was. Package-private for its test.
+   *
+   * @param username the account; non-null
+   * @return the path below the base URL
+   */
+  static String userPath(String username) {
+    return DemoEndpoints.ADMIN_USER_BY_NAME
+        + URLEncoder.encode(username, StandardCharsets.UTF_8).replace("+", "%20");
+  }
+
+  /**
+   * SL079: the JSON object of an answer; an answer the decoder refuses is a
+   * {@link BackendException.Kind#ServerError}, never an unchecked exception of the decoder.
+   */
+  private static Map<String, Object> decode(String body) {
+    try {
+      return DemoJson.decodeObject(body);
+    } catch (IllegalArgumentException unreadable) {
+      throw new BackendException(BackendException.Kind.ServerError, UNREADABLE_BODY_REASON);
+    }
+  }
 
   private HttpResponse<String> send(String method, String path, String token, String body) {
     return send(method, path, token, body, null);
@@ -427,7 +467,14 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
    */
   private HttpResponse<String> send(String method, String path, String token, String body,
                                     String forwardedFor) {
-    HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(config.baseUrl() + path))
+    URI uri;
+    try {
+      uri = URI.create(config.baseUrl() + path);
+    } catch (IllegalArgumentException invalid) {
+      // SL112: a BackendException the views handle, not an exception they do not catch
+      throw new BackendException(BackendException.Kind.BadRequest, INVALID_REQUEST_URI);
+    }
+    HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
         .timeout(config.requestTimeout());
     if (token != null) builder.header(AUTH_HEADER, "Bearer " + token);
     // SB34: exactly one value, built here - never a header taken over from the browser.
@@ -488,7 +535,7 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
       case 401 -> BackendException.Kind.Unauthenticated;
       case 403 -> BackendException.Kind.Forbidden;
       case 404 -> BackendException.Kind.NotFound;
-      case 400, 405 -> BackendException.Kind.BadRequest;
+      case 400, 405, 415 -> BackendException.Kind.BadRequest;
       case 409 -> BackendException.Kind.Conflict;
       default -> status >= 500
           ? BackendException.Kind.ServerError

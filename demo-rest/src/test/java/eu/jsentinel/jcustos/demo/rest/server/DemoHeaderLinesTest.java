@@ -81,7 +81,7 @@ class DemoHeaderLinesTest {
 
     String body = "{\"title\":\"smuggled\"}";
     String raw = "POST /api/documents HTTP/1.1\r\n"
-        + "Host: localhost\r\n"
+        + "Host: localhost:" + server.port() + "\r\n"
         + "Authorization: Bearer " + editorToken + "\r\n"
         + "Authorization: Bearer " + editorToken + "\r\n"
         + "Content-Type: application/json\r\n"
@@ -103,7 +103,7 @@ class DemoHeaderLinesTest {
     String editorToken = login("editor", "editor");
     String body = "{\"title\":\"regular\"}";
     String raw = "POST /api/documents HTTP/1.1\r\n"
-        + "Host: localhost\r\n"
+        + "Host: localhost:" + server.port() + "\r\n"
         + "Authorization: Bearer " + editorToken + "\r\n"
         + "Content-Type: application/json\r\n"
         + "Content-Length: " + body.getBytes(StandardCharsets.UTF_8).length + "\r\n"
@@ -126,7 +126,7 @@ class DemoHeaderLinesTest {
 
     String body = "{\"username\":\"viewer\",\"password\":\"viewer\"}";
     String raw = "POST /api/login HTTP/1.1\r\n"
-        + "Host: localhost\r\n"
+        + "Host: localhost:" + server.port() + "\r\n"
         + "X-Forwarded-For: " + CLIENT_FORGED + "\r\n"
         + "X-Forwarded-For: " + PROXY_APPENDED + "\r\n"
         + "Content-Type: application/json\r\n"

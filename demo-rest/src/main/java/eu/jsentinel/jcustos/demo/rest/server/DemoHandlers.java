@@ -27,6 +27,9 @@ import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPolicy;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
+import eu.jsentinel.jcustos.bootstrap.MinimumLengthPasswordPolicy;
+import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
+import eu.jsentinel.jcustos.bootstrap.UsernameRule;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoOwnedDocument;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoOwnedDocumentStore;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -151,6 +154,14 @@ import java.util.Set;
  * signed-in subject only; {@link #requestPasswordReset} no longer returns the reset token
  * (development switch {@link #enableInsecureResetTokenEcho()}); the public password-reset and
  * refresh-token routes count against a per-address rate limit.
+ * <p>
+ * SL097, SL112 (CWE-521, CWE-20, CWE-116), since 00.87.00: {@link #createUser} applies the
+ * rules of the bootstrap to every further account - the {@link PasswordPolicy} the server
+ * shares with {@code InitialAdminBootstrapService} ({@link #usePasswordPolicy}; at least
+ * {@link #DEFAULT_MIN_PASSWORD_LENGTH} characters by default) and the user-name rule
+ * {@link UsernameRule}, which leaves no character that means something in a URI path. Until
+ * 00.86.00 a one-character password and names such as {@code admin } or {@code bob?x} were
+ * accepted.
  */
 public final class DemoHandlers {
 
@@ -197,6 +208,15 @@ public final class DemoHandlers {
   static final String LAST_ADMINISTRATOR_ROLE_MESSAGE =
       "the last administrator cannot lose the ADMIN role";
 
+  /**
+   * Shortest password the default {@link PasswordPolicy} of {@link #createUser} accepts
+   * (SL097): {@value} characters - the minimum the bootstrap has always applied to the first
+   * administrator.
+   *
+   * @since 00.87.00
+   */
+  static final int DEFAULT_MIN_PASSWORD_LENGTH = 8;
+
   /** Rate-limit key prefix of {@code POST /api/password-reset/request} (SB73): {@value}. */
   static final String RESET_REQUEST_RATE_LIMIT_SCOPE = "reset:ip:";
 
@@ -224,6 +244,9 @@ public final class DemoHandlers {
   private final RateLimitPolicy publicEndpointRateLimit;
   /** SB73, NB03: the reset token goes to the notification sender only, unless switched on. */
   private volatile boolean echoResetToken;
+  /** SL097: the rule every new password of {@link #createUser} meets. */
+  private volatile PasswordPolicy passwordPolicy =
+      new MinimumLengthPasswordPolicy(DEFAULT_MIN_PASSWORD_LENGTH);
   /**
    * Pure data accessor for the Policy-DSL example — the policy
    * machinery does the authorization, this field only feeds the
@@ -538,6 +561,24 @@ public final class DemoHandlers {
    */
   void enableInsecureResetTokenEcho() {
     this.echoResetToken = true;
+  }
+
+  /**
+   * Sets the password policy {@link #createUser} applies (SL097). {@link DemoRestServer} passes
+   * the instance it gives to {@code InitialAdminBootstrapService}, so the first administrator
+   * and every further account meet the same rule. Without this call the handlers apply
+   * {@link MinimumLengthPasswordPolicy} with {@link #DEFAULT_MIN_PASSWORD_LENGTH}.
+   *
+   * @param policy the policy; non-null
+   * @since 00.87.00
+   */
+  void usePasswordPolicy(PasswordPolicy policy) {
+    this.passwordPolicy = Objects.requireNonNull(policy, "policy");
+  }
+
+  /** @return the password policy {@link #createUser} applies (SL097); test seam */
+  PasswordPolicy passwordPolicy() {
+    return passwordPolicy;
   }
 
   /** Test seam — exposes the wired store so integration tests can bump. */
@@ -1755,9 +1796,15 @@ public final class DemoHandlers {
    * Creates a new user. Body shape:
    * {@code {"username","password","displayName?","role"}}.
    * Returns {@code 201} + the new user JSON, {@code 409} if the username
-   * already exists, {@code 400} for malformed body or unknown role, and - SB74 - for a user
+   * already exists - since 00.87.00 compared without regard to case (SL097) - {@code 400} for
+   * malformed body or unknown role, and - SB74 - for a user
    * name or display name longer than {@link #MAX_FIELD_LENGTH} characters or a user name with
    * a control character.
+   * <p>
+   * SL097, SL112 (since 00.87.00): also {@code 400}, with the generic body of every other
+   * refusal, for a user name outside {@link UsernameRule} ({@code [A-Za-z0-9._-]}, 1 to 64
+   * characters) and a password the {@linkplain #usePasswordPolicy password policy} refuses -
+   * checked before the compromised-password lookup.
    * Emits {@link eu.jsentinel.jcustos.audit.UserCreated}.
    */
   @RequiresPermission("admin:roles")
@@ -1782,6 +1829,17 @@ public final class DemoHandlers {
     // SB74 (CWE-770): bounded user and display names
     if (!boundedName(username)
         || (displayNameValue instanceof String named && named.length() > MAX_FIELD_LENGTH)) {
+      writeError(response, HttpStatus.BAD_REQUEST);
+      return;
+    }
+    // SL097, SL112 (CWE-20, CWE-116): the bootstrap's name rule - no white space, no case
+    // twin of an existing name (the store), nothing that is a delimiter in a URI path
+    if (!UsernameRule.isValid(username)) {
+      writeError(response, HttpStatus.BAD_REQUEST);
+      return;
+    }
+    // SL097 (CWE-521): the bootstrap's password policy; the reason is not echoed (CWE-209)
+    if (!passwordPolicy.validate(password.toCharArray()).valid()) {
       writeError(response, HttpStatus.BAD_REQUEST);
       return;
     }

@@ -31,7 +31,6 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.regex.Pattern;
 
 /**
  * Single-entry orchestrator that converts a {@link CreateInitialAdminCommand}
@@ -77,8 +76,6 @@ import java.util.regex.Pattern;
  * always {@code null} and the attempts with a valid token left no event.
  */
 public final class InitialAdminBootstrapService implements HasLogger {
-
-  private static final Pattern USERNAME = Pattern.compile("[A-Za-z0-9._-]{1,64}");
 
   private final BootstrapStateTracker stateService;
   /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
@@ -248,11 +245,10 @@ public final class InitialAdminBootstrapService implements HasLogger {
           auditTokenRejected("Expired", command.clientAddress());
           return new InitialAdminCreationResult.InvalidBootstrapToken();
         }
-        if (command.username() == null
-            || !USERNAME.matcher(command.username()).matches()) {
+        // SL097: the rule every account of the application can share - UsernameRule
+        if (!UsernameRule.isValid(command.username())) {
           auditSetupRejected(BootstrapSetupRejected.REASON_INVALID_USERNAME, command.clientAddress());
-          return new InitialAdminCreationResult.InvalidUsername(
-              "username must be 1-64 chars of [A-Za-z0-9._-]");
+          return new InitialAdminCreationResult.InvalidUsername(UsernameRule.VIOLATION_MESSAGE);
         }
         var policyResult = Objects.requireNonNull(
             passwordPolicy.validate(command.password()), "password policy returned no result");

@@ -25,8 +25,44 @@ import java.util.Map;
 /**
  * Tiny demo JSON encoder/decoder using only JDK APIs. Demo-only — not a
  * production JSON implementation.
+ * <p>
+ * SL079 (CWE-674, CWE-755, CWE-20), since 00.87.00: the decoder is bounded and strict. It
+ * refuses, with an {@link IllegalArgumentException},
+ * <ul>
+ *   <li>objects and arrays nested deeper than {@link #MAX_DEPTH} levels - until 00.86.00 the
+ *       recursive parser had no limit, and some 60 000 opening brackets, well below the
+ *       64 KiB body limit of {@code demo-rest}, ended in a {@link StackOverflowError} that no
+ *       {@code catch (RuntimeException)} of a caller saw;</li>
+ *   <li>input longer than {@link #MAX_INPUT_LENGTH} characters, so the CLI and the Vaadin REST
+ *       client, which read answers without the server's body limit, are bounded as well;</li>
+ *   <li>anything but white space after the top-level value - trailing data used to be
+ *       dropped silently;</li>
+ *   <li>a key that occurs twice in one object - the last one used to win, which a proxy or
+ *       validator with the rule "first one wins" reads differently;</li>
+ *   <li>a truncated escape sequence, with the same exception as every other malformed
+ *       input.</li>
+ * </ul>
+ * Every failure of {@link #decodeObject(String)} is an {@link IllegalArgumentException}; no
+ * {@link Error} leaves the parser for any input within the limits.
  */
 public final class DemoJson {
+
+  /**
+   * Deepest nesting of objects and arrays {@link #decodeObject(String)} accepts (SL079): {@value}
+   * levels; the top-level object is the first. The demo's own documents need three.
+   *
+   * @since 00.87.00
+   */
+  public static final int MAX_DEPTH = 32;
+
+  /**
+   * Longest input {@link #decodeObject(String)} accepts (SL079): {@value} characters (4 Mi).
+   * The server reads at most 64 KiB of a request body; the bound covers the clients, which
+   * decode answers of any size the server sends.
+   *
+   * @since 00.87.00
+   */
+  public static final int MAX_INPUT_LENGTH = 4 * 1024 * 1024;
 
   private DemoJson() {
   }
@@ -37,9 +73,27 @@ public final class DemoJson {
     return sb.toString();
   }
 
+  /**
+   * Decodes a JSON object.
+   *
+   * @param json the document; non-null
+   * @return the object's members in document order
+   * @throws IllegalArgumentException when {@code json} is no JSON object, is longer than
+   *                                  {@link #MAX_INPUT_LENGTH}, nests deeper than
+   *                                  {@link #MAX_DEPTH}, repeats a key within an object or
+   *                                  carries anything but white space after the object (SL079)
+   */
   public static Map<String, Object> decodeObject(String json) {
+    if (json == null) {
+      throw new IllegalArgumentException("No JSON input");
+    }
+    if (json.length() > MAX_INPUT_LENGTH) {
+      throw new IllegalArgumentException("JSON input longer than " + MAX_INPUT_LENGTH);
+    }
     Parser parser = new Parser(json);
     Object value = parser.readValue();
+    // SL079: the document ends with its value - trailing data is no longer dropped silently
+    parser.expectEnd();
     if (!(value instanceof Map<?, ?> raw)) {
       throw new IllegalArgumentException("Expected JSON object");
     }
@@ -105,6 +159,8 @@ public final class DemoJson {
   private static final class Parser {
     private final String s;
     private int i;
+    /** Objects and arrays open around the current position (SL079). */
+    private int depth;
 
     Parser(String s) {
       this.s = s;
@@ -126,10 +182,12 @@ public final class DemoJson {
 
     private Map<String, Object> readObject() {
       expect('{');
+      enter();
       Map<String, Object> map = new LinkedHashMap<>();
       skipWs();
       if (peek() == '}') {
         i++;
+        depth--;
         return map;
       }
       while (true) {
@@ -138,6 +196,10 @@ public final class DemoJson {
         skipWs();
         expect(':');
         Object value = readValue();
+        // SL079: a repeated key is refused - the last one used to win
+        if (map.containsKey(key)) {
+          throw new IllegalArgumentException("Duplicate key in object");
+        }
         map.put(key, value);
         skipWs();
         char c = peek();
@@ -147,6 +209,7 @@ public final class DemoJson {
         }
         if (c == '}') {
           i++;
+          depth--;
           return map;
         }
         throw new IllegalArgumentException("Expected , or } in object");
@@ -155,10 +218,12 @@ public final class DemoJson {
 
     private List<Object> readArray() {
       expect('[');
+      enter();
       List<Object> list = new ArrayList<>();
       skipWs();
       if (peek() == ']') {
         i++;
+        depth--;
         return list;
       }
       while (true) {
@@ -171,6 +236,7 @@ public final class DemoJson {
         }
         if (c == ']') {
           i++;
+          depth--;
           return list;
         }
         throw new IllegalArgumentException("Expected , or ] in array");
@@ -184,6 +250,7 @@ public final class DemoJson {
         char c = s.charAt(i++);
         if (c == '"') return sb.toString();
         if (c == '\\') {
+          if (i >= s.length()) throw new IllegalArgumentException("Unterminated string");
           char e = s.charAt(i++);
           switch (e) {
             case '"' -> sb.append('"');
@@ -195,6 +262,7 @@ public final class DemoJson {
             case 'b' -> sb.append('\b');
             case 'f' -> sb.append('\f');
             case 'u' -> {
+              if (i + 4 > s.length()) throw new IllegalArgumentException("Bad escape: \\u");
               String hex = s.substring(i, i + 4);
               sb.append((char) Integer.parseInt(hex, 16));
               i += 4;
@@ -244,6 +312,24 @@ public final class DemoJson {
         return Double.parseDouble(n);
       }
       return Long.parseLong(n);
+    }
+
+    /**
+     * SL079 (CWE-674): one more object or array is open; beyond {@link #MAX_DEPTH} the input
+     * is refused before the parser descends - the stack stays bounded for any input.
+     */
+    private void enter() {
+      if (++depth > MAX_DEPTH) {
+        throw new IllegalArgumentException("JSON nested deeper than " + MAX_DEPTH);
+      }
+    }
+
+    /** SL079: nothing but white space may follow the top-level value. */
+    void expectEnd() {
+      skipWs();
+      if (i < s.length()) {
+        throw new IllegalArgumentException("Unexpected data after JSON value");
+      }
     }
 
     private char peek() {

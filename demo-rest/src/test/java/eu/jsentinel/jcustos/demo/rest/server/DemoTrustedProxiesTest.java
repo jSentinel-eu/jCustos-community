@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.rest.server;
 
+import com.svenruppert.dependencies.core.net.MediaType;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -121,6 +122,8 @@ class DemoTrustedProxiesTest {
           HttpRequest.newBuilder(URI.create(
                   "http://127.0.0.1:" + server.port() + DemoEndpoints.LOGIN))
               .header(TrustedProxyClientAddressResolver.X_FORWARDED_FOR, "203.0.113.7")
+              // SL077: a body without application/json is refused with 415
+              .header("Content-Type", MediaType.APPLICATION_JSON.mime())
               .POST(HttpRequest.BodyPublishers.ofString(DemoJson.encode(
                   Map.of("username", user, "password", "wrong-password"))))
               .build(),

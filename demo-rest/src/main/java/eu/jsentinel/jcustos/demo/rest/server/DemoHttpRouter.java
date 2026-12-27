@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.rest.server;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.dependencies.core.net.MediaType;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -27,6 +28,7 @@ import eu.jsentinel.jcustos.rest.RestAuthorizationFilter;
 import eu.jsentinel.jcustos.rest.RestHandler;
 import eu.jsentinel.jcustos.rest.RestHeaderLines;
 import eu.jsentinel.jcustos.rest.RestJCustosVersionFilter;
+import eu.jsentinel.jcustos.rest.RestOriginGuard;
 import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestResponse;
 import com.svenruppert.functional.result.Result;
@@ -44,8 +46,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Routes incoming {@link HttpExchange} requests to demo handlers and applies
@@ -82,8 +87,37 @@ import java.util.Objects;
  * a {@link DemoRequestDeadline}, so a client that trickles its body is cut off after the
  * budget even though bytes keep arriving. The budget relies on a handler executor of its own;
  * {@link DemoRestServer} runs every exchange on a virtual thread.
+ * <p>
+ * SL077 (CWE-346, CWE-350, CWE-352), since 00.87.00: binding to loopback keeps other machines
+ * away, not the pages a browser on the same machine shows. Before a route is chosen, the router
+ * therefore
+ * <ol>
+ *   <li>answers {@code 421} to a request whose {@code Host} is not {@code localhost},
+ *       {@code 127.0.0.1} or {@code [::1]} with the port the request arrived on, nor one of the
+ *       {@linkplain #DemoHttpRouter(DemoHandlers, DemoBootstrapHandlers, DemoSubjectResolver,
+ *       RestJCustosVersionFilter, DemoRequestDeadline, List, Set) configured hosts} - a page
+ *       that rebinds its own DNS name to {@code 127.0.0.1} sends its own name and is refused,
+ *       so it never reads an answer;</li>
+ *   <li>runs the {@link RestOriginGuard} - the one {@link DemoRestServer} installs through the
+ *       bootstrap, or {@link RestOriginGuard#sameOrigin()} - for every route, the public ones
+ *       included: a state-changing request a page of another origin sent is answered with
+ *       {@code 403} and an {@code AccessDenied} event before a handler, a lockout counter or a
+ *       login check sees it;</li>
+ *   <li>answers {@code 415} to a request with a body for a route that reads one, unless it
+ *       declares {@code Content-Type: application/json} - the content type a browser cannot
+ *       send to another origin without a CORS preflight, which this server never
+ *       answers.</li>
+ * </ol>
+ * Until 00.86.00 none of the three ran, and a page in the developer's browser could lock the
+ * administrator out with {@code text/plain} sign-ins or, after DNS rebinding, read every
+ * answer.
+ * <p>
+ * SL079 (CWE-755), since 00.87.00: a throwable that leaves a handler is answered with
+ * {@code 500}, and its class - never its message - is logged. An {@link Error} is passed on
+ * after the answer is written; until 00.86.00 only a {@link RuntimeException} got an answer,
+ * and an {@code Error} dropped the connection without one.
  */
-public final class DemoHttpRouter implements HttpHandler {
+public final class DemoHttpRouter implements HttpHandler, HasLogger {
 
   /**
    * Largest request body the router reads (SB73, CWE-770): {@value} bytes (64 KiB). A larger
@@ -92,7 +126,20 @@ public final class DemoHttpRouter implements HttpHandler {
    */
   static final int MAX_REQUEST_BODY_BYTES = 64 * 1024;
 
+  /**
+   * The host names a request may carry in {@code Host}, with the port it arrived on (SL077):
+   * the loopback names the demo is reached by.
+   */
+  static final Set<String> LOOPBACK_HOSTS = Set.of("localhost", "127.0.0.1", "[::1]");
+
+  /** The guard the router runs when the bootstrap installed none (SL077). */
+  private static final RestOriginGuard DEFAULT_ORIGIN_GUARD = RestOriginGuard.sameOrigin();
+
   private static final byte[] NO_BODY = new byte[0];
+  private static final String HOST = "Host";
+  private static final String CONTENT_TYPE = "Content-Type";
+  private static final String TRANSFER_ENCODING = "Transfer-Encoding";
+  private static final int DEFAULT_HTTP_PORT = 80;
   private static final String CONTENT_LENGTH = "Content-Length";
   private static final String CONNECTION = "Connection";
   private static final String CONNECTION_CLOSE = "close";
@@ -108,6 +155,8 @@ public final class DemoHttpRouter implements HttpHandler {
   private final RestJCustosVersionFilter versionFilter;
   private final DemoRequestDeadline deadline;
   private final List<AdditionalRoute> additionalRoutes;
+  /** {@code Host} values accepted beside the loopback names (SL077), lower case. */
+  private final Set<String> additionalHosts;
 
   private final Method listDocumentsMethod;
   private final Method createDocumentMethod;
@@ -171,8 +220,31 @@ public final class DemoHttpRouter implements HttpHandler {
       RestJCustosVersionFilter versionFilter,
       DemoRequestDeadline deadline,
       List<AdditionalRoute> additionalRoutes) {
+    this(handlers, bootstrapHandlers, subjectResolver, versionFilter, deadline, additionalRoutes,
+        Set.of());
+  }
+
+  /**
+   * @param deadline         the time budget of every blocking step on the connection (SB74)
+   * @param additionalRoutes permission-protected routes served next to the demo's own (SL074)
+   * @param additionalHosts  {@code Host} values accepted beside {@link #LOOPBACK_HOSTS} on the
+   *                         port the request arrived on (SL077) - for a proxy in front of the
+   *                         demo; each compared case-insensitively with the whole header, so
+   *                         name the port as the client sends it ({@code demo.example:8443})
+   */
+  DemoHttpRouter(
+      DemoHandlers handlers,
+      DemoBootstrapHandlers bootstrapHandlers,
+      DemoSubjectResolver subjectResolver,
+      RestJCustosVersionFilter versionFilter,
+      DemoRequestDeadline deadline,
+      List<AdditionalRoute> additionalRoutes,
+      Set<String> additionalHosts) {
     this.deadline = Objects.requireNonNull(deadline, "deadline");
     this.additionalRoutes = List.copyOf(additionalRoutes);
+    this.additionalHosts = additionalHosts.stream()
+        .map(host -> host.strip().toLowerCase(Locale.ROOT))
+        .collect(Collectors.toUnmodifiableSet());
     this.handlers = handlers;
     this.bootstrapHandlers = bootstrapHandlers;
     this.subjectResolver = subjectResolver;
@@ -218,43 +290,148 @@ public final class DemoHttpRouter implements HttpHandler {
   }
 
   /**
-   * Routes first, reads the body only for a served route that takes one (SB74), runs the
-   * route and writes the answer. Every blocking step on the connection runs within the
-   * {@link #deadline}.
+   * Checks {@code Host}, the origin and the content type (SL077), routes, reads the body only
+   * for a served route that takes one (SB74), runs the route and writes the answer. Every
+   * blocking step on the connection runs within the {@link #deadline}.
    */
   private void respond(HttpExchange exchange) throws IOException {
     DemoHttpResponse answer;
+    Error passedOn = null;
     try {
       DemoHttpResponse response = new DemoHttpResponse();
       answer = response;
-      // JS-SEC-113: two lines of a credential header are never legitimate - refuse before
-      // any filter or handler sees the request.
-      if (!RestHeaderLines.rejectDuplicates(exchange.getRequestHeaders(), response)) {
-        URI uri = exchange.getRequestURI();
-        Route route = route(exchange.getRequestMethod(), uri.getPath());
-        byte[] body = NO_BODY;
-        if (route.readsBody()) {
-          Result<byte[], HttpStatus> read = deadline.run(() -> readBody(exchange));
-          if (read.isFailure()) {
-            refuseBody(response, read.fold(ignored -> HttpStatus.BAD_REQUEST, status -> status));
-            deadline.runVoid(() -> writeResponse(exchange, response));
-            return;
-          }
-          body = read.getOrThrow();
-        }
-        DemoHttpRequest request = toRequest(exchange, body);
-        // R5 (JS-SEC-066): one correlation scope per request, outermost - also for the
-        // bootstrap handlers and the version filter, which audit outside the REST filters
-        RestAuditCorrelation.run(request, () -> route.handler().handle(request, response));
-      }
-    } catch (RuntimeException e) {
+      dispatch(exchange, response);
+    } catch (RuntimeException | Error failure) {
+      // SL079 (CWE-755): every throwable gets an answer and a log line with its class only -
+      // a message may carry request data
+      logger().warn("Demo request {} {} failed: {}", exchange.getRequestMethod(),
+          DemoEndpoints.API_PREFIX, failure.getClass().getName());
       DemoHttpResponse fallback = new DemoHttpResponse();
       fallback.status(HttpStatus.INTERNAL_SERVER_ERROR);
       fallback.body(HttpStatus.INTERNAL_SERVER_ERROR.reason());
       answer = fallback;
+      if (failure instanceof Error error) {
+        passedOn = error;
+      }
     }
     DemoHttpResponse written = answer;
     deadline.runVoid(() -> writeResponse(exchange, written));
+    if (passedOn != null) {
+      throw passedOn;
+    }
+  }
+
+  /** The steps before a route runs (JS-SEC-113, SL077, SB74), then the route. */
+  private void dispatch(HttpExchange exchange, DemoHttpResponse response) throws IOException {
+    // SL077 (CWE-350): a name this server is not reached by - DNS rebinding sends its own
+    if (!hostAccepted(exchange)) {
+      response.status(HttpStatus.MISDIRECTED_REQUEST);
+      response.body(HttpStatus.MISDIRECTED_REQUEST.reason());
+      return;
+    }
+    // JS-SEC-113: two lines of a credential header are never legitimate - refuse before
+    // any filter or handler sees the request.
+    if (RestHeaderLines.rejectDuplicates(exchange.getRequestHeaders(), response)) {
+      return;
+    }
+    // SL077 (CWE-346, CWE-352): the origin guard is the outermost filter, for every route -
+    // the public ones are dispatched without any jCustos filter, which would run it too
+    DemoHttpRequest headersOnly = toRequest(exchange, NO_BODY);
+    RestOriginGuard guard = RestOriginGuard.installed().orElse(DEFAULT_ORIGIN_GUARD);
+    if (!guard.allow(headersOnly, response)) {
+      return;
+    }
+    URI uri = exchange.getRequestURI();
+    Route route = route(exchange.getRequestMethod(), uri.getPath());
+    byte[] body = NO_BODY;
+    if (route.readsBody()) {
+      // SL077: JSON or nothing - text/plain is what a page sends cross-site without preflight
+      if (!jsonOrNoBody(exchange.getRequestHeaders())) {
+        refuseBody(response, HttpStatus.UNSUPPORTED_MEDIA_TYPE);
+        return;
+      }
+      Result<byte[], HttpStatus> read = deadline.run(() -> readBody(exchange));
+      if (read.isFailure()) {
+        refuseBody(response, read.fold(ignored -> HttpStatus.BAD_REQUEST, status -> status));
+        return;
+      }
+      body = read.getOrThrow();
+    }
+    DemoHttpRequest request = toRequest(exchange, body);
+    // R5 (JS-SEC-066): one correlation scope per request, outermost - also for the
+    // bootstrap handlers and the version filter, which audit outside the REST filters
+    RestAuditCorrelation.run(request, () -> route.handler().handle(request, response));
+  }
+
+  /**
+   * SL077 (CWE-350): whether the request names this server in {@code Host} - exactly one line,
+   * a {@linkplain #LOOPBACK_HOSTS loopback name} with the port the request arrived on (no port
+   * for port 80), or one of the {@link #additionalHosts}. Package-private for its test.
+   *
+   * @param headers   the request headers
+   * @param localPort the port the request arrived on
+   * @param extra     the further accepted values, lower case
+   * @return {@code true} when the request may proceed
+   */
+  static boolean hostAccepted(Headers headers, int localPort, Set<String> extra) {
+    List<String> hosts = headers.get(HOST);
+    if (hosts == null || hosts.size() != 1) {
+      return false;
+    }
+    String host = hosts.getFirst().strip().toLowerCase(Locale.ROOT);
+    if (extra.contains(host)) {
+      return true;
+    }
+    int colon = host.lastIndexOf(':');
+    boolean bracketed = host.startsWith("[");
+    String name = host;
+    int port = DEFAULT_HTTP_PORT;
+    if (colon >= 0 && (!bracketed || colon > host.indexOf(']'))) {
+      name = host.substring(0, colon);
+      String digits = host.substring(colon + 1);
+      if (digits.isEmpty() || digits.length() > 5
+          || !digits.chars().allMatch(c -> c >= '0' && c <= '9')) {
+        return false;
+      }
+      port = Integer.parseInt(digits);
+    }
+    return LOOPBACK_HOSTS.contains(name) && port == localPort;
+  }
+
+  private boolean hostAccepted(HttpExchange exchange) {
+    var local = exchange.getLocalAddress();
+    return local != null
+        && hostAccepted(exchange.getRequestHeaders(), local.getPort(), additionalHosts);
+  }
+
+  /**
+   * SL077: a body comes with {@code Content-Type: application/json} (parameters such as
+   * {@code charset} allowed, one header line). A request without a body - no
+   * {@code Transfer-Encoding} and no or a zero {@code Content-Length} - may leave the header
+   * out, as the demo's clients do for a {@code POST} without payload (decision SL077-D1); a
+   * declared content type of another kind is refused even then. Package-private for its test.
+   */
+  static boolean jsonOrNoBody(Headers headers) {
+    List<String> types = headers.get(CONTENT_TYPE);
+    if (types != null && !types.isEmpty()) {
+      if (types.size() != 1) {
+        return false;
+      }
+      String value = types.getFirst();
+      int parameters = value.indexOf(';');
+      String mime = (parameters < 0 ? value : value.substring(0, parameters))
+          .strip().toLowerCase(Locale.ROOT);
+      return MediaType.APPLICATION_JSON.mime().equals(mime);
+    }
+    List<String> encodings = headers.get(TRANSFER_ENCODING);
+    if (encodings != null && !encodings.isEmpty()) {
+      return false;
+    }
+    List<String> lengths = headers.get(CONTENT_LENGTH);
+    if (lengths == null || lengths.isEmpty()) {
+      return true;
+    }
+    return lengths.stream().allMatch(length -> "0".equals(length.strip()));
   }
 
   /**

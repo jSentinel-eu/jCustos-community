@@ -292,7 +292,7 @@ class DemoRestServerTest {
     String adminToken = loginAs("admin", "admin");
     HttpResponse<String> response = client.call("POST",
         "/api/admin/users", adminToken,
-        "{\"username\":\"editor\",\"password\":\"x\",\"role\":\"ROLE_VIEWER\"}");
+        "{\"username\":\"editor\",\"password\":\"Temp-Pass-7x9q\",\"role\":\"ROLE_VIEWER\"}");
     assertEquals(CONFLICT.code(), response.statusCode());
   }
 
@@ -302,7 +302,7 @@ class DemoRestServerTest {
     String adminToken = loginAs("admin", "admin");
     HttpResponse<String> response = client.call("POST",
         "/api/admin/users", adminToken,
-        "{\"username\":\"x\",\"password\":\"x\",\"role\":\"ROLE_NOPE\"}");
+        "{\"username\":\"x\",\"password\":\"Temp-Pass-7x9q\",\"role\":\"ROLE_NOPE\"}");
     assertEquals(BAD_REQUEST.code(), response.statusCode());
   }
 
@@ -311,7 +311,7 @@ class DemoRestServerTest {
   void deleteUserHappyPath() throws IOException, InterruptedException {
     String adminToken = loginAs("admin", "admin");
     client.call("POST", "/api/admin/users", adminToken,
-        "{\"username\":\"temp\",\"password\":\"x\",\"role\":\"ROLE_VIEWER\"}");
+        "{\"username\":\"temp\",\"password\":\"Temp-Pass-7x9q\",\"role\":\"ROLE_VIEWER\"}");
 
     HttpResponse<String> response = client.call("DELETE",
         "/api/admin/users/temp", adminToken, null);

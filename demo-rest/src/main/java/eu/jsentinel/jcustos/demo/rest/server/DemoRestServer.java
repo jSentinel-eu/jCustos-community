@@ -65,6 +65,7 @@ import eu.jsentinel.jcustos.bootstrap.FileBootstrapTokenStore;
 import eu.jsentinel.jcustos.bootstrap.InMemoryBootstrapTokenStore;
 import eu.jsentinel.jcustos.bootstrap.InitialAdminBootstrapService;
 import eu.jsentinel.jcustos.bootstrap.MinimumLengthPasswordPolicy;
+import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoDocumentStore;
@@ -78,6 +79,7 @@ import eu.jsentinel.jcustos.policy.impl.InMemoryResourceResolverRegistry;
 import eu.jsentinel.jcustos.policy.spi.PolicyRegistry;
 import eu.jsentinel.jcustos.policy.spi.ResourceResolverRegistry;
 import eu.jsentinel.jcustos.rest.RestJCustosVersionFilter;
+import eu.jsentinel.jcustos.rest.RestOriginGuard;
 import eu.jsentinel.jcustos.rest.RestSubjectResolver;
 import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
 import eu.jsentinel.jcustos.session.JCustosVersionEnforcer;
@@ -97,11 +99,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 /**
  * Demo REST server using only JDK APIs ({@link HttpServer}).
@@ -207,8 +211,38 @@ import java.util.concurrent.TimeUnit;
  * example that copied scaffolds follow is now the strict one. The routes anybody may call
  * and the routes the router authenticates without a permission carry {@code @PublicRoute}
  * (decision SL074-D1).
+ * <p>
+ * SL077 (CWE-346, CWE-350, CWE-352), since 00.87.00: <strong>the loopback binding does not
+ * protect against requests a browser sends.</strong> A page the developer opens in a browser
+ * on the same machine reaches {@code 127.0.0.1} as well: it can send simple cross-site
+ * requests blind, and after DNS rebinding its own name resolves to {@code 127.0.0.1} and it
+ * reads the answers. The router ({@link DemoHttpRouter}) therefore answers {@code 421} to a
+ * {@code Host} other than {@code localhost}, {@code 127.0.0.1} or {@code [::1]} with the bound
+ * port - further values, for a proxy in front of the demo, through
+ * {@value #ALLOWED_HOSTS_PROPERTY} - runs the {@link RestOriginGuard} the bootstrap installs
+ * ({@link RestOriginGuard#sameOrigin()}) for every route, the public ones included, and
+ * answers {@code 415} to a body without {@code Content-Type: application/json}. Clients of the
+ * demo send JSON with that content type and address the server as {@code localhost} or
+ * {@code 127.0.0.1}. The development switch {@value DemoUserStore#INSECURE_SEED_ACCOUNTS_PROPERTY}
+ * creates accounts whose passwords every page knows; the checks keep a foreign page from using
+ * them, the loopback binding alone did not.
+ * <p>
+ * SL097 (CWE-521), since 00.87.00: one {@link PasswordPolicy} -
+ * {@link MinimumLengthPasswordPolicy} with eight characters - serves the bootstrap of the first
+ * administrator and {@code POST /api/admin/users}; until 00.86.00 the second applied none.
  */
 public final class DemoRestServer {
+
+  /**
+   * System property with further {@code Host} values the server answers (SL077): {@value}.
+   * Comma-separated, each compared case-insensitively with the whole header as the client
+   * sends it, for example {@code demo.example:8443}. Without it the server answers only
+   * {@code localhost}, {@code 127.0.0.1} and {@code [::1]} with its port.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String ALLOWED_HOSTS_PROPERTY = "jcustos.demo.rest.allowed-hosts";
 
   /**
    * System property with the peers - IP literals or CIDR ranges, comma-separated - whose
@@ -298,9 +332,10 @@ public final class DemoRestServer {
   private final ScheduledExecutorService housekeeping;
   private final ExecutorService requestThreads;
   private final ScheduledExecutorService deadlineTimer;
+  private final DemoUserStore userStore;
 
   private DemoRestServer(HttpServer httpServer, ExecutorService requestThreads,
-                         ScheduledExecutorService deadlineTimer, int port,
+                         ScheduledExecutorService deadlineTimer, int port, DemoUserStore userStore,
                          RestSubjectResolver subjectResolver, SessionStore sessionStore,
                          CredentialLifecycleService accountLifecycle,
                          ApiKeyStore apiKeyStore, JCustosVersionStore versionStore,
@@ -310,6 +345,7 @@ public final class DemoRestServer {
     this.requestThreads = requestThreads;
     this.deadlineTimer = deadlineTimer;
     this.port = port;
+    this.userStore = userStore;
     this.subjectResolver = subjectResolver;
     this.sessionStore = sessionStore;
     this.accountLifecycle = accountLifecycle;
@@ -688,6 +724,8 @@ public final class DemoRestServer {
                 .subjectIdResolver(DEMO_SUBJECT_IDS)
                 .storeBacked(sessionStore))
             .logout(logoutService)
+            // SL077 (CWE-352): the router runs it first for every route, the filters again
+            .originGuard(RestOriginGuard.sameOrigin())
             // SL074 (ER50): the REST adapter's store, named explicitly - a classpath that also
             // carries another adapter (the Vaadin REST client embeds this server in its tests)
             // would otherwise leave the store unset, an ERROR in STRICT
@@ -709,8 +747,12 @@ public final class DemoRestServer {
     BootstrapStateService stateService = new BootstrapStateService(adminStore, bootstrapConfig.mode());
     BootstrapTokenStore tokenStore = bootstrapTokenStore(bootstrapConfig);
     BootstrapTokenOutput tokenOutput = bootstrapTokenOutput(bootstrapConfig, port);
+    // SL097 (CWE-521): one policy for the first administrator and every further account
+    PasswordPolicy passwordPolicy = new MinimumLengthPasswordPolicy(
+        DemoHandlers.DEFAULT_MIN_PASSWORD_LENGTH);
+    handlers.usePasswordPolicy(passwordPolicy);
     InitialAdminBootstrapService bootstrapService = new InitialAdminBootstrapService(
-        stateService, tokenStore, adminStore, hashingService, new MinimumLengthPasswordPolicy(8),
+        stateService, tokenStore, adminStore, hashingService, passwordPolicy,
         // SL005: the lifetime comes from the same configuration as the start-up's
         bootstrapConfig, java.time.Clock.systemUTC());
     DemoBootstrapHandlers bootstrapHandlers = new DemoBootstrapHandlers(
@@ -725,7 +767,8 @@ public final class DemoRestServer {
     ScheduledExecutorService deadlineTimer = deadlineTimer();
     DemoHttpRouter router = new DemoHttpRouter(
         handlers, bootstrapHandlers, resolver, versionFilter,
-        DemoRequestDeadline.of(deadlineTimer, requestDeadline), additionalRoutes);
+        DemoRequestDeadline.of(deadlineTimer, requestDeadline), additionalRoutes,
+        allowedHosts(System.getProperty(ALLOWED_HOSTS_PROPERTY)));
     // JS-SEC-137 (CWE-319, CWE-1188): plain HTTP, so loopback only.
     HttpServer server = HttpServer.create(
         new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0);
@@ -735,7 +778,7 @@ public final class DemoRestServer {
     server.createContext(DemoEndpoints.API_PREFIX, router);
     server.start();
     return new DemoRestServer(server, requestThreads, deadlineTimer,
-        server.getAddress().getPort(), resolver, sessionStore,
+        server.getAddress().getPort(), users, resolver, sessionStore,
         accountLifecycle, apiKeyStore, versionStore, tokenService, passwordResetService,
         notificationOutbox, runtime);
   }
@@ -765,6 +808,27 @@ public final class DemoRestServer {
           + "local instance.", BOOTSTRAP_MODE_PROPERTY);
     }
     return mode;
+  }
+
+  /**
+   * The further {@code Host} values of {@value #ALLOWED_HOSTS_PROPERTY} (SL077).
+   *
+   * @param configured the property value; {@code null} or blank for none
+   * @return the values, trimmed; blank entries are dropped
+   */
+  static Set<String> allowedHosts(String configured) {
+    if (configured == null || configured.isBlank()) {
+      return Set.of();
+    }
+    Set<String> hosts = Arrays.stream(configured.split(","))
+        .map(String::strip)
+        .filter(host -> !host.isEmpty())
+        .collect(Collectors.toUnmodifiableSet());
+    if (!hosts.isEmpty()) {
+      HasLogger.staticLogger().info("Answering Host {} besides the loopback names (-D{})",
+          hosts, ALLOWED_HOSTS_PROPERTY);
+    }
+    return hosts;
   }
 
   /** SB74: one daemon thread that fires the step deadlines; a finished step's task is removed. */
@@ -918,6 +982,16 @@ public final class DemoRestServer {
     return versionStore;
   }
 
+  /**
+   * @return the account store; test seam - tests of the clients bring in accounts the
+   *     creation rules of 00.87.00 would refuse, as an earlier store may hold them (SL112)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public DemoUserStore userStore() {
+    return userStore;
+  }
+
   /** @return the session store the REST filters consult (JS-SEC-131); test seam */
   public SessionStore sessionStore() {
     return sessionStore;
@@ -974,7 +1048,8 @@ public final class DemoRestServer {
     DemoRestServer server = start(port);
     System.out.println("Demo REST server running on http://"
         + server.address().getAddress().getHostAddress() + ":" + server.port()
-        + " (loopback only).");
+        + " (loopback only; requests must name localhost or 127.0.0.1 in Host and send "
+        + "JSON as application/json).");
     if (DemoUserStore.insecureSeedAccountsRequested()) {
       System.out.println("INSECURE development switch " + DemoUserStore.INSECURE_SEED_ACCOUNTS_PROPERTY
           + " is on: demo accounts editor, viewer (and admin when bootstrap is disabled) "

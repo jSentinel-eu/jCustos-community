@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.demo.restclient.views.standalone;
 
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
+import eu.jsentinel.jcustos.bootstrap.UsernameRule;
 import eu.jsentinel.jcustos.demo.restclient.backend.BackendClientProvider;
 import eu.jsentinel.jcustos.demo.restclient.backend.BackendException;
 import eu.jsentinel.jcustos.demo.restclient.backend.RemoteUserEntry;
@@ -60,10 +61,17 @@ import java.util.List;
  * the framework's {@code AuthorizationListener} reroutes non-admin subjects
  * before this view renders. A {@code 401} from any backend call ends the
  * session ({@link BackendSessionGuard}).
+ * <p>
+ * SL112 (CWE-20), since 00.87.00: the "New user" dialog checks the name against
+ * {@link UsernameRule} - the rule the backend applies - and says so before a request is sent.
  */
 @Route(AdminRolesView.NAV)
 @RequiresPermission("admin:roles")
 public class AdminRolesView extends Composite<VerticalLayout> {
+
+  /** Notice of the "New user" dialog for a name outside {@link UsernameRule} (SL112). */
+  static final String INVALID_USERNAME_MESSAGE = "Username must be 1-" + UsernameRule.MAX_LENGTH
+      + " characters: letters, digits, '.', '_' or '-'.";
 
   public static final String NAV = "admin/roles";
 
@@ -179,6 +187,11 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       String r = role.getValue();
       if (u.isEmpty() || p.isEmpty() || r == null) {
         warn("Username, password and initial role are required.");
+        return;
+      }
+      // SL112: the backend's rule, checked before the request
+      if (!UsernameRule.isValid(u)) {
+        warn(INVALID_USERNAME_MESSAGE);
         return;
       }
       performCreate(u, p,

@@ -1794,6 +1794,43 @@ deploy.
 | `DemoHandlers` (`demo-rest`) | `DELETE /api/admin/users/{name}` and `PUT /api/admin/users/{name}` answer `409` with a plain-text reason when the account is the last administrator - before any security-version bump, key revocation or document removal, so the caller's token stays valid. The body is plain text like every other refusal of the demo, not the JSON form `{"error":"..."}` the finding suggested. Until now the last administrator could delete or demote itself and the instance was left without anybody holding `admin:roles`. |
 | Tests | `DemoLastAdministratorTest` (new, real server per test): the only administrator gets `409` for deletion and demotion and keeps role and token; with two administrators the first change succeeds and the change of the remaining one is `409`; an API key with `admin:roles` cannot remove the last administrator either; two administrators deleting each other in parallel leave at least one. `DemoUserStoreLastAdministratorTest` (new): the store refuses with `LAST_ADMINISTRATOR` and publishes neither `UserDeleted` nor `RoleRevoked`; unknown names are `UNKNOWN_USER`; an unchanged role is a success without change; accounts without `ROLE_ADMIN` are never held back. |
 
+### demo-rest checks Host, Origin and Content-Type of every request (SL077, decisions SL077-D1 and SL077-D2)
+
+| Area | Change |
+|---|---|
+| `DemoHttpRouter` (`demo-rest`), CWE-350, CWE-352, CWE-1385, behaviour change | The loopback binding keeps other machines out, but not requests a browser on the same machine sends on behalf of a foreign page. Every request now passes three checks before routing and before any throttle or store is touched. The `Host` header must occur exactly once and name `localhost`, `127.0.0.1` or `[::1]` (any case) with the server's own port - a missing port counts as 80 - or one of the names listed in `-Djcustos.demo.rest.allowed-hosts` (`DemoRestServer.ALLOWED_HOSTS_PROPERTY`, new, experimental; comma-separated, compared with the whole header): any other `Host` is `421`, which closes DNS rebinding. Then the `RestOriginGuard` the bootstrap installs (`.originGuard(RestOriginGuard.sameOrigin())`, new in the demo's wiring; same-origin as fallback for a router built without the bootstrap) refuses a foreign `Origin` or `Sec-Fetch-Site: cross-site` with `403` and audits `AccessDenied` with reason `csrf:origin-mismatch`. Last, a route that reads a body refuses a body without `Content-Type: application/json` (parameters allowed) with `415`, so a cross-site `text/plain` form post - which needs no CORS preflight - never reaches a handler. A `POST` without body may omit the header (decision SL077-D1). Until 00.86.00 a foreign page could lock the seed accounts by `text/plain` logins and probe the bootstrap. |
+| `HttpDemoBackendClient` (`demo-vaadin-rest-client`) | `415` maps to `BackendException.Kind.BadRequest`. The client, the CLI and the tests already sent `application/json` with every body and `localhost`/`127.0.0.1` as host. |
+| Skill templates | The `jcustos-rest*` scaffolds still teach only the origin guard; extending them with the host check and the `Content-Type` requirement is follow-up work (decision SL077-D2). |
+| Tests | `DemoBrowserRequestGuardTest` (new, real server on loopback, raw sockets, a recording JDK proxy around the real login and bootstrap throttles, the store-backed audit service): a foreign `Host` is `421` and the body does not reveal `bootstrapRequired`; a foreign `Origin` is `403` with one `AccessDenied` `csrf:origin-mismatch` and no throttle call; a `text/plain` login is `415`; every public `POST` route refuses foreign host, foreign origin and `text/plain` and a body without `Content-Type`; `127.0.0.1`, `localhost` and `LOCALHOST` with the right port, the own origin and `GET` status keep working; twenty cross-site `text/plain` logins lock nobody out; unit checks of `hostAccepted` (ports, IPv6, repeated header, allowed hosts) and `jsonOrNoBody`. Existing raw-socket tests send `Host` with the port, `DemoTrustedProxiesTest` sends `Content-Type`. |
+
+### demo JSON is parsed with a depth limit; a failing handler still gets an answer (SL079)
+
+| Area | Change |
+|---|---|
+| `DemoJson` (`demo-rest-shared`), CWE-674, CWE-20, behaviour change | `decodeObject` refuses nesting deeper than `MAX_DEPTH` (32, new, experimental), input longer than `MAX_INPUT_LENGTH` (4 MiB, new, experimental), data after the top-level object, a repeated key and a truncated escape with `IllegalArgumentException`. Until 00.86.00 sixty thousand `[` under the 64 KiB body limit ended the recursive parser in a `StackOverflowError`, and the parser accepted trailing data and let a later duplicate key win. |
+| `DemoBootstrapHandlers` (`demo-rest`), CWE-755 | The reservation of the bootstrap throttle is abandoned in a `finally` unless the attempt was reported as success or failure, so an `Error` out of the body handling no longer leaks one of the three attempts of `strictBootstrap`. |
+| `DemoHttpRouter` (`demo-rest`), CWE-755, CWE-209 | A `RuntimeException` or an `Error` out of a handler is answered with `500` and logged at WARN with method and the class of the throwable only - never its message; an `Error` is rethrown after the answer. Before, an `Error` left the client without any answer. |
+| `HttpDemoBackendClient` (`demo-vaadin-rest-client`) | An answer the decoder refuses is a `BackendException` of kind `ServerError` with message `unreadable_body` instead of an unchecked exception of the parser. |
+| Tests | `DemoJsonTest` (new, `demo-rest-shared`): 10 000 nested arrays on the main thread and 60 000 on a virtual thread are an `IllegalArgumentException`, depth 32 is accepted and 33 refused, trailing data, duplicate keys, over-long and malformed input are refused, trailing white space and round trips still work. `DemoNestedJsonTest` (new, `demo-rest`, real server): three nested bootstrap bodies are `400` each and the fourth, well-formed request with the right token still creates the administrator under `strictBootstrap`; nested login bodies are a complete `400` and the server keeps serving; repeated and trailing members are `400`; a handler throwing `StackOverflowError` answers `500`, and the log line names the class but not the message. `HttpDemoBackendClientUserPathTest` covers the client against a loopback JDK `HttpServer` answering 60 000 brackets. |
+
+### demo-rest creates accounts under the bootstrap's password and name rules (SL097)
+
+| Area | Change |
+|---|---|
+| `UsernameRule` (`jCustos-core`, new, experimental) | The user-name rule of the initial-admin bootstrap as public API: `isValid` (1 to `MAX_LENGTH` = 64 characters of `[A-Za-z0-9._-]`), `canonical` (lower case, `Locale.ROOT`) and `VIOLATION_MESSAGE`. `InitialAdminBootstrapService` uses it; its behaviour and message are unchanged. |
+| `DemoHandlers` (`demo-rest`), CWE-521, CWE-20, behaviour change | `POST /api/admin/users` applies `UsernameRule` and the password policy the bootstrap applies - one shared `MinimumLengthPasswordPolicy` of eight code points (`DemoHandlers.DEFAULT_MIN_PASSWORD_LENGTH`), handed to `InitialAdminBootstrapService` as well - and answers `400` before any hashing or store access. Until 00.86.00 an administrator could create `ops` with the password `x`, a name with spaces, control characters or URI characters, and 256-character names. |
+| `DemoUserStore` (`demo-rest`), CWE-1289, behaviour change | `create` and `register` refuse a name that differs from an existing one only by case (`409` through the REST API); names are stored and signed in as given. |
+| Tests | `DemoCreateUserRulesTest` (new, real server, administrator created through the persistent bootstrap): passwords of one and seven characters are `400` and create nothing, twelve characters are created and sign in; next to `admin`, `Admin` and `ADMIN` are `409`, `admin `, 65 characters and a line break are `400`; the bootstrap and `createUser` refuse the same short password. `DemoUserStoreCanonicalNameTest` (new): case twins are refused by `create` and `register`, distinct names keep their case. `UsernameRuleTest` (new, `jCustos-core`). `DemoRestServerTest`, `DemoSlowClientTest` use passwords and names within the rules. |
+
+### The REST client encodes the user name in the path (SL112)
+
+| Area | Change |
+|---|---|
+| `HttpDemoBackendClient` (`demo-vaadin-rest-client`), CWE-116, CWE-74 | `setUserRole` and `deleteUser` send the name as one percent-encoded path segment (`userPath`, UTF-8, space as `%20`), so `?`, `#`, `%`, `/` and white space are data. Until 00.86.00 deleting `bob?x` deleted `bob`, and a name with a space threw an `IllegalArgumentException` from `URI.create` that the views did not catch; a request URI that still cannot be built is now a `BackendException` of kind `BadRequest` (`invalid_request_uri`). |
+| `AdminRolesView` (`demo-vaadin-rest-client`) | The "New user" dialog checks the name against `UsernameRule` and says so before sending. The server side of the allow-list is SL097. |
+| `DemoRestServer.userStore()` (`demo-rest`, new, experimental) | Test seam: tests of the clients bring in accounts with names an earlier store may hold. |
+| Tests | `HttpDemoBackendClientUserPathTest` (new, real embedded server): for `bob?x`, `bob#x`, `bob%3Fx`, `evil admin`, `bob/x` and `bob+x` role change and deletion hit exactly that account and leave `bob` untouched; the encoded paths; `createUser` with URI characters is `BadRequest` and creates nothing; an unbuildable request URI is a `BackendException`; the hostile-decoder case of SL079. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1953,6 +1990,8 @@ maintainer's confirmation:
 | SL073-D2 (`2bd83797`) | When does `createApiKey` publish `ApiKeyIssued`? | (a) Right after the key is stored, before the post-save re-check, so every `ApiKeyRevoked` follows the issue of its key |
 | SL074-D1 (`ca38b188`) | How are the demo-rest routes classified that need a sign-in but no permission? | (a) `@PublicRoute`; the router keeps checking the sign-in with `RestAuthenticationFilter.requireAuthenticated` |
 | SL074-D2 (`1e0a2b85`) | Which bootstrap mode does demo-rest start in without configuration? | (a) `STRICT`; `-Djcustos.demo.rest.bootstrap-mode` chooses another, an unknown value refuses the start |
+| SL077-D1 (`a98a1a86`) | Does demo-rest require `Content-Type: application/json` for a `POST` without body as well? | (a) Only for requests with a body; a `POST` without body may omit the header, a stated foreign type is refused |
+| SL077-D2 (`22f34aae`) | Are the `jcustos-rest*` skill templates extended with host check and `Content-Type` requirement in this bundle? | (a) No, as separate follow-up work; demo-rest itself is fixed |
 
 ## Upgrading
 
@@ -3334,3 +3373,16 @@ deploying, check:
   a second administrator first when the first is to go.
 - **demo-rest lists API keys (SL073).** `GET /api/admin/api-keys` is new; a client that sent `GET`
   to this path and expected `404` now receives the list (with `admin:roles`) or `403`.
+- **demo-rest checks Host, Origin and Content-Type (SL077), behaviour change.** Clients address
+  the server as `localhost`, `127.0.0.1` or `[::1]` with its port; another name (a container
+  alias, a reverse proxy) goes into `-Djcustos.demo.rest.allowed-hosts=<host:port,...>`, otherwise
+  the answer is `421`. A request body needs `Content-Type: application/json` (`415` otherwise), and
+  a browser request from a foreign origin is `403`.
+- **demo JSON is strict (SL079), behaviour change.** `DemoJson.decodeObject` refuses nesting
+  deeper than 32, input over 4 MiB, trailing data and repeated keys; demo-rest answers such bodies
+  with `400`.
+- **demo-rest account rules (SL097, SL112), behaviour change.** `POST /api/admin/users` needs a name
+  of 1 to 64 characters of `[A-Za-z0-9._-]` and a password of at least eight characters (`400`
+  otherwise); a name differing from an existing one only by case is `409`. Existing accounts keep
+  their names; the REST client encodes them in the path. `UsernameRule` is new public API in
+  `jCustos-core`.
