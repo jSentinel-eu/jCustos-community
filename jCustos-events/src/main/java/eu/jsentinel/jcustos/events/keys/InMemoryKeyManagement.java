@@ -236,8 +236,10 @@ public final class InMemoryKeyManagement
     if (!verificationKeys.containsKey(keyId)) {
       return false;
     }
-    if (keyStatus(keyId) == KeyStatus.EXPIRED) {
-      // SL159: a key past its grace window vouches for nobody any more.
+    KeyStatus status = keyStatus(keyId);
+    if (status == KeyStatus.EXPIRED || status == KeyStatus.REVOKED) {
+      // SL159: a key past its grace window vouches for nobody any more; nor
+      // does a revoked key (SL162, as JdkKeyStoreKeyManagement since SL161).
       return false;
     }
     return boundProducers == null || boundProducers.contains(producerId);

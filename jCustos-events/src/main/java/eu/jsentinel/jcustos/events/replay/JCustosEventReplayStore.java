@@ -26,9 +26,17 @@ package eu.jsentinel.jcustos.events.replay;
  */
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.events.api.EventEnvelopeId;
+import eu.jsentinel.jcustos.events.api.EventProducerId;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.util.HexFormat;
+import java.util.Objects;
 
 /**
  * Replay-protection store (Konzept §639). A validly signed envelope must not be
@@ -44,6 +52,26 @@ import java.time.Instant;
  * {@link #markSeen(EventEnvelopeId, Instant)}, so no id it marks expires later
  * than its maximum acceptance window after verification (ER27, CWE-770). Code
  * that marks ids itself has to apply the same bound.
+ *
+ * <p><strong>Scope (SL164, CWE-694, since 00.87.00).</strong> The signer
+ * chooses the envelope id. Replay protection therefore holds per tenant and
+ * producer: the publish and consume pipelines mark and look up the id under
+ * the verified origin of the envelope, with
+ * {@link #markSeen(TenantId, EventProducerId, EventEnvelopeId, Instant)},
+ * {@link #hasSeen(TenantId, EventProducerId, EventEnvelopeId)} and
+ * {@link #forget(TenantId, EventProducerId, EventEnvelopeId)}. Their defaults
+ * derive one key from the three values ({@link #scopedId}) and delegate to the
+ * single-id methods, so a store needs no change; a store that keeps a
+ * composite key may override them. The scoped {@code hasSeen} also reads the
+ * bare id, so marks written by 00.86.00 or earlier keep their envelopes
+ * refused after the upgrade. Up to 00.86.00 all producers and tenants
+ * of a consumer shared one id space, so a bound producer could sign its own
+ * envelope under the id of another producer's envelope, have it accepted
+ * first, and get the genuine envelope rejected as a replay.
+ *
+ * <p>{@code ReplayStoreContract} of {@code jCustos-events-testkit} is the
+ * acceptance test for these requirements, the atomic {@code markSeen}
+ * included; a store passes it before it is put into service (SL165).
  *
  * @since 00.75.00
  */
@@ -99,5 +127,103 @@ public interface JCustosEventReplayStore {
    */
   default boolean forget(EventEnvelopeId envelopeId) {
     return false;
+  }
+
+  /**
+   * The key under which the pipelines record an envelope (SL164): the hex
+   * SHA-256 of the tenant, the producer and the envelope id, each written as
+   * its UTF-8 length (four bytes, big-endian) followed by its UTF-8 bytes, so
+   * no two different triples share a key. The result is a valid
+   * {@link EventEnvelopeId} of 64 lower-case hex characters.
+   *
+   * @param tenantId the verified tenant of the envelope
+   * @param producerId the verified producer of the envelope
+   * @param envelopeId the envelope id the signer chose
+   * @return the scoped key
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  static EventEnvelopeId scopedId(TenantId tenantId, EventProducerId producerId,
+      EventEnvelopeId envelopeId) {
+    Objects.requireNonNull(tenantId, "tenantId");
+    Objects.requireNonNull(producerId, "producerId");
+    Objects.requireNonNull(envelopeId, "envelopeId");
+    MessageDigest digest;
+    try {
+      digest = MessageDigest.getInstance("SHA-256");
+    } catch (NoSuchAlgorithmException unavailable) {
+      // every Java platform must provide SHA-256
+      throw new IllegalStateException("SHA-256 is not available", unavailable);
+    }
+    for (String part : new String[]{tenantId.value(), producerId.value(), envelopeId.value()}) {
+      byte[] bytes = part.getBytes(StandardCharsets.UTF_8);
+      digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+      digest.update(bytes);
+    }
+    return EventEnvelopeId.of(HexFormat.of().formatHex(digest.digest()));
+  }
+
+  /**
+   * Atomically records that an envelope of the given origin has been seen
+   * (SL164). The default marks {@link #scopedId} with
+   * {@link #markSeen(EventEnvelopeId, Instant)}.
+   *
+   * @param tenantId the verified tenant
+   * @param producerId the verified producer
+   * @param envelopeId the envelope identity
+   * @param expiresAt when the entry may be purged
+   * @return {@code true} if this call was the first to mark the envelope of
+   *     this origin
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default boolean markSeen(TenantId tenantId, EventProducerId producerId,
+      EventEnvelopeId envelopeId, Instant expiresAt) {
+    return markSeen(scopedId(tenantId, producerId, envelopeId), expiresAt);
+  }
+
+  /**
+   * Whether an envelope of the given origin has already been seen (SL164).
+   * The default asks {@link #hasSeen(EventEnvelopeId)} for {@link #scopedId}.
+   *
+   * <p><strong>Marks of earlier releases (SL164).</strong> Up to 00.86.00
+   * the pipelines marked the bare envelope id. The default therefore answers
+   * {@code true} for {@link #scopedId} <em>or</em> for the bare id, so that
+   * an envelope a consumer of 00.86.00 accepted stays a replay after the
+   * upgrade until its mark expires — with a persistent store and
+   * {@code SequenceViolationStrategy.ACCEPT_WITH_WARNING} the replay store is
+   * the only defence against its redelivery. The fallback only reads: since
+   * 00.87.00 the pipelines write scoped marks only, so no producer can occupy
+   * a bare id. A store that overrides this method keeps the fallback.
+   *
+   * @param tenantId the verified tenant
+   * @param producerId the verified producer
+   * @param envelopeId the envelope identity
+   * @return {@code true} if the envelope of this origin has already been
+   *     marked seen, or the bare id carries a mark of an earlier release
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default boolean hasSeen(TenantId tenantId, EventProducerId producerId,
+      EventEnvelopeId envelopeId) {
+    return hasSeen(scopedId(tenantId, producerId, envelopeId)) || hasSeen(envelopeId);
+  }
+
+  /**
+   * Takes back a mark that
+   * {@link #markSeen(TenantId, EventProducerId, EventEnvelopeId, Instant)}
+   * set — under the same rules as {@link #forget(EventEnvelopeId)}. The
+   * default forgets {@link #scopedId} (SL164).
+   *
+   * @param tenantId the verified tenant
+   * @param producerId the verified producer
+   * @param envelopeId the envelope identity
+   * @return {@code true} if a mark was removed
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default boolean forget(TenantId tenantId, EventProducerId producerId,
+      EventEnvelopeId envelopeId) {
+    return forget(scopedId(tenantId, producerId, envelopeId));
   }
 }

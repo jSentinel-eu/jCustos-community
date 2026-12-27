@@ -26,19 +26,51 @@ package eu.jsentinel.jcustos.events.testkit;
  */
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.events.api.EventEnvelopeId;
+import eu.jsentinel.jcustos.events.api.EventProducerId;
 import eu.jsentinel.jcustos.events.replay.JCustosEventReplayStore;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Reusable contract for {@link JCustosEventReplayStore} implementations.
  * Implement {@link #newReplayStore()} to bind a concrete store under test.
+ *
+ * <p>The contract is the acceptance test for what the SPI requires (SL165,
+ * CWE-362, since 00.87.00): {@code markSeen} is atomic — under contention
+ * exactly one caller marks an id ({@link #markSeenIsAtomicUnderContention()});
+ * {@code null} arguments are refused; {@code purgeExpired} drops an entry whose
+ * expiry is exactly {@code now} and keeps one a millisecond later; and the same
+ * envelope id under another tenant or producer is another entry (SL164). Up to
+ * 00.86.00 it held only two sequential checks, so a store that checks and
+ * then writes (a GET followed by a SET, a SELECT followed by an INSERT without
+ * a unique key) passed it although two concurrent consumers would both accept
+ * the same envelope.
+ *
+ * <p>A store that is shared by several nodes or survives a restart returns
+ * the second node's view from {@link #secondNodeStore} and the reopened store
+ * from {@link #reopen}; without them the tests for those properties are
+ * skipped, and the report names them as skipped.
  *
  * @since 00.75.00
  */
@@ -68,6 +100,87 @@ public interface ReplayStoreContract {
    */
   private static Instant futureOfTheWallClock() {
     return Instant.parse("2099-01-01T00:00:00Z");
+  }
+
+  /**
+   * The store of a second node over the same backing data as {@code store},
+   * built as a second node would build it (SL165). The default answers
+   * {@link Optional#empty()}: the store has no second node, and the two-node
+   * tests are skipped.
+   *
+   * @param store the store of the first node, as {@link #newReplayStore()}
+   *     returned it
+   * @return the store of the second node, or empty
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<JCustosEventReplayStore> secondNodeStore(JCustosEventReplayStore store) {
+    return Optional.empty();
+  }
+
+  /**
+   * Simulates a restart (SL165): a store backed by durable storage closes
+   * {@code store} and returns a new instance over the same storage. The
+   * default answers {@link Optional#empty()}: the store lives as long as its
+   * process, and the restart test is skipped.
+   *
+   * @param store the store the test wrote to
+   * @return the store after the restart, or empty
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<JCustosEventReplayStore> reopen(JCustosEventReplayStore store) {
+    return Optional.empty();
+  }
+
+  /**
+   * Threads of the contention tests.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  int CONTENTION_THREADS = 32;
+
+  /**
+   * Rounds of the contention tests, each with a fresh id.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  int CONTENTION_ROUNDS = 8;
+
+  /**
+   * Lets {@code CONTENTION_THREADS} callers mark the same id at once, spread
+   * over {@code stores}, and counts the callers that won.
+   */
+  private static int concurrentWinners(List<JCustosEventReplayStore> stores,
+      EventEnvelopeId id, Instant expires) throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(CONTENTION_THREADS);
+    try {
+      CountDownLatch ready = new CountDownLatch(CONTENTION_THREADS);
+      CountDownLatch start = new CountDownLatch(1);
+      List<Future<Boolean>> outcomes = new ArrayList<>();
+      for (int i = 0; i < CONTENTION_THREADS; i++) {
+        JCustosEventReplayStore store = stores.get(i % stores.size());
+        Callable<Boolean> caller = () -> {
+          ready.countDown();
+          start.await();
+          return store.markSeen(id, expires);
+        };
+        outcomes.add(pool.submit(caller));
+      }
+      assertTrue(ready.await(10, TimeUnit.SECONDS), "callers did not start");
+      start.countDown();
+      int winners = 0;
+      for (Future<Boolean> outcome : outcomes) {
+        if (outcome.get(30, TimeUnit.SECONDS)) {
+          winners++;
+        }
+      }
+      return winners;
+    } finally {
+      pool.shutdownNow();
+    }
   }
 
   @Test
@@ -137,5 +250,126 @@ public interface ReplayStoreContract {
     assertTrue(store.markSeen(id, futureOfTheWallClock().plusSeconds(1000)));
     store.purgeExpired(futureOfTheWallClock().plusSeconds(100));
     assertTrue(store.hasSeen(id), "the purge must not act on the forgotten first mark");
+  }
+
+  @Test
+  @DisplayName("SL165: under contention exactly one markSeen of an id succeeds, every round")
+  default void markSeenIsAtomicUnderContention() throws Exception {
+    JCustosEventReplayStore store = newReplayStore();
+    Instant expires = futureOfTheWallClock().plusSeconds(300);
+    for (int round = 0; round < CONTENTION_ROUNDS; round++) {
+      EventEnvelopeId id = EventEnvelopeId.of("env-contended-" + round);
+      int winners = concurrentWinners(List.of(store), id, expires);
+      assertEquals(1, winners, "round " + round + ": exactly one markSeen of an envelope id"
+          + " succeeds - markSeen must check and mark in one atomic step");
+      assertTrue(store.hasSeen(id), "round " + round + ": the id is seen afterwards");
+    }
+  }
+
+  @Test
+  @DisplayName("SL165: null arguments are refused with NullPointerException")
+  default void nullArgumentsAreRefused() {
+    JCustosEventReplayStore store = newReplayStore();
+    Instant expires = futureOfTheWallClock();
+    assertThrows(NullPointerException.class, () -> store.markSeen(null, expires));
+    assertThrows(NullPointerException.class,
+        () -> store.markSeen(EventEnvelopeId.of("env-null"), null));
+    assertThrows(NullPointerException.class, () -> store.hasSeen(null));
+    assertThrows(NullPointerException.class, () -> store.purgeExpired(null));
+    assertFalse(store.hasSeen(EventEnvelopeId.of("env-null")), "a refused call marks nothing");
+  }
+
+  @Test
+  @DisplayName("SL165: purgeExpired drops an entry expiring exactly now and keeps one a millisecond later")
+  default void purgeExpiredAtTheBoundary() {
+    JCustosEventReplayStore store = newReplayStore();
+    Instant now = futureOfTheWallClock();
+    EventEnvelopeId atNow = EventEnvelopeId.of("env-at-now");
+    EventEnvelopeId justLater = EventEnvelopeId.of("env-just-later");
+    store.markSeen(atNow, now);
+    // a millisecond: the finest step a store that keeps epoch milliseconds tells apart
+    store.markSeen(justLater, now.plus(Duration.ofMillis(1)));
+    store.purgeExpired(now);
+    assertFalse(store.hasSeen(atNow), "an expiry at now is expired");
+    assertTrue(store.hasSeen(justLater), "an expiry after now is kept");
+  }
+
+  @Test
+  @DisplayName("SL164: the same envelope id of another tenant or producer is another entry")
+  default void envelopeIdsAreScopedToTheirOrigin() {
+    JCustosEventReplayStore store = newReplayStore();
+    EventEnvelopeId id = EventEnvelopeId.of("env-shared-id");
+    TenantId acme = TenantId.of("acme");
+    TenantId globex = TenantId.of("globex");
+    EventProducerId rest = EventProducerId.of("rest-service");
+    EventProducerId ui = EventProducerId.of("vaadin-client");
+    Instant expires = futureOfTheWallClock().plusSeconds(300);
+
+    assertTrue(store.markSeen(acme, ui, id, expires));
+    assertFalse(store.hasSeen(acme, rest, id), "another producer's envelope is not seen");
+    assertFalse(store.hasSeen(globex, ui, id), "another tenant's envelope is not seen");
+    assertTrue(store.markSeen(acme, rest, id, expires));
+    assertTrue(store.markSeen(globex, ui, id, expires));
+    assertFalse(store.markSeen(acme, ui, id, expires), "the same origin is a replay");
+    assertTrue(store.hasSeen(acme, ui, id));
+  }
+
+  @Test
+  @DisplayName("SL164: a mark of 00.86.00 (bare id) is still seen under every origin; a scoped mark is no bare one")
+  default void legacyBareMarksAreSeenScopedMarksAreNot() {
+    JCustosEventReplayStore store = newReplayStore();
+    TenantId acme = TenantId.of("acme");
+    EventProducerId ui = EventProducerId.of("vaadin-client");
+    EventProducerId rest = EventProducerId.of("rest-service");
+    Instant expires = futureOfTheWallClock().plusSeconds(300);
+
+    // what a consumer of 00.86.00 left in a persistent store
+    EventEnvelopeId legacy = EventEnvelopeId.of("env-consumed-by-00.86");
+    assertTrue(store.markSeen(legacy, expires));
+    assertTrue(store.hasSeen(acme, ui, legacy),
+        "an envelope consumed before the upgrade must stay a replay after it");
+    assertTrue(store.hasSeen(acme, rest, legacy));
+
+    // the pipelines of 00.87.00 write scoped marks only, so no producer can
+    // occupy a bare id that the fallback above would find for every origin
+    EventEnvelopeId scoped = EventEnvelopeId.of("env-marked-by-00.87");
+    assertTrue(store.markSeen(acme, ui, scoped, expires));
+    assertFalse(store.hasSeen(scoped), "a scoped mark must not be a bare mark");
+    assertFalse(store.hasSeen(acme, rest, scoped));
+  }
+
+  @Test
+  @DisplayName("SL165: a mark set on one node is seen on the second, and only one node wins a race")
+  default void secondNodeSeesTheMarkAndRacesAtomically() throws Exception {
+    JCustosEventReplayStore store = newReplayStore();
+    Optional<JCustosEventReplayStore> second = secondNodeStore(store);
+    assumeTrue(second.isPresent(), "this store declares no second node (secondNodeStore)");
+    JCustosEventReplayStore other = second.get();
+    Instant expires = futureOfTheWallClock().plusSeconds(300);
+
+    EventEnvelopeId id = EventEnvelopeId.of("env-two-nodes");
+    assertTrue(store.markSeen(id, expires));
+    assertTrue(other.hasSeen(id), "the second node sees the mark of the first");
+    assertFalse(other.markSeen(id, expires), "the second node refuses the replay");
+    for (int round = 0; round < CONTENTION_ROUNDS; round++) {
+      EventEnvelopeId contended = EventEnvelopeId.of("env-two-nodes-contended-" + round);
+      assertEquals(1, concurrentWinners(List.of(store, other), contended, expires),
+          "round " + round + ": exactly one markSeen over both nodes succeeds");
+    }
+  }
+
+  @Test
+  @DisplayName("SL165: a mark survives a restart of the store")
+  default void markSurvivesReopen() {
+    JCustosEventReplayStore store = newReplayStore();
+    EventEnvelopeId id = EventEnvelopeId.of("env-durable");
+    Instant expires = futureOfTheWallClock().plusSeconds(300);
+    assertTrue(store.markSeen(id, expires));
+    Optional<JCustosEventReplayStore> reopened = reopen(store);
+    assumeTrue(reopened.isPresent(), "this store declares no restart (reopen)");
+    JCustosEventReplayStore after = reopened.get();
+    assertNotSame(store, after, "reopen must return a new instance over the same storage");
+    assertTrue(after.hasSeen(id), "the mark is kept across the restart");
+    assertFalse(after.markSeen(id, expires), "the envelope is still a replay after the restart");
   }
 }

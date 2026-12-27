@@ -73,6 +73,12 @@ public interface JCustosEventVerificationKeyResolver {
    * and names its keys differently — such an implementation has to state its
    * binding by overriding the method.
    *
+   * <p>An override is the only control between a signature and the producer
+   * identity, so prove it with {@code KeyManagementContract} of
+   * {@code jCustos-events-testkit}: since 00.87.00 (SL162) the contract checks
+   * that the current key vouches for a producer it is bound to and for no
+   * foreign one, and that a revoked key reports {@link KeyStatus#REVOKED}.
+   *
    * @param keyId the key the envelope was verified under
    * @param producerId the producer the envelope claims
    * @param tenantId the tenant the envelope claims; lets an implementation

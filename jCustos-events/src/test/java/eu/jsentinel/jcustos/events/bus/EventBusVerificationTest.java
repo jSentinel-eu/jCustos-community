@@ -199,7 +199,7 @@ class EventBusVerificationTest {
     assertInstanceOf(JCustosEventVerificationResult.SequenceViolation.class,
         consumer.verify(seq3, BusFixtures.T0));
 
-    assertFalse(fx.consumeReplay.hasSeen(seq3.envelopeId()),
+    assertFalse(BusFixtures.seen(fx.consumeReplay, seq3),
         "a rejected envelope must not be recorded in the replay store");
     assertEquals(1,
         fx.consumeSequence.lastSequence(TenantId.DEFAULT, BusFixtures.PRODUCER)
@@ -218,7 +218,7 @@ class EventBusVerificationTest {
     assertInstanceOf(JCustosEventVerificationResult.ProducerNotAllowed.class,
         strictConsumer.verify(env, BusFixtures.T0));
 
-    assertFalse(fx.consumeReplay.hasSeen(env.envelopeId()),
+    assertFalse(BusFixtures.seen(fx.consumeReplay, env),
         "a producer-denied envelope must not be recorded in the replay store");
     assertTrue(fx.consumeSequence.lastSequence(TenantId.DEFAULT, BusFixtures.PRODUCER).isEmpty(),
         "a producer-denied envelope must not advance the sequence");

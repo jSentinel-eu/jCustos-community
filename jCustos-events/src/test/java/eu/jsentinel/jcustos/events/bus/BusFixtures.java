@@ -39,6 +39,7 @@ import eu.jsentinel.jcustos.events.keys.InMemoryKeyManagement;
 import eu.jsentinel.jcustos.events.producer.AllowListProducerPolicy;
 import eu.jsentinel.jcustos.events.producer.JCustosEventProducerPolicy;
 import eu.jsentinel.jcustos.events.replay.InMemoryReplayStore;
+import eu.jsentinel.jcustos.events.replay.JCustosEventReplayStore;
 import eu.jsentinel.jcustos.events.sequence.InMemorySequenceStore;
 import eu.jsentinel.jcustos.events.sequence.SequenceValidator;
 import eu.jsentinel.jcustos.events.sequence.SequenceViolationStrategy;
@@ -91,6 +92,14 @@ final class BusFixtures {
     EventMetadata meta = EventMetadata.create(TenantId.DEFAULT, SubjectId.of("alice"),
         T0, JCustosEventSeverity.INFO);
     return new LoginSucceededEvent(meta, "password");
+  }
+
+  /**
+   * Whether {@code store} holds the replay mark of {@code envelope} — under its
+   * tenant and producer, as the pipelines set it since 00.87.00 (SL164).
+   */
+  static boolean seen(JCustosEventReplayStore store, SignedJCustosEventEnvelope envelope) {
+    return store.hasSeen(envelope.tenantId(), envelope.producerId(), envelope.envelopeId());
   }
 
   /** Returns a builder pre-filled from an existing envelope, for tampering tests. */

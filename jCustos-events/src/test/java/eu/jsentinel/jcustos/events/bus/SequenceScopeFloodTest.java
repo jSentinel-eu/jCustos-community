@@ -90,7 +90,7 @@ class SequenceScopeFloodTest {
     SignedJCustosEventEnvelope overflow = forTenant(100);
     assertInstanceOf(JCustosEventVerificationResult.SequenceViolation.class,
         consumer.verify(overflow, BusFixtures.T0));
-    assertFalse(consumeReplay.hasSeen(overflow.envelopeId()),
+    assertFalse(BusFixtures.seen(consumeReplay, overflow),
         "the rejected envelope is not marked seen, so nothing of it is kept");
     assertTrue(consumeSequence.lastSequence(overflow.tenantId(), overflow.producerId()).isEmpty());
     assertEquals(100, consumeSequence.size());

@@ -118,7 +118,7 @@ class PayloadMetadataCheckTest {
     assertEquals(field, mismatch.field());
     assertEquals(contradicting.envelopeId(), mismatch.envelopeId());
     assertTrue(result.envelopeAuthenticated());
-    assertFalse(fx.consumeReplay.hasSeen(contradicting.envelopeId()),
+    assertFalse(BusFixtures.seen(fx.consumeReplay, contradicting),
         "a rejected envelope must not be recorded in the replay store");
     assertTrue(fx.consumeSequence.lastSequence(TenantId.DEFAULT, BusFixtures.PRODUCER).isEmpty(),
         "a rejected envelope must not advance the sequence");

@@ -25,12 +25,60 @@ package eu.jsentinel.jcustos.events.testkit;
  * #L%
  */
 
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.events.api.EventProducerId;
 import eu.jsentinel.jcustos.events.api.KeyId;
 import eu.jsentinel.jcustos.events.keys.InMemoryKeyManagement;
 import eu.jsentinel.jcustos.events.signature.Ed25519SignatureAlgorithm;
 
+import java.time.Duration;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * SL162: the in-memory key management confined to one producer, with real
+ * revocation, rotation and a rotation with zero grace for the expiry.
+ */
 class InMemoryKeyManagementContractTest implements KeyManagementContract<InMemoryKeyManagement> {
+
+  private static final EventProducerId REST = EventProducerId.of("rest-service");
+  private static final EventProducerId UI = EventProducerId.of("vaadin-client");
+  private static final TenantId ACME = TenantId.of("acme");
+
+  @Override
   public InMemoryKeyManagement newKeyManagement() {
-    return new InMemoryKeyManagement(new Ed25519SignatureAlgorithm(), KeyId.of("k-1"));
+    return new InMemoryKeyManagement(new Ed25519SignatureAlgorithm(), KeyId.of("k-1"),
+        Set.of(REST));
+  }
+
+  @Override
+  public ProducerBinding boundProducer() {
+    return new ProducerBinding(REST, ACME);
+  }
+
+  @Override
+  public ProducerBinding foreignProducer() {
+    return new ProducerBinding(UI, ACME);
+  }
+
+  @Override
+  public Optional<KeyId> revokeKey(InMemoryKeyManagement km) {
+    KeyId current = km.currentKeyId();
+    km.revoke(current);
+    return Optional.of(current);
+  }
+
+  @Override
+  public Optional<KeyId> rotateOutKey(InMemoryKeyManagement km) {
+    KeyId previous = km.currentKeyId();
+    km.rotate(KeyId.of("k-2"));
+    return Optional.of(previous);
+  }
+
+  @Override
+  public Optional<KeyId> expireKey(InMemoryKeyManagement km) {
+    KeyId previous = km.currentKeyId();
+    km.rotate(KeyId.of("k-expired"), Duration.ZERO);
+    return Optional.of(previous);
   }
 }

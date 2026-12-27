@@ -34,6 +34,7 @@ import eu.jsentinel.jcustos.events.api.EventProducerId;
 import eu.jsentinel.jcustos.events.api.EventSequence;
 import eu.jsentinel.jcustos.events.api.KeyId;
 import eu.jsentinel.jcustos.events.api.PayloadContentType;
+import eu.jsentinel.jcustos.events.api.PayloadHashAlgorithm;
 import eu.jsentinel.jcustos.events.api.SignedJCustosEventEnvelope;
 import eu.jsentinel.jcustos.events.codec.CanonicalJCustosEventPayload;
 import eu.jsentinel.jcustos.events.codec.CanonicalJsonPayloadCodec;
@@ -61,6 +62,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -110,6 +112,23 @@ import java.util.concurrent.atomic.AtomicLong;
  * an id longer than that maximum. The default is
  * {@link #DEFAULT_MAX_ACCEPTANCE_WINDOW}; it must cover the time to live the
  * producers sign with.
+ *
+ * <p>The <em>payload digest allow-list</em> (SL163, CWE-327, since 00.87.00)
+ * runs before the payload hash is computed: an envelope whose
+ * {@code payloadHashAlgorithm} is not one of {@link #allowedPayloadHashAlgorithms()}
+ * — {@link PayloadHashAlgorithm#DEFAULT_ALLOWED} unless configured, names
+ * compared exactly — is rejected as
+ * {@link JCustosEventVerificationResult.InvalidSignature} with the reason
+ * {@link #REASON_UNSUPPORTED_PAYLOAD_HASH_ALGORITHM} (decision SL163-D1). Up
+ * to 00.86.00 any JCA digest bound the payload, MD5 and SHA-1 included.
+ *
+ * <p>The <em>replay scope</em> (SL164, CWE-694, since 00.87.00): the replay
+ * store is asked and marked under the verified tenant and producer of the
+ * envelope, not under the bare envelope id the signer chose — see
+ * {@link JCustosEventReplayStore}. One producer can no longer occupy the id of
+ * another producer's envelope and so have the genuine envelope rejected as
+ * {@code ReplayDetected}. {@code ReplayDetected} still names the envelope id
+ * of the envelope.
  *
  * @since 00.75.00
  */
@@ -191,6 +210,17 @@ public final class ConsumePipeline implements HasLogger {
    */
   public static final Duration DEFAULT_MAX_ACCEPTANCE_WINDOW = Duration.ofHours(1);
 
+  /**
+   * {@link JCustosEventVerificationResult.InvalidSignature#reason()} of an
+   * envelope whose payload digest is not in the allow-list of this consumer
+   * (SL163).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_UNSUPPORTED_PAYLOAD_HASH_ALGORITHM =
+      "unsupported payload hash algorithm";
+
   private record PayloadCheck(CanonicalJCustosEventPayload payload, String mismatch) {
   }
 
@@ -203,6 +233,7 @@ public final class ConsumePipeline implements HasLogger {
   private final JCustosEventProducerPolicy producerPolicy;
   private final Map<PayloadContentType, PayloadCodec> payloadCodecs;
   private final Duration maxAcceptanceWindow;
+  private final Set<PayloadHashAlgorithm> allowedPayloadHashAlgorithms;
   private final AtomicLong acceptedSequenceAnomalies = new AtomicLong();
 
   /**
@@ -260,6 +291,37 @@ public final class ConsumePipeline implements HasLogger {
       JCustosEventSequenceStore sequenceStore, SequenceValidator sequenceValidator,
       SequenceViolationStrategy sequenceStrategy, JCustosEventProducerPolicy producerPolicy,
       Collection<? extends PayloadCodec> payloadCodecs, Duration maxAcceptanceWindow) {
+    this(keyResolver, signatureAlgorithms, replayStore, sequenceStore, sequenceValidator,
+        sequenceStrategy, producerPolicy, payloadCodecs, maxAcceptanceWindow,
+        PayloadHashAlgorithm.DEFAULT_ALLOWED);
+  }
+
+  /**
+   * Creates a pipeline with an explicit payload digest allow-list (SL163).
+   * Extend {@link PayloadHashAlgorithm#DEFAULT_ALLOWED} only knowingly — for
+   * instance to verify archived envelopes of a producer that signed with
+   * another digest before 00.87.00; a collision-weak digest such as MD5 or
+   * SHA-1 lets the holder of a producer key sign one envelope that is valid
+   * for two different payloads.
+   *
+   * @param payloadCodecs the codecs this consumer decodes payloads with
+   *     (JS-SEC-107)
+   * @param maxAcceptanceWindow the longest acceptance window this consumer
+   *     accepts (ER27); positive
+   * @param allowedPayloadHashAlgorithms the payload digests this consumer
+   *     accepts, compared by exact name; not empty
+   * @throws IllegalArgumentException if two codecs claim the same content
+   *     type, if {@code maxAcceptanceWindow} is zero or negative, or if
+   *     {@code allowedPayloadHashAlgorithms} is empty
+   * @since 00.87.00
+   */
+  public ConsumePipeline(JCustosEventVerificationKeyResolver keyResolver,
+      SignatureAlgorithms signatureAlgorithms, JCustosEventReplayStore replayStore,
+      JCustosEventSequenceStore sequenceStore, SequenceValidator sequenceValidator,
+      SequenceViolationStrategy sequenceStrategy, JCustosEventProducerPolicy producerPolicy,
+      Collection<? extends PayloadCodec> payloadCodecs, Duration maxAcceptanceWindow,
+      Set<PayloadHashAlgorithm> allowedPayloadHashAlgorithms) {
+    this.allowedPayloadHashAlgorithms = requireAllowList(allowedPayloadHashAlgorithms);
     Objects.requireNonNull(maxAcceptanceWindow, "maxAcceptanceWindow");
     if (maxAcceptanceWindow.isZero() || maxAcceptanceWindow.isNegative()) {
       throw new IllegalArgumentException("maxAcceptanceWindow must be positive, was "
@@ -307,6 +369,29 @@ public final class ConsumePipeline implements HasLogger {
   }
 
   /**
+   * @return the payload digests this consumer accepts (SL163), immutable
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Set<PayloadHashAlgorithm> allowedPayloadHashAlgorithms() {
+    return allowedPayloadHashAlgorithms;
+  }
+
+  /**
+   * Checks and copies a payload digest allow-list (SL163); shared with the
+   * publish pipeline.
+   */
+  static Set<PayloadHashAlgorithm> requireAllowList(Set<PayloadHashAlgorithm> allowed) {
+    Objects.requireNonNull(allowed, "allowedPayloadHashAlgorithms");
+    Set<PayloadHashAlgorithm> copy = Set.copyOf(allowed);
+    if (copy.isEmpty()) {
+      throw new IllegalArgumentException(
+          "allowedPayloadHashAlgorithms must name at least one digest");
+    }
+    return copy;
+  }
+
+  /**
    * Verifies an incoming envelope and, when every gate passes, commits it:
    * the per-producer sequence is advanced and the envelope id is marked seen.
    * The method is <strong>not</strong> read-only — a {@code Valid} result means
@@ -345,7 +430,8 @@ public final class ConsumePipeline implements HasLogger {
     }
     boolean marked;
     try {
-      marked = replayStore.markSeen(envelope.envelopeId(), envelope.expiresAt());
+      marked = replayStore.markSeen(tenantId, producerId, envelope.envelopeId(),
+          envelope.expiresAt());
     } catch (RuntimeException | Error markFailure) {
       // SC028: the sequence was advanced for an envelope that is not marked; left as it is,
       // the retry of the envelope would be refused as a sequence violation.
@@ -419,7 +505,8 @@ public final class ConsumePipeline implements HasLogger {
     }
     boolean marked;
     try {
-      marked = replayStore.markSeen(envelope.envelopeId(), envelope.expiresAt());
+      marked = replayStore.markSeen(tenantId, producerId, envelope.envelopeId(),
+          envelope.expiresAt());
     } catch (RuntimeException markFailure) {
       ConsumeCommitFailure.Rollback rollback = rollBackSequence(envelope, gate.last())
           ? ConsumeCommitFailure.Rollback.ROLLED_BACK
@@ -474,7 +561,8 @@ public final class ConsumePipeline implements HasLogger {
       Optional<EventSequence> last) {
     boolean forgotten;
     try {
-      forgotten = replayStore.forget(envelope.envelopeId());
+      forgotten = replayStore.forget(envelope.tenantId(), envelope.producerId(),
+          envelope.envelopeId());
     } catch (RuntimeException forgetFailure) {
       logRollbackFailure("replay mark", forgetFailure);
       forgotten = false;
@@ -565,6 +653,12 @@ public final class ConsumePipeline implements HasLogger {
     // decode, so resolve them SOFTLY — an unavailable digest or an unregistered signature id must
     // map to a fail-closed verification result, never an uncaught IllegalState/IAE escaping the
     // documented-total verify(). An unavailable digest is treated as a hash mismatch (fail closed).
+    // SL163 (CWE-327): before that, the digest must be one this consumer allows - exact names,
+    // so neither MD5 nor SHA-1 nor an alias like SHA256 binds a payload (decision SL163-D1).
+    if (!allowedPayloadHashAlgorithms.contains(envelope.payloadHashAlgorithm())) {
+      return Gate.rejected(new JCustosEventVerificationResult.InvalidSignature(
+          REASON_UNSUPPORTED_PAYLOAD_HASH_ALGORITHM));
+    }
     var recomputedHash = PayloadDigest.tryHash(
         envelope.payloadHashAlgorithm(), envelope.canonicalPayload());
     if (recomputedHash.isEmpty() || !recomputedHash.get().equals(envelope.canonicalPayloadHash())) {
@@ -631,7 +725,11 @@ public final class ConsumePipeline implements HasLogger {
 
     // Replay: read-only check first, so a genuine duplicate is reported as
     // ReplayDetected even when a stricter sequence policy would also reject it.
-    if (replayStore.hasSeen(envelope.envelopeId())) {
+    // SL164 (CWE-694): under the verified origin - the signer chooses the id,
+    // and a bare id would let one producer occupy another producer's id.
+    // The lookup also reads the bare id that 00.86.00 and earlier wrote, so an
+    // envelope consumed before the upgrade stays a replay (new marks are scoped only).
+    if (replayStore.hasSeen(tenantId, producerId, envelope.envelopeId())) {
       return Gate.rejected(
           new JCustosEventVerificationResult.ReplayDetected(envelope.envelopeId()));
     }

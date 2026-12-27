@@ -27,11 +27,23 @@ package eu.jsentinel.jcustos.events.api;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
+import java.util.Set;
+
 /**
  * Hash algorithm used to derive {@code canonicalPayloadHash} from the
  * canonical payload bytes (Konzept §342). The signature binds the payload via
  * this hash, so the verifier can check the payload hash before validating the
  * full signature base.
+ *
+ * <p>The producer names the digest in the envelope; the name is part of the
+ * signature base, so nobody without the producer's key can change it. The
+ * strength of the binding is the consumer's to decide, though (SL163,
+ * CWE-327, since 00.87.00): a {@code ConsumePipeline} accepts only the digests
+ * of its allow-list — {@link #DEFAULT_ALLOWED} unless configured — and a
+ * {@code PublishPipeline} refuses to sign with any other. Names are compared
+ * exactly: {@code SHA256} is not {@code SHA-256}. Up to 00.86.00 every JCA
+ * digest was accepted, MD5, SHA-1 and MD2 included, so a key holder could sign
+ * one envelope that is valid for two colliding payloads.
  *
  * @param value non-blank JCA digest algorithm name
  * @since 00.75.00
@@ -41,6 +53,57 @@ public record PayloadHashAlgorithm(String value) {
 
   /** Default payload hash. */
   public static final PayloadHashAlgorithm SHA_256 = new PayloadHashAlgorithm("SHA-256");
+
+  /**
+   * SHA-384.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final PayloadHashAlgorithm SHA_384 = new PayloadHashAlgorithm("SHA-384");
+
+  /**
+   * SHA-512.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final PayloadHashAlgorithm SHA_512 = new PayloadHashAlgorithm("SHA-512");
+
+  /**
+   * SHA3-256.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final PayloadHashAlgorithm SHA3_256 = new PayloadHashAlgorithm("SHA3-256");
+
+  /**
+   * SHA3-384.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final PayloadHashAlgorithm SHA3_384 = new PayloadHashAlgorithm("SHA3-384");
+
+  /**
+   * SHA3-512.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final PayloadHashAlgorithm SHA3_512 = new PayloadHashAlgorithm("SHA3-512");
+
+  /**
+   * The digests the publish and consume pipelines accept by default (SL163):
+   * the SHA-2 digests of at least 256 bits and the SHA-3 family. Immutable.
+   * The same six digests the audit chain of the enterprise edition allows.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final Set<PayloadHashAlgorithm> DEFAULT_ALLOWED =
+      Set.of(SHA_256, SHA_384, SHA_512, SHA3_256, SHA3_384, SHA3_512);
 
   public PayloadHashAlgorithm {
     if (value == null || value.isBlank()) {

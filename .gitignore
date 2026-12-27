@@ -249,6 +249,7 @@ id_ecdsa*
 # release key that is to be published in the repository (*.asc, *.gpg).
 !/jCustos-events/src/test/resources/test-eventbus.p12
 !/jCustos-events/src/test/resources/test-eventbus-two-producers.p12
+!/jCustos-events-testkit/src/test/resources/test-eventbus-two-producers.p12
 
 # Local Maven and tool settings (may hold registry tokens or a GPG passphrase).
 settings.xml

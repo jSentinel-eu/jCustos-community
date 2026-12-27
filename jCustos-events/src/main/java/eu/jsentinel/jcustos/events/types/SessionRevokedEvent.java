@@ -35,11 +35,16 @@ import eu.jsentinel.jcustos.events.api.JCustosEventCategory;
 import java.util.Objects;
 
 /**
- * A session was revoked (Konzept §247). A key bridge event: the Vaadin
- * adapter consumes it to invalidate the corresponding UI session. Since
- * 00.84.00 (JS-SEC-117) the event names the session by its
- * {@link SessionRef}; a consumer matches {@code SessionRef.of(id)} of the
- * sessions it holds against {@link #sessionId()}.
+ * A session was revoked (Konzept §247). Intended as a bridge event, but
+ * jCustos ships no consumer that ends sessions on it (SL166, corrected in
+ * 00.87.00): a host that wants revoked sessions to end subscribes a listener
+ * that matches {@code SessionRef.of(id)} of the sessions it holds against
+ * {@link #sessionId()} and ends them, for example through
+ * {@code eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation.terminate},
+ * which accepts the reference directly. Only an event that a consume pipeline
+ * verified ({@code Valid}) may end a session that was revoked on another
+ * node; never end a session on an unverified event. Since 00.84.00
+ * (JS-SEC-117) the event names the session by its {@link SessionRef}.
  *
  * @param metadata variable per-instance metadata
  * @param sessionId the {@link SessionRef} of the revoked session id, or {@code null};

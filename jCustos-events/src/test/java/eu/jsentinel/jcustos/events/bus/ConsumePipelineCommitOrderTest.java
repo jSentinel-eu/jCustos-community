@@ -72,9 +72,9 @@ class ConsumePipelineCommitOrderTest {
     assertInstanceOf(JCustosEventVerificationResult.SequenceViolation.class,
         consumer.verify(b, BusFixtures.T0));
 
-    assertTrue(fx.consumeReplay.hasSeen(a.envelopeId()),
+    assertTrue(BusFixtures.seen(fx.consumeReplay, a),
         "the accepted envelope IS marked seen");
-    assertFalse(fx.consumeReplay.hasSeen(b.envelopeId()),
+    assertFalse(BusFixtures.seen(fx.consumeReplay, b),
         "a sequence-rejected envelope must NOT be marked seen — its later legitimate"
             + " reprocessing must not be misclassified as replay (R04)");
   }
@@ -101,7 +101,7 @@ class ConsumePipelineCommitOrderTest {
     racing.raceOnNextRead();
     assertInstanceOf(JCustosEventVerificationResult.SequenceViolation.class,
         consumer.verify(b, BusFixtures.T0));
-    assertFalse(fx.consumeReplay.hasSeen(b.envelopeId()),
+    assertFalse(BusFixtures.seen(fx.consumeReplay, b),
         "a CAS-losing envelope must not poison the replay store (R04)");
 
     // Residual semantics: the redelivery of B is rejected via SequenceViolation
@@ -109,7 +109,7 @@ class ConsumePipelineCommitOrderTest {
     // ReplayDetected, and the replay store stays clean.
     assertInstanceOf(JCustosEventVerificationResult.SequenceViolation.class,
         consumer.verify(b, BusFixtures.T0));
-    assertFalse(fx.consumeReplay.hasSeen(b.envelopeId()));
+    assertFalse(BusFixtures.seen(fx.consumeReplay, b));
   }
 
   /**

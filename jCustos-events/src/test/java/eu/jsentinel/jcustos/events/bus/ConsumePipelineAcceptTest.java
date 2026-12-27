@@ -116,7 +116,7 @@ class ConsumePipelineAcceptTest {
     assertEquals(IllegalStateException.class.getName(), failure.causeClassName());
     assertEquals(envelope.envelopeId(), failure.envelopeId());
     assertEquals(envelope.sequence(), failure.sequence());
-    assertFalse(fx.consumeReplay.hasSeen(envelope.envelopeId()));
+    assertFalse(BusFixtures.seen(fx.consumeReplay, envelope));
     assertEquals(Optional.empty(), last());
 
     List<SignedJCustosEventEnvelope> stored = new ArrayList<>();
@@ -158,7 +158,7 @@ class ConsumePipelineAcceptTest {
         consumer.verifyAndAccept(eight, BusFixtures.T0, REFUSING));
 
     assertEquals(ConsumeCommitFailure.Rollback.ROLLED_BACK, failure.rollback());
-    assertFalse(fx.consumeReplay.hasSeen(eight.envelopeId()));
+    assertFalse(BusFixtures.seen(fx.consumeReplay, eight));
     assertEquals(Optional.of(EventSequence.of(5)), last());
     assertEquals(0, consumer.acceptedSequenceAnomalyCount(),
         "an envelope that was not taken over is no accepted anomaly");
@@ -177,7 +177,7 @@ class ConsumePipelineAcceptTest {
 
     assertEquals(ConsumeCommitFailure.Rollback.ROLLED_BACK, failure.rollback());
     assertEquals(IllegalStateException.class.getName(), failure.causeClassName());
-    assertFalse(fx.consumeReplay.hasSeen(envelope.envelopeId()));
+    assertFalse(BusFixtures.seen(fx.consumeReplay, envelope));
     assertEquals(Optional.empty(), last());
   }
 
@@ -192,7 +192,7 @@ class ConsumePipelineAcceptTest {
           throw new LinkageError("a type the store cannot link");
         }));
 
-    assertFalse(fx.consumeReplay.hasSeen(envelope.envelopeId()));
+    assertFalse(BusFixtures.seen(fx.consumeReplay, envelope));
     assertEquals(Optional.empty(), last());
   }
 
@@ -224,7 +224,7 @@ class ConsumePipelineAcceptTest {
 
     assertEquals(ConsumeCommitFailure.Rollback.REPLAY_MARK_KEPT, failure.rollback());
     assertFalse(failure.retryable());
-    assertTrue(delegate.hasSeen(first.envelopeId()));
+    assertTrue(BusFixtures.seen(delegate, first));
     assertEquals(Optional.of(EventSequence.FIRST), last(),
         "a sequence set back behind a kept mark would make every later envelope a gap");
     assertInstanceOf(JCustosEventVerificationResult.Valid.class,
@@ -248,7 +248,7 @@ class ConsumePipelineAcceptTest {
 
     assertEquals(ConsumeCommitFailure.Rollback.SEQUENCE_MOVED_ON, failure.rollback());
     assertEquals(Optional.of(EventSequence.of(2)), last(), "the later commit is not undone");
-    assertFalse(fx.consumeReplay.hasSeen(first.envelopeId()));
+    assertFalse(BusFixtures.seen(fx.consumeReplay, first));
   }
 
   @Test

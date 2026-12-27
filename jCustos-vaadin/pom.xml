@@ -117,6 +117,15 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
+    <!-- 00.87.00 (SL166): the listener of the event-bus guide that ends a revoked session runs
+         against a real event bus and the real VaadinSessionRevocation. Test scope only;
+         jCustos-events depends on jCustos-core alone, not on this module. -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-events</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
     <!-- Vaadin browserless testing (previously "UI Unit Testing").
          Free since Vaadin 25.1; we already run on 25.1.1. -->
     <dependency>

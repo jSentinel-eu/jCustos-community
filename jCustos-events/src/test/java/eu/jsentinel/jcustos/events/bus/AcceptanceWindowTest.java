@@ -112,7 +112,7 @@ class AcceptanceWindowTest {
     assertEquals(T0.plus(HUNDRED_YEARS), rejected.expiresAt());
     assertEquals(ConsumePipeline.DEFAULT_MAX_ACCEPTANCE_WINDOW, rejected.maxAcceptanceWindow());
     assertTrue(result.envelopeAuthenticated(), "the signature verified under a bound key");
-    assertFalse(fx.consumeReplay.hasSeen(pinned.envelopeId()),
+    assertFalse(BusFixtures.seen(fx.consumeReplay, pinned),
         "the id must not occupy the replay store");
     assertEquals(0, fx.consumeReplay.size());
     assertTrue(fx.consumeSequence.lastSequence(TenantId.DEFAULT, BusFixtures.PRODUCER).isEmpty(),
@@ -123,7 +123,7 @@ class AcceptanceWindowTest {
     SignedJCustosEventEnvelope inWindow = signed(Duration.ofMinutes(5), T0);
     assertEquals(pinned.sequence(), inWindow.sequence());
     assertTrue(fx.consumePipeline().verify(inWindow, T0).isValid());
-    assertTrue(fx.consumeReplay.hasSeen(inWindow.envelopeId()));
+    assertTrue(BusFixtures.seen(fx.consumeReplay, inWindow));
   }
 
   @Test
@@ -154,7 +154,7 @@ class AcceptanceWindowTest {
 
     assertInstanceOf(JCustosEventVerificationResult.AcceptanceWindowExceeded.class,
         fx.consumePipeline().verify(futureDated, T0));
-    assertFalse(fx.consumeReplay.hasSeen(futureDated.envelopeId()));
+    assertFalse(BusFixtures.seen(fx.consumeReplay, futureDated));
   }
 
   @Test
@@ -168,7 +168,7 @@ class AcceptanceWindowTest {
 
     assertInstanceOf(JCustosEventVerificationResult.AcceptanceWindowExceeded.class,
         fx.consumePipeline().verify(twoHours, late));
-    assertFalse(fx.consumeReplay.hasSeen(twoHours.envelopeId()));
+    assertFalse(BusFixtures.seen(fx.consumeReplay, twoHours));
   }
 
   @Test

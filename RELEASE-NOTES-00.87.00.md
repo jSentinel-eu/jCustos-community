@@ -1350,6 +1350,56 @@ deploy.
 | `JCustosEventSequenceStore` (Javadoc), event-bus guide | The capacity contract; the guide recommends `allowForTenant` where the tenants of a producer are known. |
 | Tests | `InMemorySequenceStoreCapacityTest` (4): every path refuses a new scope when full and keeps the known ones; removals free slots; 16 threads creating 1 000 scopes fill exactly 100; the default bound. `SequenceScopeFloodTest` (2): 100 invented tenants through the real consume pipeline, the 101st rejected without a replay mark, a known scope continuing; a publish beyond the bound fails without using up a sequence. |
 
+### A PKCS12 key can be revoked and its store reloaded at runtime (SL161)
+
+| Area | Change |
+|---|---|
+| `JdkKeyStoreKeyManagement` (`jCustos-events`, CWE-299, CWE-693) | New `revoke(KeyId)`, `withRevokedKeys(Set<KeyId>)` and `reload(Path, char[])` (experimental). A revoked key reports `REVOKED`, vouches for no producer (`mayVerify` false), and its envelopes are rejected as `KeyRevoked`; a revoked current signing key throws `KeyAccessException` before a sequence is reserved. `reload` loads the new file completely and then swaps it in; a file that cannot be read keeps the old store and throws `KeyAccessException`. Revocations and reloads are shared by every instance derived with `withProducerBinding` or `withRevokedKeys`, and a reload does not lift a revocation. Each call reads the store once, so a verification sees one state of it. Until now the class knew no revoked state and read its file once, so a compromised key verified until a restart. |
+| `InMemoryKeyManagement` | `mayVerify` is `false` for a revoked key as well as for an expired one. |
+| Event-bus and audit-integrity guides | The procedure for a compromised key: revoke in the running process, replace the file, reload; never `KeyStore.deleteEntry`. |
+| Tests | `JdkKeyStoreRevocationTest` (6): with the real two-producer PKCS12 store, a revoked key's envelopes are `KeyRevoked` while another producer's stay `Valid`, replay and sequence store untouched; derived instances share the revocation; a revoked current key cannot sign; a reload removes a key and keeps a revocation; a broken file or a wrong password keeps the old store; 8 threads verifying during 41 reloads see only `Valid` or a fail-closed rejection, and `UnknownKey` after the last one. Enterprise `JdkKeyStoreRevocationAuditTest` (2): batch and checkpoints signed under the bound PKCS12 key verify and are refused as `KeyRevoked` / `KEY_REVOKED` after the revocation; the revoked instance cannot sign again, and a new instance under the successor alias with `withRevokedKeys` signs the batch anew. |
+
+### The key-management contract checks the producer binding and the key states (SL162)
+
+| Area | Change |
+|---|---|
+| `KeyManagementContract` (`jCustos-events-testkit`, CWE-1068) | New abstract `boundProducer()` and `foreignProducer()` (record `ProducerBinding`) and optional hooks `revokeKey`, `rotateOutKey`, `expireKey`. New checks: the current key may verify for its bound producer and not for a foreign one, an unknown key for nobody, `null` arguments are refused, and a revoked, rotated-out or expired key reports `REVOKED`, `ACCEPTED_FOR_VERIFICATION` or `EXPIRED`. A hook a binding does not provide skips its check. Until now the contract passed for a resolver whose `mayVerify` let every trusted key sign for every producer. |
+| `JCustosEventVerificationKeyResolver` (Javadoc) | An overriding `mayVerify` is to be proven with the contract. |
+| Tests | `InMemoryKeyManagementContractTest` and the new `JdkKeyStoreKeyManagementContractTest` (10 each; the PKCS12 binding has no expiry hook). `KeyManagementContractCatchesOpenBindingTest` (3): a resolver that answers `mayVerify` with `true` and reports a revoked key as accepted fails the foreign, unknown and revoked checks. |
+
+### The payload digest of a signed envelope is bound to an allow-list (SL163, decision SL163-D1)
+
+| Area | Change |
+|---|---|
+| `PayloadHashAlgorithm` (`jCustos-events`, CWE-327, CWE-328) | New constants `SHA_384`, `SHA_512`, `SHA3_256`, `SHA3_384`, `SHA3_512` and `DEFAULT_ALLOWED` (the six SHA-2 and SHA-3 digests, compared by exact name; experimental). |
+| `PublishPipeline`, `ConsumePipeline` | Both check the digest against an allow-list, `DEFAULT_ALLOWED` unless one of the new constructors ending in `Set<PayloadHashAlgorithm>` names another (an empty list is refused). A publish pipeline with another digest is refused at construction (`IllegalArgumentException`); a consumer rejects such an envelope as `InvalidSignature` with `REASON_UNSUPPORTED_PAYLOAD_HASH_ALGORITHM` before it computes a hash or touches its stores. New accessor `ConsumePipeline.allowedPayloadHashAlgorithms()`. Until now the consumer accepted any digest the JDK offered, MD5 and SHA-1 included, so the signature covered a collision-weak binding of the payload. |
+| Tests | `PayloadDigestAllowListTest` (8): envelopes bound with MD5, SHA-1 and MD2 by a deliberately extended producer are refused by a default consumer without a replay mark or sequence advance, the producer's regular envelope is accepted afterwards; SHA-256 and SHA-512 are `Valid`; an MD5 envelope decoded from the wire is refused; MD5, `SHA256` and `sha-256` are refused at construction; a consumer that knowingly allows MD5 accepts it; the default and the empty list. |
+
+### Replay protection holds per tenant and producer (SL164)
+
+| Area | Change |
+|---|---|
+| `JCustosEventReplayStore` (`jCustos-events`, CWE-694, CWE-345) | New default methods `markSeen`, `hasSeen` and `forget` with tenant and producer, and `scopedId` (experimental): the hex SHA-256 over the length-prefixed tenant, producer and envelope id. Every store, own ones included, gets the scope without a change. The scoped `hasSeen` also reads the bare envelope id, so an envelope that 00.86.00 or earlier marked stays a replay after the upgrade; it only reads, because the pipelines of 00.87.00 write scoped marks only. |
+| `PublishPipeline`, `ConsumePipeline` | Mark, look up and forget envelopes under their tenant and producer. Until now a bound, policy-conforming producer could sign its own envelope under the id of another producer's envelope, deliver it first and have the genuine one - a session revocation, for instance - rejected as `ReplayDetected`; under `REJECT` the stream of that producer then stopped. |
+| Tests | `ReplayScopeTest` (5): with the real two-producer PKCS12 store, an envelope under a borrowed id does not suppress the genuine one, the stream goes on, a real redelivery is still a replay; the same id in two tenants; a pipeline pair on one store recognises its own envelope; an envelope marked under its bare id as by 00.86.00 is a replay for a consumer with `ACCEPT_WITH_WARNING` and the sequence already at the envelope; `scopedId` is deterministic, 64 hex digits and separates `a`/`bc` from `ab`/`c`. Enterprise `EclipseStoreReplayScopeTest` (3): the same on the persistent store, across a restart, the bare mark of 00.86.00 included. Existing bus tests now ask the store under the scope. |
+
+### The replay contract checks atomicity, a second node and a restart (SL165)
+
+| Area | Change |
+|---|---|
+| `ReplayStoreContract` (`jCustos-events-testkit`, CWE-367, CWE-1068) | New checks: 32 threads marking one id in 8 rounds produce exactly one winner per round; `null` arguments are refused; `purgeExpired` keeps a mark until its expiry and drops it one millisecond later; the scope of SL164, and that a bare mark of 00.86.00 is seen under every origin while a scoped mark is no bare one. Optional hooks `secondNodeStore(store)` and `reopen(store)`: a second store over the same storage sees the mark and races atomically with the first, and a reopened store still knows the mark. Until now a store that checked and marked in two steps passed the contract. |
+| `JCustosEventReplayStore` (Javadoc) | The contract is the acceptance test of a store. |
+| Tests | `ReplayStoreContractCatchesCheckThenActTest` (3): a check-then-act store passes the sequential checks and fails the contention check; the optional checks are skipped without hooks. Enterprise `EclipseStoreReplayStoreContractTest` provides both hooks. |
+
+### The Javadoc of `SessionRevokedEvent` no longer promises a consumer (SL166, decision SL166-D1)
+
+| Area | Change |
+|---|---|
+| `SessionRevokedEvent` (`jCustos-events`, Javadoc, CWE-613) | States that jCustos ships no consumer that ends sessions, and how a host ends them: match `SessionRef.of(id)` against `sessionId()`, for example through `VaadinSessionRevocation.terminate`, and only for an envelope the consume pipeline verified. Until now the Javadoc said the Vaadin adapter ended the UI session; no shipped component subscribes to the event. |
+| Event-bus guide | The listener example says that it only logs; a second example ends the session through `VaadinSessionRevocation.terminate` with `eu.jsentinel.jcustos.session.SessionId`. |
+| `jCustos-vaadin` (`pom.xml`, test scope) | `jCustos-events` as a test dependency, for the test below; no production dependency. |
+| Tests | `SessionRevokedListenerPipelineTest` (`jCustos-vaadin`, 3): the documented listener, subscribed on a real `DefaultJCustosEventBus`, ends the matching live Vaadin session through the real `VaadinSessionRevocation` - the session is closed, `SessionInvalidated` is audited under the reference and the next RPC is refused; an event for an unknown reference and one without a session end nothing. No shipped component subscribes to the event; a bridge that ends sessions is left to a later version (decision SL166-D1). |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1481,6 +1531,8 @@ maintainer's confirmation:
 | SL207-D1 (`412a1ade`) | Where is the route of `SessionStale` scrubbed? | (a) At the producer, `JCustosVersionEnforcer` |
 | SL158-D1 (`bfe2705b`) | How does the dead-letter store treat a record larger than its whole byte budget? | (b) Not kept, but counted and logged; its `DeadLettered` event is still published. A truncated entry (option a) can follow later |
 | SL159-D1 (`d5bab9b8`) | Which status has a rotated-out key of `InMemoryKeyManagement` after its grace window? | (a) `EXPIRED`, still resolvable, so envelopes are rejected as `KeyExpired`; default window one hour |
+| SL163-D1 (`85f6c22f`) | With which result does the consume pipeline reject a payload digest outside the allow-list? | (b) `InvalidSignature("unsupported payload hash algorithm")`, as for an unregistered signature algorithm; no new variant of the sealed result |
+| SL166-D1 (`65ef5bc6`) | Does 00.87.00 ship a bridge that ends Vaadin sessions on `SessionRevokedEvent`, or only correct the promise? | (b) Correct the Javadoc and the guide and document a listener that ends the session; a bridge can follow as a feature |
 
 ## Upgrading
 
@@ -1514,6 +1566,42 @@ deploying, check:
   ones go on. A consumer serving more scopes passes a larger capacity to
   `new InMemorySequenceStore(capacity)`; grant producers their tenants with `allowForTenant`
   where they are known.
+- **`JdkKeyStoreKeyManagement` knows revocation (SL161), behaviour change.** A key revoked with
+  `revoke` or `withRevokedKeys` is `REVOKED` and its envelopes, batches and checkpoints are
+  refused; revoking the current signing key stops publishing. Nothing changes for an
+  installation that revokes nothing. Replace `KeyStore.deleteEntry` on a passed-in store, if
+  you used it, with `revoke` and `reload`.
+- **`KeyManagementContract` has two abstract hooks (SL162), breaking for implementors.** A
+  binding of the contract implements `boundProducer()` and `foreignProducer()`, for example
+  `return new ProducerBinding(EventProducerId.of("rest-service"), TenantId.of("acme"));` for the
+  producer the current key is bound to and one it is not. Override `revokeKey`, `rotateOutKey` and
+  `expireKey` where the key management can do so; without them those checks are skipped. A
+  resolver whose `mayVerify` admits every producer now fails the contract.
+- **Payload digests are bound to an allow-list (SL163), breaking.** A `PublishPipeline` with MD5,
+  SHA-1 or a name outside `PayloadHashAlgorithm.DEFAULT_ALLOWED` - an alias such as `"SHA256"`
+  as well - is refused at construction; switch the producer to `SHA_256`. A consumer rejects such
+  envelopes as `InvalidSignature` (previously an unknown name was a `PayloadHashMismatch`), and
+  stored envelopes bound with such a digest no longer verify. Extend the list with the
+  constructors ending in `Set<PayloadHashAlgorithm>` only knowingly, and on producer and consumer
+  alike.
+- **Replay marks are scoped per tenant and producer (SL164), behaviour change.** The pipelines
+  mark envelopes under a key derived from tenant, producer and envelope id. Marks a persistent
+  store wrote under 00.86.00 or earlier keep working: the scoped `hasSeen` also reads the bare id,
+  so an envelope consumed before the upgrade is still refused as `ReplayDetected` if it is
+  redelivered within its acceptance window - also under `SequenceViolationStrategy.ACCEPT_WITH_WARNING`,
+  where the sequence check lets a duplicate through and the replay store is the only defence. The
+  bare marks lapse with the acceptance window (at most one hour by default); new marks are scoped
+  only. Own replay stores need no change - if one overrides `hasSeen(tenant, producer, id)`, it
+  keeps asking the bare id as well until no mark of 00.86.00 can be left. Code that calls
+  `hasSeen(id)` on a store the pipelines wrote to asks `hasSeen(tenant, producer, id)` instead.
+- **`ReplayStoreContract` checks atomicity (SL165), breaking for implementors.** A store whose
+  `markSeen` checks and marks in two steps now fails `markSeenIsAtomicUnderContention`; make it
+  one atomic step. Persistent or shared stores override `reopen` and `secondNodeStore` so that
+  the restart and second-node checks run.
+- **`SessionRevokedEvent` ends no session by itself (SL166), documentation.** Up to and including
+  00.86.00 no shipped component ended sessions on `SessionRevokedEvent`, although its Javadoc
+  said so. Hosts that relied on it register a listener that calls
+  `VaadinSessionRevocation.terminate` for verified events (see the event-bus guide).
 - **Abuse detection counts IPv6 per /64 (SL033), behaviour change.** `InMemoryAbuseDetectionService`
   counts the `CLIENT_ADDRESS` dimension per address bucket: every IPv6 address of one /64 now
   draws on one budget, so several hosts behind one /64 - a company network, a carrier-grade

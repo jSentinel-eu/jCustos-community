@@ -18,7 +18,8 @@ persistence and the REST/SSE bridge are opt-in add-ons at the end.
 
 ```java
 // Keys: in-memory Ed25519 for local setups (swap for JdkKeyStoreKeyManagement
-// in production — same SPI). Since 00.84.00 a key signs only for the producer
+// in production — same SPI; see "Compromised key" in section 5 for revoking
+// and reloading it). Since 00.84.00 a key signs only for the producer
 // it is bound to: name the keystore alias after the producer id or declare it
 // with withProducerBinding(...) (JS-SEC-101).
 var keys = new InMemoryKeyManagement(new Ed25519SignatureAlgorithm(), KeyId.of("eventbus-1"));
@@ -122,10 +123,9 @@ ids and timestamps it generates itself.
 ## 3. Subscribe + publish
 
 ```java
-// sessionId() is a session reference ("sref-…", 00.84.00): match it
-// against SessionRef.of(id) of the sessions you hold.
+// A listener that only logs: it does not end any session.
 bus.subscribe(SessionRevokedEvent.class, e ->
-    System.out.println("revoke UI session " + e.sessionId()));
+    System.out.println("session revoked: " + e.sessionId()));
 
 var meta = EventMetadata.create(TenantId.DEFAULT, SubjectId.of("alice"),
     Instant.now(), JCustosEventSeverity.INFO);
@@ -135,6 +135,28 @@ bus.publish(new LoginSucceededEvent(meta, "password"));
 `publish` signs the event into a `SignedJCustosEventEnvelope` and dispatches
 the typed event to local listeners. A failing listener is isolated by default
 (`ISOLATE_AND_CONTINUE`) and reported as a `ListenerFailedEvent`.
+
+**Ending revoked sessions is the host's job (SL166).** jCustos ships no
+component that ends a session when a `SessionRevokedEvent` arrives - up to and
+including 00.86.00 the Javadoc of the event said otherwise. The event names
+the session by its reference (`sessionId()`, `"sref-…"`, since 00.84.00);
+`VaadinSessionRevocation.terminate` accepts that reference and ends the
+matching live Vaadin session on its own node. A Vaadin node that should end
+revoked sessions registers a listener like this:
+
+```java
+bus.subscribe(eu.jsentinel.jcustos.events.types.SessionRevokedEvent.class, e -> {
+  if (e.sessionId() != null) {
+    eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation.terminate(
+        eu.jsentinel.jcustos.session.SessionId.of(e.sessionId()), null);
+  }
+});
+```
+
+For an event that was revoked on another node, end the session only for an
+envelope that the consume pipeline of section 5 returned as `Valid`: an
+unverified event must never end anybody's session, or it becomes a way to
+log other users out. An unknown reference ends nothing.
 
 ## 4. Audit on the bus
 
@@ -397,6 +419,60 @@ at once. Up to 00.86 a rotated-out key was accepted for the life of the
 process. A key that is known or suspected to be compromised is `revoke`d, which
 takes effect immediately. `rotate` refuses a key id the manager has used
 before (`IllegalArgumentException`).
+
+**Compromised key in a PKCS12 store (since 00.87.00, SL161).**
+`JdkKeyStoreKeyManagement` can revoke a key in the running process and load a
+new key-store file without a restart. Up to 00.86.00 it knew no revoked state,
+and it read the file once at start-up. The procedure:
+
+```java
+// 1. At once, in every process that verifies (and the one that signs):
+keys.revoke(KeyId.of("vaadin-client"));          // KeyRevoked from now on
+// or at set-up, from configuration:
+var keys = JdkKeyStoreKeyManagement.loadPkcs12(path, storePassword, keyPassword,
+    KeyId.of("rest-primary"), new Ed25519SignatureAlgorithm())
+    .withRevokedKeys(Set.of(KeyId.of("vaadin-client")));
+
+// 2. Replace the file (without the key, with its successor) and load it:
+keys.reload(path, storePassword);                 // UnknownKey for a removed alias
+```
+
+A revocation and a reload reach every instance derived with
+`withProducerBinding` or `withRevokedKeys`, and a reload does not lift a
+revocation. A revoked current signing key throws `KeyAccessException` on the
+next publish, before a sequence is reserved. A file that cannot be read
+leaves the store in use unchanged and throws `KeyAccessException`. Do not
+call `KeyStore.deleteEntry` on a store you passed in: the key would merely
+become unknown, the revocation would not be recorded, and a later reload of
+the old file would bring it back.
+
+**Payload digest (since 00.87.00, SL163).** The payload hash an envelope is
+signed over must use an allowed digest:
+`PayloadHashAlgorithm.DEFAULT_ALLOWED` holds SHA-256, SHA-384, SHA-512,
+SHA3-256, SHA3-384 and SHA3-512, compared by exact name. A publish pipeline
+with another digest (MD5, SHA-1, or an alias such as `"SHA256"`) is refused at
+construction with an `IllegalArgumentException`; a consumer rejects such an
+envelope as `InvalidSignature` (`ConsumePipeline.REASON_UNSUPPORTED_PAYLOAD_HASH_ALGORITHM`)
+before its sequence or replay store is touched. Both constructors that end in
+`Set<PayloadHashAlgorithm>` take another list - extend it only knowingly, and
+never with a collision-weak digest.
+
+**Replay scope (since 00.87.00, SL164).** The pipelines mark an envelope as
+seen under its tenant, producer and envelope id
+(`JCustosEventReplayStore.markSeen(tenant, producer, id, expiresAt)`), not
+under the envelope id alone. Up to 00.86.00 a bound producer could sign its own
+envelope under the id of another producer's envelope, deliver it first and get
+the genuine one rejected as `ReplayDetected`. Own replay stores need no
+change: the scoped methods are defaults that hash the three values into one
+key (`JCustosEventReplayStore.scopedId`). Marks written by 00.86.00 or earlier
+carry the bare envelope id; the scoped `hasSeen` reads it as well, so an
+envelope consumed before the upgrade is still refused as `ReplayDetected` until
+its mark expires with the acceptance window. That matters under
+`SequenceViolationStrategy.ACCEPT_WITH_WARNING`, where the sequence check lets
+a duplicate through and the replay store is the only defence. The fallback
+only reads: the pipelines write scoped marks only, so no producer can occupy a
+bare id. A store that overrides `hasSeen(tenant, producer, id)` keeps that
+fallback.
 
 **Dead-letter volume (since 00.87.00, SL158).** A dead-letter store keeps whole
 envelopes, so besides the number of open records (`DEFAULT_CAPACITY`, 1 000)

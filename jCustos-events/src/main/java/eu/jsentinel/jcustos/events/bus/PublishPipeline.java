@@ -50,6 +50,7 @@ import eu.jsentinel.jcustos.events.sequence.JCustosEventSequenceStore;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
@@ -104,6 +105,17 @@ import java.util.function.Supplier;
  * id is part of the signature base like every other field; the wire format
  * is unchanged.
  *
+ * <p><strong>Payload digest (SL163, since 00.87.00).</strong> The pipeline
+ * signs only with a digest of {@link PayloadHashAlgorithm#DEFAULT_ALLOWED} —
+ * the list every {@link ConsumePipeline} accepts by default — and refuses any
+ * other at construction. A deliberate exception takes the constructor with
+ * an explicit allow-list, and its consumers have to allow the digest too.
+ *
+ * <p><strong>Replay mark (SL164, since 00.87.00).</strong> The pipeline marks
+ * its own envelopes in the replay store under its tenant and producer, as the
+ * {@link ConsumePipeline} looks them up, so an instance that publishes and
+ * consumes on one store recognises its own envelope when it comes back.
+ *
  * @since 00.75.00
  */
 @ExperimentalJCustosApi
@@ -147,8 +159,10 @@ public final class PublishPipeline {
    *     configured, ER27), so keep it within the consumers' maximum
    * @throws IllegalArgumentException if {@code ttl} is negative (since
    *     00.84.00 — such an envelope would end its acceptance window before it
-   *     begins), or if the producer id is longer than
-   *     {@link EnvelopeFieldLimits#DEFAULT_MAX_FIELD_LENGTH} (since 00.84.30)
+   *     begins), if the producer id is longer than
+   *     {@link EnvelopeFieldLimits#DEFAULT_MAX_FIELD_LENGTH} (since 00.84.30),
+   *     or if {@code hashAlgorithm} is not in
+   *     {@link PayloadHashAlgorithm#DEFAULT_ALLOWED} (since 00.87.00, SL163)
    */
   public PublishPipeline(JCustosEventSigningKeyProvider signingKeyProvider,
       JCustosEventCanonicalizer canonicalizer, PayloadCodec codec,
@@ -173,8 +187,9 @@ public final class PublishPipeline {
    *     and random ids the pipeline generates
    * @throws IllegalArgumentException if {@code ttl} is negative, if
    *     {@code maxFieldLength} is less than
-   *     37, or if the producer id is longer
-   *     than {@code maxFieldLength}
+   *     37, if the producer id is longer
+   *     than {@code maxFieldLength}, or if {@code hashAlgorithm} is not in
+   *     {@link PayloadHashAlgorithm#DEFAULT_ALLOWED} (since 00.87.00, SL163)
    * @since 00.84.30
    */
   public PublishPipeline(JCustosEventSigningKeyProvider signingKeyProvider,
@@ -183,6 +198,45 @@ public final class PublishPipeline {
       JCustosEventSequenceStore sequenceStore, JCustosEventReplayStore replayStore,
       JCustosEventProducerPolicy producerPolicy, Duration ttl, Supplier<Instant> clock,
       int maxFieldLength) {
+    this(signingKeyProvider, canonicalizer, codec, hashAlgorithm, producerId, sequenceStore,
+        replayStore, producerPolicy, ttl, clock, maxFieldLength,
+        PayloadHashAlgorithm.DEFAULT_ALLOWED);
+  }
+
+  /**
+   * Creates a pipeline with an explicit payload digest allow-list (SL163) — for
+   * a deliberate exception from {@link PayloadHashAlgorithm#DEFAULT_ALLOWED}.
+   * Every consumer of this producer has to allow the digest as well
+   * ({@link ConsumePipeline}'s constructor with an allow-list); a
+   * collision-weak digest such as MD5 or SHA-1 weakens the binding of every
+   * payload this pipeline signs.
+   *
+   * @param maxFieldLength the upper bound, in UTF-16 code units, for the
+   *     textual fields of every envelope; at least 37
+   * @param allowedPayloadHashAlgorithms the digests this pipeline may sign
+   *     with, compared by exact name; not empty
+   * @throws IllegalArgumentException if {@code ttl} is negative, if
+   *     {@code maxFieldLength} is less than 37, if the producer id is longer
+   *     than {@code maxFieldLength}, if the allow-list is empty, or if
+   *     {@code hashAlgorithm} is not in it
+   * @since 00.87.00
+   */
+  public PublishPipeline(JCustosEventSigningKeyProvider signingKeyProvider,
+      JCustosEventCanonicalizer canonicalizer, PayloadCodec codec,
+      PayloadHashAlgorithm hashAlgorithm, EventProducerId producerId,
+      JCustosEventSequenceStore sequenceStore, JCustosEventReplayStore replayStore,
+      JCustosEventProducerPolicy producerPolicy, Duration ttl, Supplier<Instant> clock,
+      int maxFieldLength, Set<PayloadHashAlgorithm> allowedPayloadHashAlgorithms) {
+    Objects.requireNonNull(hashAlgorithm, "hashAlgorithm");
+    // SL163 (CWE-327): never sign a payload binding that a default consumer refuses, nor one
+    // with a collision-weak digest unless the wiring says so explicitly.
+    Set<PayloadHashAlgorithm> allowed = ConsumePipeline.requireAllowList(
+        allowedPayloadHashAlgorithms);
+    if (!allowed.contains(hashAlgorithm)) {
+      throw new IllegalArgumentException("payload hash algorithm " + hashAlgorithm.value()
+          + " is not allowed; use one of " + allowed.stream()
+              .map(PayloadHashAlgorithm::value).sorted().toList());
+    }
     Objects.requireNonNull(ttl, "ttl");
     if (ttl.isNegative()) {
       throw new IllegalArgumentException("ttl must not be negative, was " + ttl);
@@ -370,7 +424,8 @@ public final class PublishPipeline {
       byte[] signature = signingKey.algorithm().sign(signatureBase, signingKey.privateKey());
       SignedJCustosEventEnvelope envelope = builder.signature(signature).build();
 
-      replayStore.markSeen(envelope.envelopeId(), envelope.expiresAt());
+      // SL164: under the origin, as the ConsumePipeline looks it up
+      replayStore.markSeen(tenantId, producerId, envelope.envelopeId(), envelope.expiresAt());
       return envelope;
     } catch (RuntimeException failure) {
       // The sequence is part of the signature base, so it has to be reserved

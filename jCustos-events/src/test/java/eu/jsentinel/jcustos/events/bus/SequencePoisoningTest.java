@@ -72,7 +72,7 @@ class SequencePoisoningTest {
     assertEquals(Long.MAX_VALUE, violation.actual().value());
     assertTrue(fx.consumeSequence.lastSequence(TenantId.DEFAULT, BusFixtures.PRODUCER).isEmpty(),
         "the poisoned sequence must not become the baseline");
-    assertFalse(fx.consumeReplay.hasSeen(poison.envelopeId()));
+    assertFalse(BusFixtures.seen(fx.consumeReplay, poison));
 
     // the scope is still usable: the producer's real first envelope is accepted
     assertTrue(fx.consumePipeline().verify(signedWithSequence(1L), BusFixtures.T0).isValid());

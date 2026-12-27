@@ -141,7 +141,7 @@ class ProducerKeyBindingTest {
     assertEquals(REST, rejected.producerId());
     assertEquals(GLOBEX, rejected.tenantId());
     assertFalse(result.envelopeAuthenticated());
-    assertFalse(consumeReplay.hasSeen(forged.envelopeId()),
+    assertFalse(BusFixtures.seen(consumeReplay, forged),
         "a rejected envelope must not be recorded in the replay store");
     assertTrue(consumeSequence.lastSequence(GLOBEX, REST).isEmpty(),
         "a rejected envelope must not start the sequence of the impersonated producer");

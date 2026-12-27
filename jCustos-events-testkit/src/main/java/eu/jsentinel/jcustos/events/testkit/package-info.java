@@ -33,7 +33,13 @@
  * shared {@link eu.jsentinel.jcustos.events.testkit.TestkitEnvelopes}
  * fixtures. A concrete store test implements the contract and supplies the
  * store under test via the abstract factory method; JUnit 5 discovers the
- * default test methods automatically.
+ * default test methods automatically. {@link
+ * eu.jsentinel.jcustos.events.testkit.KeyManagementContract} does the same for
+ * key management and its producer binding (since 00.87.00, SL162, with the
+ * abstract {@code boundProducer()} and {@code foreignProducer()}). Since
+ * 00.87.00 (SL165) the replay contract also checks that marking is atomic
+ * under contention, and - when a binding supplies the optional hooks - that a
+ * second node and a restart see the mark.
  *
  * @since 00.75.00
  */
