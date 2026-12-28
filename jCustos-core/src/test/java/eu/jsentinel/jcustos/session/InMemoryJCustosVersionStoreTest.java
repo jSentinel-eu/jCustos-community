@@ -48,10 +48,9 @@ class InMemoryJCustosVersionStoreTest {
   }
 
   @Test
-  @DisplayName("JCustosVersionKey null tenant becomes DEFAULT")
-  void nullTenantBecomesDefault() {
-    JCustosVersionKey k = new JCustosVersionKey(null, ALICE);
-    assertEquals(TenantId.DEFAULT, k.tenant());
+  @DisplayName("SC057: JCustosVersionKey rejects a null tenant instead of using DEFAULT")
+  void nullTenantIsRejected() {
+    assertThrows(NullPointerException.class, () -> new JCustosVersionKey(null, ALICE));
   }
 
   // ── current ─────────────────────────────────────────────────────

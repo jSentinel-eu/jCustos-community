@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.components.SecuredVisibility;
 import eu.jsentinel.jcustos.session.JCustosVersion;
 import eu.jsentinel.jcustos.session.JCustosVersionChangeListener;
@@ -392,7 +393,9 @@ public final class VaadinJCustosVersionChangeBridge implements JCustosVersionCha
   /**
    * The snapshot's key; without a snapshot the current subject's key.
    *
-   * @return the key, or empty when there is no subject, no resolver, or the resolver fails
+   * @return the key, or empty when there is no subject, no resolver, the resolver fails, or it
+   *     returns no tenant - SC057 (CWE-754): a session whose tenant is unknown belongs to no
+   *     key, least of all to the one of {@code DEFAULT}
    */
   private static Optional<JCustosVersionKey> keyOf(VaadinSession session) {
     Optional<VaadinJCustosVersionContext.Snapshot> snapshot = VaadinJCustosVersionContext.current(session);
@@ -405,8 +408,11 @@ public final class VaadinJCustosVersionChangeBridge implements JCustosVersionCha
       if (subject.isEmpty() || resolver.isEmpty()) {
         return Optional.empty();
       }
-      return Optional.of(new JCustosVersionKey(resolver.get().tenantFor(subject.get()),
-          resolver.get().resolve(subject.get())));
+      TenantId tenant = resolver.get().tenantFor(subject.get());
+      if (tenant == null) {
+        return Optional.empty();
+      }
+      return Optional.of(new JCustosVersionKey(tenant, resolver.get().resolve(subject.get())));
     } catch (RuntimeException unresolvable) {
       return Optional.empty();
     }

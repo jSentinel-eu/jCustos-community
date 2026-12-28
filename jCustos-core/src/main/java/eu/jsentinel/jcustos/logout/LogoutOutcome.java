@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.logout;
 
+import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.util.List;
@@ -66,5 +67,23 @@ public record LogoutOutcome(
    */
   public boolean complete() {
     return listenerFailures == 0;
+  }
+
+  /**
+   * The text form with the {@link SessionRef} of every session id (SC058, JS-SEC-117,
+   * CWE-532): the ids are those the registry handed out and may be live session ids.
+   *
+   * @return {@code LogoutOutcome[endedSessionRefs=[...], incompleteSessionRefs=[...], ...]}
+   * @since 00.87.00
+   */
+  @Override
+  public String toString() {
+    return "LogoutOutcome[endedSessionRefs=" + refs(endedSessions)
+        + ", incompleteSessionRefs=" + refs(incompleteSessions)
+        + ", listenerFailures=" + listenerFailures + "]";
+  }
+
+  private static List<String> refs(List<String> sessions) {
+    return sessions.stream().map(SessionRef::ofNullable).toList();
   }
 }

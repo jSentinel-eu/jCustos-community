@@ -20,6 +20,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
+import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.LoginListener;
 import eu.jsentinel.jcustos.authorization.LoginListeners;
 import eu.jsentinel.jcustos.authorization.LoginView;
@@ -551,6 +552,13 @@ public class SessionLifetimeListener
   private record Ending(String subjectId, String sessionId, String reason) {
     boolean revoked() {
       return reason == null;
+    }
+
+    /** SC058 (JS-SEC-117, CWE-532): the session id is the raw servlet id; only its reference. */
+    @Override
+    public String toString() {
+      return "Ending[subjectId=" + subjectId + ", sessionRef=" + SessionRef.ofNullable(sessionId)
+          + ", reason=" + reason + "]";
     }
   }
 

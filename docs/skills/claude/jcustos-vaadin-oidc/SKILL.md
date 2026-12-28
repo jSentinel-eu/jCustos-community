@@ -262,7 +262,10 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
    refuses the requests that still carry the old id (SB65). If the id cannot be rotated, or a UI opened before the login cannot be closed, the
    login is undone and the view forwards to `errorTarget()`. A callback that does not extend
    the base view must call `LoginSessionRotation.afterLogin()` itself and pass `iss` into
-   `CallbackParams`.
+   `CallbackParams`. Since 00.87.00 the login is also refused when
+   `SubjectIdResolver.tenantFor` returns `null` (SC057), and `Outcome.toString()` prints
+   session references only (SC058) - but `previousSessionId()`, `currentSessionId()` and the
+   ids a `RotationHook` receives are live session credentials: never log them.
 
    **The error target starts no flow (00.87.00, SL094, CWE-799).** `OidcLoginView` redirects to
    the IdP in its `beforeEnter`. With `errorTarget()` returning `"login"`, every refused

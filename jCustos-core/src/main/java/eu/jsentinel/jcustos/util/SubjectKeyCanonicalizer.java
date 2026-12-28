@@ -154,11 +154,28 @@ public interface SubjectKeyCanonicalizer {
   String canonicalize(String raw);
 
   /**
-   * The default: Unicode NFKC, lower-case under {@link Locale#ROOT}, surrounding whitespace and
-   * control characters removed. NFKC folds compatibility forms (full-width letters, ligatures,
-   * the no-break space) onto their plain counterparts, so visually identical names share one
-   * key; the second NFKC pass keeps the result stable for characters whose lower-case form
-   * decomposes.
+   * The default: invisible characters removed, Unicode NFKC, lower-case under
+   * {@link Locale#ROOT}, surrounding whitespace and control characters removed. NFKC folds
+   * compatibility forms (full-width letters, ligatures, the no-break space) onto their plain
+   * counterparts; the second NFKC pass keeps the result stable for characters whose lower-case
+   * form decomposes.
+   *
+   * <p><strong>Invisible characters (SC060, since 00.87.00; CWE-176, CWE-1007).</strong> Every
+   * Default_Ignorable_Code_Point of Unicode ({@code DerivedCoreProperties.txt}) is removed,
+   * anywhere in the name, before and again after NFKC - among them U+00AD SOFT HYPHEN, U+034F
+   * COMBINING GRAPHEME JOINER, U+200B to U+200F (ZERO WIDTH SPACE, ZWNJ, ZWJ and the direction
+   * marks), U+202A to U+202E and U+2066 to U+2069 (bidirectional controls), U+2060 WORD JOINER,
+   * U+FEFF, the variation selectors and the Hangul fillers - together with every other character
+   * of the category {@code Cf}. Until 00.87.00 each of them gave a key of its own: {@code alice}
+   * with a ZERO WIDTH SPACE inside was a second account that every list showed as
+   * {@code alice}. Names that differ only in such a character now share one key; for scripts
+   * in which ZWNJ or ZWJ changes how a name is set (Persian, the Indic scripts) that merges
+   * names that look different - for an account key the cautious direction.
+   *
+   * <p><strong>Look-alike letters of other scripts are not folded.</strong> The Cyrillic
+   * {@code a} (U+0430) stays a letter of its own; a name that mixes it with Latin letters is
+   * a second key. Folding scripts would merge the genuine names of different people. Such
+   * names are refused where accounts are created, by {@link SubjectNamePolicy}.
    *
    * <p>A name longer than {@link #MAX_RAW_LENGTH} is not normalised (JS-SEC-123, CWE-400,
    * CWE-770): its key is {@link #OVERLONG_KEY_PREFIX} followed by the SHA-256 of the name -
@@ -233,8 +250,12 @@ public interface SubjectKeyCanonicalizer {
     if (raw.length() > MAX_RAW_LENGTH) {
       return overlongKey(raw);
     }
-    String folded = Normalizer.normalize(raw, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
-    String stable = Normalizer.normalize(folded, Normalizer.Form.NFKC);
+    // SC060 (CWE-176): invisible characters go before NFKC - U+034F blocks the canonical
+    // reordering of combining marks, so removing it afterwards would leave a result that is no
+    // longer NFKC-stable - and again after it, because NFKC maps U+3164 and U+FFA0 onto U+1160
+    String visible = withoutDefaultIgnorables(raw);
+    String folded = Normalizer.normalize(visible, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
+    String stable = withoutDefaultIgnorables(Normalizer.normalize(folded, Normalizer.Form.NFKC));
     int from = 0;
     int to = stable.length();
     while (from < to && isPadding(stable.charAt(from))) {
@@ -257,6 +278,24 @@ public interface SubjectKeyCanonicalizer {
       // every Java platform must provide SHA-256
       throw new IllegalStateException("SHA-256 is not available", missing);
     }
+  }
+
+  /** SC060: {@code text} without its invisible characters, see {@link DefaultIgnorables}. */
+  private static String withoutDefaultIgnorables(String text) {
+    StringBuilder visible = null;
+    for (int i = 0; i < text.length();) {
+      int codePoint = text.codePointAt(i);
+      int width = Character.charCount(codePoint);
+      if (DefaultIgnorables.isDefaultIgnorable(codePoint)) {
+        if (visible == null) {
+          visible = new StringBuilder(text.length()).append(text, 0, i);
+        }
+      } else if (visible != null) {
+        visible.appendCodePoint(codePoint);
+      }
+      i += width;
+    }
+    return visible == null ? text : visible.toString();
   }
 
   /** What {@link String#trim()} removes plus Unicode whitespace it does not know. */

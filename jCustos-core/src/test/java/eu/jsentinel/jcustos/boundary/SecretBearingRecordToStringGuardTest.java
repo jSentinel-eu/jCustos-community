@@ -64,7 +64,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * ({@code stateKey}, {@code state}, {@code nonce}), the values that bind a session
  * ({@code sid}, {@code sessionState}), personal data ({@code claims}, {@code username}) and, in
  * the OAuth2 package, the foreign error value and free detail texts of a failure
- * ({@code oauthError}, {@code detail}). The module-local copies in the other modules keep their
+ * ({@code oauthError}, {@code detail}). Since 00.87.00 (SC058, JS-SEC-117) the names of a live
+ * session id count as well: {@code previousSessionId}, {@code currentSessionId} and
+ * {@code terminatedSessionIds} everywhere, {@code sessionId} in the session and brute-force
+ * packages (not everywhere: the audit and event records carry a {@code SessionRef} under that
+ * name), and the session lists of a {@code LogoutOutcome} in the logout package. The module-local copies in the other modules keep their
  * package lists until decision T4-D2 settles one shared list; the six names of a stored
  * password hash are in every copy since SC054.</p>
  *
@@ -90,7 +94,10 @@ class SecretBearingRecordToStringGuardTest {
       "proofcompact",
       // SL013 (CWE-532, CWE-916): stored password hashes and their salt; SC054 adds the
       // carrier of the initial administrator and the inner hash of an envelope
-      "encoded", "encodedhash", "storedhash", "salt", "passwordhash", "innerhash");
+      "encoded", "encodedhash", "storedhash", "salt", "passwordhash", "innerhash",
+      // SC058 (JS-SEC-117, CWE-532): live servlet session ids - the ids of a login rotation and
+      // the sessions a back-channel logout ended
+      "previoussessionid", "currentsessionid", "terminatedsessionids");
 
   /**
    * Further secret names in the packages (and sub-packages) given: the token itself in a
@@ -112,7 +119,14 @@ class SecretBearingRecordToStringGuardTest {
           "oautherror", "detail"),
       "eu.jsentinel.jcustos.oidc", Set.of("code", "codeforchash",
           "statekey", "state", "nonce", "claims", "username", "sid", "sessionstate"),
-      "eu.jsentinel.jcustos.propagation", Set.of("body"));
+      "eu.jsentinel.jcustos.propagation", Set.of("body"),
+      // SC058 (JS-SEC-117, CWE-532, decision SC058-D1): a session id of the session and
+      // login-attempt contexts may be the live session cookie; the session ids the logout
+      // service reports are those the registry handed out. Package-bound: the audit and event
+      // records carry a SessionRef under the same name by contract.
+      "eu.jsentinel.jcustos.session", Set.of("sessionid"),
+      "eu.jsentinel.jcustos.bruteforce", Set.of("sessionid"),
+      "eu.jsentinel.jcustos.logout", Set.of("sessionid", "endedsessions", "incompletesessions"));
 
   private static final String MODULE_PACKAGE = "eu.jsentinel.jcustos";
 
@@ -129,6 +143,10 @@ class SecretBearingRecordToStringGuardTest {
   private record HoldsMasked(Masked token) {
   }
 
+  /** SC058: the name of a rotated session id counts in every package. */
+  private record Rotated(String previousSessionId) {
+  }
+
   @Test
   @DisplayName("the detector tells a generated toString from a written one")
   void detectorSelfCheck() throws Exception {
@@ -141,6 +159,7 @@ class SecretBearingRecordToStringGuardTest {
     assertEquals(List.of("token"), secretComponents(Plain.class));
     assertEquals(List.of(), secretComponents(HoldsMasked.class),
         "a component of a self-masking type is not a leak");
+    assertEquals(List.of("previousSessionId"), secretComponents(Rotated.class));
   }
 
   @Test
@@ -199,7 +218,13 @@ class SecretBearingRecordToStringGuardTest {
             "eu.jsentinel.jcustos.oauth2.api.OAuth2Error$ProtocolError",
             "eu.jsentinel.jcustos.oauth2.api.OAuth2Error$AuthorizationDenied",
             "eu.jsentinel.jcustos.oauth2.api.OAuth2Error$StateInvalid",
-            "eu.jsentinel.jcustos.oauth2.api.OAuth2Error$MalformedResponse")),
+            "eu.jsentinel.jcustos.oauth2.api.OAuth2Error$MalformedResponse",
+            // SC058: session ids of a back-channel logout, the policy and throttle contexts
+            // and the logout outcome
+            "eu.jsentinel.jcustos.oidc.api.BackChannelLogoutOutcome$Accepted",
+            "eu.jsentinel.jcustos.session.SessionContext",
+            "eu.jsentinel.jcustos.bruteforce.LoginAttemptContext",
+            "eu.jsentinel.jcustos.logout.LogoutOutcome")),
         "the naming rule no longer recognises a known secret-bearing record: " + guarded);
   }
 

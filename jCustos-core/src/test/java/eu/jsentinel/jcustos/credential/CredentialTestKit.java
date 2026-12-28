@@ -42,6 +42,8 @@ import eu.jsentinel.jcustos.credential.store.CredentialRecord;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.credential.store.CredentialStore;
 import eu.jsentinel.jcustos.credential.store.InMemoryCredentialStore;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
+import eu.jsentinel.jcustos.util.SubjectNamePolicy;
 import eu.jsentinel.jcustos.credential.token.TokenDigestService;
 
 import java.time.Clock;
@@ -69,7 +71,7 @@ public final class CredentialTestKit {
   /** Start instant of {@link #clock}. */
   public static final Instant T0 = Instant.parse("2026-11-10T10:00:00Z");
 
-  public final InMemoryCredentialStore credentials = new InMemoryCredentialStore();
+  public final InMemoryCredentialStore credentials;
   public final InMemoryResetTokenStore resetTokens = new InMemoryResetTokenStore();
   public final PasswordHashingService hashing = PasswordHashingServices.defaults(
       fastPolicy(), NoLimitKdfExecutionLimiter.INSTANCE);
@@ -78,6 +80,20 @@ public final class CredentialTestKit {
   public final RecordingAudit audit = new RecordingAudit();
   public final MutableClock clock = new MutableClock(T0);
   public final TokenDigestService digests = new TokenDigestService();
+
+  /** A kit whose store applies {@link SubjectNamePolicy#defaults()} on registration. */
+  public CredentialTestKit() {
+    this(SubjectNamePolicy.defaults());
+  }
+
+  /**
+   * A kit whose store applies {@code namePolicy} on registration - SC060:
+   * {@link SubjectNamePolicy#permissive()} for tests that need a hostile name in the store,
+   * such as a line break that the log scrubbing must neutralise.
+   */
+  public CredentialTestKit(SubjectNamePolicy namePolicy) {
+    this.credentials = new InMemoryCredentialStore(SubjectKeyCanonicalizer.defaults(), namePolicy);
+  }
 
   /** Lifecycle service over {@link #credentials}. */
   public CredentialLifecycleService lifecycle() {

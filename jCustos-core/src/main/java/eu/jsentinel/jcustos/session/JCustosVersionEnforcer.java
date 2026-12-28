@@ -16,8 +16,10 @@
  */
 package eu.jsentinel.jcustos.session;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
 import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.audit.SessionStale;
@@ -64,7 +66,20 @@ import static java.util.Objects.requireNonNull;
 @ExperimentalJCustosApi
 public final class JCustosVersionEnforcer {
 
+  /**
+   * Key of the warning logged when {@link #enforce} is asked about a session without a tenant
+   * (SC057, CWE-613, CWE-754): the session is reported stale, never checked against
+   * {@link TenantId#DEFAULT}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String TENANT_UNRESOLVED = "session/version-tenant-unresolved";
+
   private final JCustosVersionCheck check;
+  /** SC057 (CWE-779): a caller that passes no tenant on every request must not flood the log. */
+  private final RateLimitedWarning tenantWarnings =
+      new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
   private final JCustosAuditService auditService;
   /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
   private final SafeAuditPublisher audit = new SafeAuditPublisher(JCustosVersionEnforcer.class);
@@ -102,9 +117,15 @@ public final class JCustosVersionEnforcer {
    * Runs the drift check and emits a {@link SessionStale} audit
    * event on drift.
    *
+   * <p>SC057 (CWE-613, CWE-754): a {@code null} tenant is reported as
+   * {@link EnforcementOutcome.SessionStale} and audited as {@link SessionStale}, with the
+   * warning {@value #TENANT_UNRESOLVED}. Until 00.87.00 it was checked as
+   * {@link TenantId#DEFAULT} - the version of another account, so a revocation in the subject's
+   * real tenant never ended the session. The current version of an unknown tenant cannot be
+   * read; the outcome reports the successor of the snapshot as its current version.
+   *
    * @param subjectId authenticated subject; non-null
-   * @param tenant    tenant scope; {@code null} becomes
-   *                  {@link TenantId#DEFAULT}
+   * @param tenant    tenant scope; {@code null} means the session is stale (since 00.87.00)
    * @param snapshot  session's
    *                  {@link SessionRecord#securityVersionAtLogin() captured version};
    *                  non-null
@@ -123,9 +144,18 @@ public final class JCustosVersionEnforcer {
                                     String route) {
     requireNonNull(subjectId, "subjectId must not be null");
     requireNonNull(snapshot, "snapshot must not be null");
-    TenantId effective = tenant == null ? TenantId.DEFAULT : tenant;
+    if (tenant == null) {
+      // SC057: fail closed - the version under DEFAULT belongs to another account
+      tenantWarnings.occurred(count -> HasLogger.staticLogger().warn("{}: a security-version"
+          + " check without a tenant ends the session as stale; the SubjectIdResolver must never"
+          + " return a null tenant ({} occurrence(s) so far)", TENANT_UNRESOLVED, count));
+      JCustosVersionStatus.Drifted unknown =
+          new JCustosVersionStatus.Drifted(snapshot, snapshot.next());
+      publishStale(subjectId, sessionId, route, unknown);
+      return new EnforcementOutcome.SessionStale(unknown);
+    }
     JCustosVersionStatus status =
-        check.check(new JCustosVersionKey(effective, subjectId), snapshot);
+        check.check(new JCustosVersionKey(tenant, subjectId), snapshot);
     return switch (status) {
       case JCustosVersionStatus.Current ignored -> EnforcementOutcome.CONTINUE;
       case JCustosVersionStatus.Drifted drifted -> {

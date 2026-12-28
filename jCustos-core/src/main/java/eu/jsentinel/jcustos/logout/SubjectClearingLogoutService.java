@@ -59,6 +59,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * any authenticated user can trigger a logout (CWE-779); a failing audit sink is reported through a
  * {@link SafeAuditPublisher} as {@code audit/sink-failure} (ER33, CWE-778).
  * A listener that throws may not have ended the session it was told about.
+ * {@link #failClosed()} (SC059, since 00.87.00) makes such a failure reach the caller once the
+ * logout has run, as an {@link IllegalStateException} with {@value #LISTENER_FAILED}.
  *
  * <p><strong>A failed listener is not audited as a logout (SL057, CWE-778, CWE-390).</strong>
  * Since 00.87.00 a session for which at least one listener threw is audited as
@@ -150,6 +152,8 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
 
   private final SubjectStore subjectStore;
   private final Class<U> subjectType;
+  /** SC059: whether a listener failure reaches the caller once the logout has run. */
+  private volatile boolean failClosed;
   private final SubjectSessionRegistry registry;
   private final JCustosAuditService auditService;
   private final List<LogoutListener> listeners = new CopyOnWriteArrayList<>();
@@ -212,6 +216,43 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
     this.auditService = auditService;
   }
 
+  /**
+   * Makes a listener failure reach the caller (SC059, CWE-390, CWE-778; as
+   * {@code RevokingCredentialChangeListener.Builder.failClosed()}). Meant to be called once,
+   * when the service is wired.
+   *
+   * <p>The logout itself is unchanged: every listener is notified for every session, the
+   * sessions are audited as {@link LogoutPerformed} or {@link LogoutIncomplete} and an
+   * incomplete session is remembered for the next logout. Only afterwards, when at least one
+   * listener call threw, {@code logout(...)} and {@code logoutWithOutcome(...)} throw an
+   * {@link IllegalStateException} whose message starts with {@value #LISTENER_FAILED} and
+   * names the number of failed listener calls - never a session or subject id. A failure of
+   * the subject store ({@value #SUBJECT_STORE_FAILED}) is thrown first, with this exception
+   * attached as suppressed.
+   *
+   * <p>Use it when a listener does the decisive part of the teardown - revoking tokens the
+   * application issued itself in a remote store, for instance - and the caller, an
+   * administrator ending all sessions of a compromised account, must learn that it failed.
+   * Without it, the default, listener failures never reach the caller (see the class comment).
+   *
+   * @return this service
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public SubjectClearingLogoutService<U> failClosed() {
+    this.failClosed = true;
+    return this;
+  }
+
+  /**
+   * @return {@code true} when {@link #failClosed()} was called
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean failsClosed() {
+    return failClosed;
+  }
+
   @Override
   public void logout(SubjectId subjectId, LogoutScope scope) {
     logoutWithOutcome(subjectId, scope);
@@ -260,7 +301,9 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
    * logout of the subject through this instance left incomplete. A session is audited as
    * {@link LogoutPerformed} when every listener returned normally for it, otherwise as
    * {@link LogoutIncomplete}, and is then remembered for the next such logout. Listener
-   * exceptions never reach the caller.
+   * exceptions never reach the caller, unless the service {@linkplain #failClosed() fails
+   * closed} (SC059): then an {@link IllegalStateException} is thrown after the whole logout
+   * has run.
    *
    * @param subjectId subject to log out; non-{@code null}
    * @param scope     scope of the logout; non-{@code null}
@@ -328,8 +371,19 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
         }
       }
     }
+    IllegalStateException listenerFailure = failClosed && listenerFailures > 0
+        ? new IllegalStateException(LISTENER_FAILED + ": " + listenerFailures + " LogoutListener"
+            + " call(s) threw; the sessions concerned may still be live and are audited as"
+            + " LogoutIncomplete")
+        : null;
     if (storeFailure != null) {
+      if (listenerFailure != null) {
+        storeFailure.addSuppressed(listenerFailure);
+      }
       throw storeFailure;
+    }
+    if (listenerFailure != null) {
+      throw listenerFailure;
     }
     return new LogoutOutcome(ended, failed, listenerFailures);
   }

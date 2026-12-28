@@ -148,6 +148,70 @@ class VaadinLogoutServiceTest {
   }
 
   @Test
+  @DisplayName("SC059 failClosed(): a throwing listener reaches the caller after the whole teardown of all sessions")
+  void failClosed_allSessions_throwsAfterTheTeardown() {
+    RecordingAuditSink audit = new RecordingAuditSink();
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    SubjectSessionRegistry registry = new InMemorySubjectSessionRegistry();
+    registry.register(alice, "tok-1");
+    registry.register(alice, "tok-2");
+    RecordingListener recording = new RecordingListener();
+    VaadinLogoutService<String> service = new VaadinLogoutService<>(
+        new RecordingSubjectStore(), String.class, new RecordingGateway(),
+        "/login", true, true, registry).failClosed();
+    service.addListener((subject, sessionId, scope) -> {
+      if ("tok-1".equals(sessionId)) {
+        throw new IllegalStateException("token store timeout");
+      }
+    });
+    service.addListener(recording);
+
+    assertTrue(service.failsClosed());
+    IllegalStateException failure = assertThrows(IllegalStateException.class,
+        () -> service.logout(alice, LogoutScope.AllSessionsOfSubject));
+
+    assertTrue(failure.getMessage().startsWith(
+        eu.jsentinel.jcustos.logout.SubjectClearingLogoutService.LISTENER_FAILED), failure.getMessage());
+    assertEquals(2, recording.invocations.size(), "every listener ran for every session");
+    assertTrue(registry.sessionsOf(alice).isEmpty());
+    assertEquals(1, audit.all(LogoutPerformed.class).size(),
+        "tok-2 is audited once, by the core, although the core threw: " + audit.events());
+  }
+
+  @Test
+  @DisplayName("SC059 failClosed(): a throwing listener on the current session's logout reaches the caller; the session is taken down")
+  void failClosed_currentSession_throwsAfterTheTeardown() {
+    RecordingSubjectStore store = new RecordingSubjectStore();
+    RecordingGateway gateway = new RecordingGateway();
+    VaadinLogoutService<String> service = new VaadinLogoutService<>(store, String.class, gateway,
+        "/login", true, true).failClosed();
+    service.addListener((subject, sessionId, scope) -> {
+      throw new IllegalStateException("token store timeout");
+    });
+
+    assertThrows(IllegalStateException.class,
+        () -> service.logout(alice, LogoutScope.CurrentSession));
+
+    assertEquals(String.class, store.deletedFor);
+    assertEquals("/login", gateway.redirectTarget);
+    assertEquals(1, gateway.closedVaadin);
+    assertEquals(1, gateway.invalidatedHttp);
+  }
+
+  @Test
+  @DisplayName("SC059 default: the same listener failure does not reach the caller")
+  void default_listenerFailure_doesNotThrow() {
+    VaadinLogoutService<String> service = new VaadinLogoutService<>(new RecordingSubjectStore(),
+        String.class, new RecordingGateway(), "/login", true, true);
+    service.addListener((subject, sessionId, scope) -> {
+      throw new IllegalStateException("token store timeout");
+    });
+
+    assertTrue(!service.failsClosed());
+    assertDoesNotThrow(() -> service.logout(alice, LogoutScope.CurrentSession));
+  }
+
+  @Test
   @DisplayName("SL055: logoutAllSessions(admin, beta) clears the application registry for beta only")
   void allSessions_tenantScopedRegistry() {
     TenantId acme = TenantId.of("acme");

@@ -30,6 +30,7 @@ import eu.jsentinel.jcustos.audit.SessionCreated;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.authorization.LoginSessionRotation;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinSessionSubjectStore;
@@ -94,6 +95,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -336,6 +338,50 @@ class OAuth2CallbackSessionRotationTest {
     assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isEmpty(),
         "until 00.87.00 the login stood without a snapshot and was never checked for drift");
     assertTrue(VaadinJCustosVersionContext.current(session).isEmpty());
+    assertNotEquals(VaadinSessionState.OPEN, session.getState(), "the session is ended");
+    assertTrue(audit.all(SessionInvalidated.class).stream().anyMatch(event ->
+        LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED.equals(event.reason())), audit.events().toString());
+    assertEquals(FederatedLoginAudit.REASON_SNAPSHOT_CAPTURE_FAILED, audit.single(LoginFailed.class).reason());
+    assertTrue(audit.events().stream().noneMatch(LoginSucceeded.class::isInstance));
+    assertInstanceOf(ErrorLandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0),
+        "the user lands on the error target, not in the application");
+  }
+
+  @Test
+  @DisplayName("SC057 a resolver without a tenant at the snapshot undoes the login: no snapshot under DEFAULT")
+  void nullTenant_loginIsAborted() {
+    assertBrokenTenantAbortsTheLogin(subject -> null);
+  }
+
+  @Test
+  @DisplayName("SC057 a resolver whose tenantFor throws at the snapshot undoes the login and reaches the error target")
+  void throwingTenantFor_loginIsAborted() {
+    assertBrokenTenantAbortsTheLogin(subject -> {
+      throw new IllegalStateException("tenant directory failed for " + subject);
+    });
+  }
+
+  /**
+   * SC057: the tenant goes missing while the session id rotates - after the version was read at
+   * binding, before the snapshot is recorded - so the callback reaches the snapshot path of
+   * {@link LoginSessionRotation#afterLogin} that {@code LoginView} shares.
+   */
+  private void assertBrokenTenantAbortsTheLogin(Function<String, TenantId> brokenTenant) {
+    JCustosServiceResolver.setJCustosVersionStore(new InMemoryJCustosVersionStore());
+    CallbackView.whileRotating = () -> JCustosServiceResolver.setSubjectIdResolver(
+        new SubjectIdResolver<String>() {
+          @Override public SubjectId resolve(String subject) { return SubjectId.of(subject); }
+          @Override public TenantId tenantFor(String subject) { return brokenTenant.apply(subject); }
+        });
+    String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
+
+    UI.getCurrent().navigate("sa46/callback?code=auth-code&state=" + state);
+
+    assertNotNull(CallbackView.rotatedTo, "the session id rotated");
+    assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isEmpty(),
+        "until 00.87.00 a missing tenant was filed under TenantId.DEFAULT");
+    assertTrue(VaadinJCustosVersionContext.current(session).isEmpty(),
+        "no snapshot that a bump of (DEFAULT, subject) could decide");
     assertNotEquals(VaadinSessionState.OPEN, session.getState(), "the session is ended");
     assertTrue(audit.all(SessionInvalidated.class).stream().anyMatch(event ->
         LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED.equals(event.reason())), audit.events().toString());

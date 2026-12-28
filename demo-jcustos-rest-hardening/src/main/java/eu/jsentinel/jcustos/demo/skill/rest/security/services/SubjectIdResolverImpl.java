@@ -24,6 +24,15 @@ public final class SubjectIdResolverImpl implements SubjectIdResolver<User> {
     return SubjectId.of(String.valueOf(subject.id()));
   }
 
+  /**
+   * Single-tenant answer. A multi-tenant application returns the subject's real tenant here
+   * (from the user directory or the session, after checking the membership): since 00.87.00
+   * {@code JCustosPolicies.sameTenant(..)} denies a {@code SUBJECT_TENANT_KEY} access attribute
+   * that contradicts it (SC062). Never fill that attribute from request data - subdomain,
+   * header or path name a claim, which belongs into the {@code ResourceRef} only.
+   * Never return {@code null}: since 00.87.00 a login without a tenant is refused and a
+   * session without one is treated as stale (SC057).
+   */
   @Override
   public TenantId tenantFor(User subject) {
     return TenantId.DEFAULT;

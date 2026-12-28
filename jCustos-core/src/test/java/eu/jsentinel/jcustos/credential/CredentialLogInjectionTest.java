@@ -22,6 +22,7 @@
  */
 package eu.jsentinel.jcustos.credential;
 
+import eu.jsentinel.jcustos.util.SubjectNamePolicy;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.CredentialStatusChanged;
@@ -75,7 +76,8 @@ class CredentialLogInjectionTest {
   private static final String CURRENT = "the current password";
   private static final String NEXT = "a brand new password";
 
-  private final CredentialTestKit kit = new CredentialTestKit();
+  // SC060: the default name policy refuses the line break; this test needs it in the store
+  private final CredentialTestKit kit = new CredentialTestKit(SubjectNamePolicy.permissive());
 
   private static final CredentialChangeListener FAILING_LISTENER = (username, cause, at) -> {
     throw new IllegalStateException(MESSAGE);

@@ -75,6 +75,13 @@ public interface SubjectIdResolver<U> {
    * {@code "subject tenant attribute contradicts the resolved subject tenant"}.
    * An application that lets a person act in one of several tenants answers
    * the active tenant of the session here, after checking the membership.
+   * <p>
+   * Never return {@code null} (SC057, CWE-754): the consumers treat it as a tenant that cannot
+   * be determined and refuse. Since 00.87.00 that includes the security-version drift check -
+   * with a {@code JCustosVersionStore} registered, every Vaadin login of a subject whose tenant
+   * is {@code null} is refused, and {@code JCustosVersionEnforcer} reports such a session as
+   * stale; until then the snapshot was taken under {@code DEFAULT}, the version of another
+   * account.
    *
    * @param subject typed user; never {@code null}
    * @return tenant scope, never {@code null}

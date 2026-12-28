@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.authorization;
 
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
+import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
@@ -36,6 +37,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -97,6 +100,31 @@ class LoginSessionRotationPreLoginUiTest extends BrowserlessTest {
             .filter(e -> LoginSessionRotation.REASON_PRE_LOGIN_UIS_DETACHED.equals(e.reason()))
             .count(),
         "one PreLoginUisDetached event: " + audit.events());
+  }
+
+  @Test
+  @DisplayName("SC058 the outcome of a real rotation prints the references of both ids, never the ids")
+  void outcomeOfARealRotation_printsReferencesOnly() {
+    String before = VaadinSession.getCurrent().getSession().getId();
+    SubjectStores.subjectStore().setCurrentSubject("alice", String.class);
+
+    LoginSessionRotation.Outcome outcome = LoginSessionRotation.afterLogin();
+    String after = VaadinSession.getCurrent().getSession().getId();
+
+    assertTrue(outcome.rotated());
+    assertNotEquals(before, after);
+    String text = outcome.toString();
+    // the ids of the browserless session are short numbers that also occur inside the hex
+    // digits of a reference, so the printed values are compared, not substrings of the text
+    List<String> values = Arrays.stream(text.substring(text.indexOf('[') + 1, text.lastIndexOf(']'))
+            .split(", "))
+        .map(component -> component.substring(component.indexOf('=') + 1))
+        .toList();
+    assertFalse(values.contains(before), "the retired id must not print: " + text);
+    assertFalse(values.contains(after), "the live session cookie must not print: " + text);
+    assertTrue(text.contains("previousSessionRef=" + SessionRef.of(before) + ","), text);
+    assertTrue(text.contains("currentSessionRef=" + SessionRef.of(after) + ","), text);
+    assertEquals(after, outcome.currentSessionId(), "the accessor still returns the id");
   }
 
   @Test

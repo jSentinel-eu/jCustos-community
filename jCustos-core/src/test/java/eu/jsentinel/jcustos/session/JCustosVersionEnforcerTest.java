@@ -98,15 +98,41 @@ class JCustosVersionEnforcerTest {
   }
 
   @Test
-  @DisplayName("null tenant becomes DEFAULT — no NPE; drift still detected")
-  void nullTenantBecomesDefault() {
+  @DisplayName("SC057: a null tenant is stale and audited, never checked as DEFAULT")
+  void nullTenantIsStale() {
+    // no increment: (DEFAULT, alice) stands at INITIAL, which the old fallback accepted
     InMemoryJCustosVersionStore store = new InMemoryJCustosVersionStore();
-    store.increment(ALICE_KEY); // default-tenant alice → 1
+    CollectingAuditService audit = new CollectingAuditService();
+    JCustosVersionEnforcer enforcer = new JCustosVersionEnforcer(
+        new JCustosVersionCheck(store), audit, Clock.fixed(T0, ZoneOffset.UTC));
+
+    var outcome = enforcer.enforce(ALICE, null, JCustosVersion.INITIAL, "sid", "/x");
+
+    var stale = assertInstanceOf(JCustosVersionEnforcer.EnforcementOutcome.SessionStale.class,
+        outcome);
+    assertEquals(JCustosVersion.INITIAL, stale.status().snapshot());
+    assertEquals(1, audit.published.size());
+    SessionStale event = assertInstanceOf(SessionStale.class, audit.published.get(0));
+    assertEquals("alice", event.subjectId());
+    assertEquals(SessionRef.of("sid"), event.sessionId());
+    assertEquals(JCustosVersion.INITIAL, store.current(ALICE_KEY),
+        "the store of DEFAULT is not consulted, let alone changed");
+  }
+
+  @Test
+  @DisplayName("SC057: a real tenant is still checked against its own version")
+  void realTenantStillChecked() {
+    InMemoryJCustosVersionStore store = new InMemoryJCustosVersionStore();
+    TenantId acme = TenantId.ofExternal("acme");
+    store.increment(new JCustosVersionKey(acme, ALICE));
     CollectingAuditService audit = new CollectingAuditService();
     JCustosVersionEnforcer enforcer = new JCustosVersionEnforcer(store, audit);
 
-    var outcome = enforcer.enforce(ALICE, null, JCustosVersion.INITIAL, "sid", "/x");
-    assertInstanceOf(JCustosVersionEnforcer.EnforcementOutcome.SessionStale.class, outcome);
+    assertInstanceOf(JCustosVersionEnforcer.EnforcementOutcome.SessionStale.class,
+        enforcer.enforce(ALICE, acme, JCustosVersion.INITIAL, "sid", "/x"));
+    assertSame(JCustosVersionEnforcer.EnforcementOutcome.CONTINUE,
+        enforcer.enforce(ALICE, TenantId.DEFAULT, JCustosVersion.INITIAL, "sid", "/x"),
+        "the bump in acme does not touch DEFAULT");
   }
 
   @Test

@@ -90,13 +90,12 @@ class VaadinJCustosVersionContextTest {
   }
 
   @Test
-  @DisplayName("null tenant normalises to DEFAULT")
-  void nullTenantBecomesDefault() {
+  @DisplayName("SC057: a null tenant is rejected and no snapshot is recorded")
+  void nullTenantIsRejected() {
     bindSession();
-    VaadinJCustosVersionContext.record(ALICE, null,
-        JCustosVersion.INITIAL, "sid");
-    assertEquals(TenantId.DEFAULT,
-        VaadinJCustosVersionContext.current().orElseThrow().tenant());
+    assertThrows(NullPointerException.class, () -> VaadinJCustosVersionContext.record(ALICE, null,
+        JCustosVersion.INITIAL, "sid"));
+    assertTrue(VaadinJCustosVersionContext.current().isEmpty());
   }
 
   @Test

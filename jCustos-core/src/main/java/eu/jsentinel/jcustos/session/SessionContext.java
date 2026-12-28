@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.session;
 
+import eu.jsentinel.jcustos.audit.SessionRef;
+
 import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
@@ -51,5 +53,22 @@ public record SessionContext<U>(
   public SessionContext {
     Objects.requireNonNull(createdAt, "createdAt");
     attributes = attributes == null ? Map.of() : Map.copyOf(attributes);
+  }
+
+  /**
+   * The text form without the session id, the subject and the attribute values (SC058,
+   * JS-SEC-117, R14; CWE-532): the session id may be the live session cookie, and the subject
+   * and the attributes belong to the application. It shows the {@link SessionRef} of the id,
+   * the class of the subject and the number of attributes.
+   *
+   * @return {@code SessionContext[subject=<class>, sessionRef=..., createdAt=..., ...]}
+   * @since 00.87.00
+   */
+  @Override
+  public String toString() {
+    return "SessionContext[subject=" + (subject == null ? null : subject.getClass().getName())
+        + ", sessionRef=" + SessionRef.ofNullable(sessionId) + ", createdAt=" + createdAt
+        + ", lastActivity=" + lastActivity + ", clientAddress=" + clientAddress
+        + ", attributes=" + attributes.size() + "]";
   }
 }

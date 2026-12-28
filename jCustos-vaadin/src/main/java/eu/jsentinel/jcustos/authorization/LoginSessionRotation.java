@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.authorization;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
 import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.audit.SessionRef;
@@ -32,6 +33,7 @@ import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.JCustosVersionEnforcer;
 import eu.jsentinel.jcustos.session.JCustosVersionKey;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.ObservableJCustosVersionStore;
@@ -207,6 +209,13 @@ public final class LoginSessionRotation {
   private static final SafeAuditPublisher AUDIT = new SafeAuditPublisher(LoginSessionRotation.class);
 
   /**
+   * SC057 (CWE-779): a resolver that answers no tenant for many subjects must not write one
+   * line per login; the warning carries the number of occurrences instead.
+   */
+  private static final RateLimitedWarning TENANT_WARNINGS =
+      new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
+
+  /**
    * SB91: the beginning of the WARN line logged when a snapshot is captured on a service
    * without a registered {@code JCustosVersionEnforcerListener}.
    *
@@ -243,9 +252,14 @@ public final class LoginSessionRotation {
      * Called once after the id rotated, the policy observed the login and the rotation was
      * audited. Exceptions are logged and never block the login.
      *
+     * <p>Both ids are live servlet session ids - session credentials (SC058, JS-SEC-117,
+     * CWE-532): the hook gets them to re-key its own stores (for instance
+     * {@code SessionStore.rekey}). Never log them; a log line takes
+     * {@code SessionRef.of(id)}.
+     *
      * @param previousSessionId the id before the rotation (may be {@code null} when the
-     *                          transport exposed none)
-     * @param currentSessionId  the surviving id
+     *                          transport exposed none); a credential, see above
+     * @param currentSessionId  the surviving id; the value of the session cookie, see above
      */
     void onSessionRotated(String previousSessionId, String currentSessionId);
   }
@@ -267,7 +281,8 @@ public final class LoginSessionRotation {
     /** No Vaadin session or no subject is bound: there is nothing to record. */
     NO_SUBJECT,
     /**
-     * Store and resolver are registered, but the resolver, the store or the recording failed.
+     * Store and resolver are registered, but the resolver, the store or the recording failed,
+     * or the resolver returned no tenant for the subject (SC057).
      * {@link #afterLogin(RotationHook, JCustosVersion)} has ended the session.
      */
     FAILED
@@ -282,9 +297,12 @@ public final class LoginSessionRotation {
    *                          UI of the session was removed (SB65); {@code false} when the id
    *                          did not change or a UI that existed before the login could not
    *                          be removed
-   * @param previousSessionId the id before the call; {@code null} without a session
+   * @param previousSessionId the id before the call; {@code null} without a session. A live
+   *                          servlet session id - never log it (SC058, CWE-532)
    * @param currentSessionId  the id after the call; equals {@code previousSessionId} when
-   *                          the id did not change
+   *                          the id did not change. The value of the session cookie of the
+   *                          user who just signed in - never log it (SC058, CWE-532);
+   *                          {@link #toString()} prints the {@link SessionRef} of both ids
    * @param detachedUis       the number of UIs other than the current one that were closed
    *                          and removed from the session after the id changed (SB65, since
    *                          00.84.30); {@code 0} when the id did not change
@@ -342,6 +360,25 @@ public final class LoginSessionRotation {
     @ExperimentalJCustosApi
     public boolean snapshotCaptureFailed() {
       return snapshotCapture == SnapshotCapture.FAILED;
+    }
+
+    /**
+     * The text form with the {@link SessionRef} of both ids instead of the ids (SC058,
+     * JS-SEC-117, CWE-532). Until 00.87.00 the record default printed the live session ids, and
+     * a log line such as {@code "session rotated: {}"} handed the session to every reader of
+     * the log. The accessors still return the ids.
+     *
+     * @return {@code Outcome[sessionBound=..., rotated=..., previousSessionRef=...,
+     *     currentSessionRef=..., detachedUis=..., snapshotCapture=...]}
+     * @since 00.87.00
+     */
+    @Override
+    public String toString() {
+      // JS-SEC-117 (CWE-532): the ids are live session credentials; only their references print
+      return "Outcome[sessionBound=" + sessionBound + ", rotated=" + rotated
+          + ", previousSessionRef=" + SessionRef.ofNullable(previousSessionId)
+          + ", currentSessionRef=" + SessionRef.ofNullable(currentSessionId)
+          + ", detachedUis=" + detachedUis + ", snapshotCapture=" + snapshotCapture + "]";
     }
   }
 
@@ -514,7 +551,8 @@ public final class LoginSessionRotation {
    * the registered resolver's tenant and id, never the identity-handle fallback.
    *
    * @return the reading; empty when drift detection is not configured (no store, no resolver);
-   *         {@link #VERSION_UNREADABLE} when the resolver or the store failed
+   *         {@link #VERSION_UNREADABLE} when the resolver or the store failed, or the resolver
+   *         returned no tenant (SC057)
    */
   static Result<Optional<VersionReading>, String> readVersionOf(Object subject) {
     Objects.requireNonNull(subject, "subject must not be null");
@@ -524,8 +562,13 @@ public final class LoginSessionRotation {
       if (store.isEmpty() || resolver.isEmpty()) {
         return Result.success(Optional.empty());
       }
-      JCustosVersionKey key = new JCustosVersionKey(resolver.get().tenantFor(subject),
-          resolver.get().resolve(subject));
+      TenantId tenant = resolver.get().tenantFor(subject);
+      if (tenant == null) {
+        // SC057: never the version of (DEFAULT, subject) - that is another account's
+        warnTenantUnresolved();
+        return Result.failure(VERSION_UNREADABLE);
+      }
+      JCustosVersionKey key = new JCustosVersionKey(tenant, resolver.get().resolve(subject));
       JCustosVersion version = store.get().current(key);
       return Result.success(Optional.of(new VersionReading(key, version)));
     } catch (RuntimeException readFailure) {
@@ -876,6 +919,10 @@ public final class LoginSessionRotation {
    * {@code JCustosVersionEnforcerListener} ({@link VersionEnforcement}) is reported with a
    * WARN line once per service: the snapshot would never be compared (SB91). The login goes
    * on, and the snapshot is captured all the same.
+   * A resolver whose {@code tenantFor} returns {@code null} is reported as
+   * {@link SnapshotCapture#FAILED} as well, with the rate-limited warning
+   * {@value JCustosVersionEnforcer#TENANT_UNRESOLVED} (SC057, since 00.87.00); until then the
+   * snapshot was recorded under {@link TenantId#DEFAULT}, the version of another account.
    * An exception thrown by the resolver, the store, or
    * {@link VaadinJCustosVersionContext#record} is logged with its class - never its message,
    * which may name the account (SL210) - and reported as {@link SnapshotCapture#FAILED}; since
@@ -924,6 +971,13 @@ public final class LoginSessionRotation {
       SubjectIdResolver<Object> resolver = resolverOpt.get();
       SubjectId subjectId = resolver.resolve(subject);
       TenantId tenant = resolver.tenantFor(subject);
+      if (tenant == null) {
+        // SC057 (CWE-613, CWE-754): a snapshot under DEFAULT would follow the security version
+        // of another account, and no snapshot at all would leave the session unchecked - the
+        // login fails closed, as for a resolver that throws (SL212)
+        warnTenantUnresolved();
+        return SnapshotCapture.FAILED;
+      }
       JCustosVersion snapshot = expected != null
           ? expected
           : storeOpt.get().current(new JCustosVersionKey(tenant, subjectId));
@@ -940,6 +994,14 @@ public final class LoginSessionRotation {
           captureFailure.getClass().getName());
       return SnapshotCapture.FAILED;
     }
+  }
+
+  /** SC057: rate-limited, without the subject id - it is personal data. */
+  private static void warnTenantUnresolved() {
+    TENANT_WARNINGS.occurred(count -> HasLogger.staticLogger().warn("{}: the SubjectIdResolver"
+        + " returned no tenant for the subject of a login, so its security version cannot be"
+        + " read; the login is refused ({} occurrence(s) so far). A multi-tenant resolver must"
+        + " never return null from tenantFor", JCustosVersionEnforcer.TENANT_UNRESOLVED, count));
   }
 
   /**

@@ -124,6 +124,24 @@ class InMemoryLoginAttemptPolicyTest {
   // ── Throttling ───────────────────────────────────────────────
 
   @Test
+  @DisplayName("SC060: invisible characters in the user name do not open fresh failure counters")
+  void invisibleCharactersShareTheCounter() {
+    Instant t0 = Instant.parse("2026-12-28T10:00:00Z");
+    InMemoryLoginAttemptPolicy policy = policyAt(t0, new RecordingAudit());
+    String[] spellings = {"ali\u200Bce", "al\u2060ice", "\uFEFFalice", "a\u00ADlice"};
+
+    for (int i = 0; i < FAST_CONFIG.failureThreshold(); i++) {
+      // a fresh client address each time: only the user counter can lock
+      policy.recordFailure(ctx(spellings[i % spellings.length], "198.51.100." + i, t0.plusSeconds(i)));
+    }
+
+    LoginAttemptDecision decision = policy.beforeAttempt(
+        ctx("alice", "198.51.100.200", t0.plusSeconds(FAST_CONFIG.failureThreshold())));
+    assertInstanceOf(LoginAttemptDecision.LockedOut.class, decision,
+        "the failures against the invisible variants count for alice");
+  }
+
+  @Test
   @DisplayName("After threshold-many failures the next beforeAttempt is blocked")
   void blockedAfterThreshold() {
     Instant t0 = Instant.parse("2026-05-08T10:00:00Z");

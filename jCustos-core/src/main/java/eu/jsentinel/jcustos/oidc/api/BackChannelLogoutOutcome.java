@@ -16,10 +16,12 @@
  */
 package eu.jsentinel.jcustos.oidc.api;
 
+import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * The result of receiving a Back-Channel Logout request (V00.79), sealed. Maps directly
@@ -32,9 +34,31 @@ import java.util.Set;
 @ExperimentalJCustosApi
 public sealed interface BackChannelLogoutOutcome {
 
+  /**
+   * The request was accepted.
+   *
+   * @param terminatedSessionIds the session ids of the {@code SessionRegistry} that were ended;
+   *                             as registered, which may be the live session ids - never log
+   *                             them, {@link #toString()} prints their references only
+   */
   record Accepted(Set<String> terminatedSessionIds) implements BackChannelLogoutOutcome {
     public Accepted {
       terminatedSessionIds = Set.copyOf(Objects.requireNonNull(terminatedSessionIds, "terminatedSessionIds"));
+    }
+
+    /**
+     * The text form with the {@link SessionRef} of every id (SC058, JS-SEC-117, CWE-532); an id
+     * the registry already held as a reference prints unchanged, {@code SessionRef.of} is
+     * idempotent.
+     *
+     * @return {@code Accepted[terminatedSessionRefs=[sref-...]]}, sorted
+     * @since 00.87.00
+     */
+    @Override
+    public String toString() {
+      Set<String> refs = new TreeSet<>();
+      terminatedSessionIds.forEach(id -> refs.add(SessionRef.of(id)));
+      return "Accepted[terminatedSessionRefs=" + refs + "]";
     }
   }
 

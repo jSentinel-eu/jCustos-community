@@ -22,7 +22,10 @@
  */
 package eu.jsentinel.jcustos.credential.store;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
+import eu.jsentinel.jcustos.util.SubjectNamePolicy;
+import eu.jsentinel.jcustos.util.SubjectNameRejection;
 
 import java.time.Instant;
 import java.util.Objects;
@@ -58,25 +61,49 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@link CredentialRecord#withHash}; {@link #updateStatusIfUnchanged} and
  * {@link #replaceSecretIfUnchanged} compare the whole record - and says so in
  * {@link #recordsSecretRotation()}.</p>
+ *
+ * <p>SC060 (CWE-1007, CWE-176): {@link #register} checks the name against a
+ * {@link SubjectNamePolicy} - by default {@link SubjectNamePolicy#defaults()}, which refuses
+ * invisible and control characters and names that mix scripts, such as {@code alice} with a
+ * Cyrillic {@code a}. A name the canonicaliser would fold onto an existing one is refused as
+ * before, as a duplicate. Lookups never apply the policy. Pass
+ * {@link SubjectNamePolicy#permissive()} to {@link #InMemoryCredentialStore(SubjectKeyCanonicalizer,
+ * SubjectNamePolicy)} to register every name.</p>
  */
 public final class InMemoryCredentialStore implements CredentialStore {
 
   private final ConcurrentHashMap<String, CredentialRecord> records =
       new ConcurrentHashMap<>();
   private final SubjectKeyCanonicalizer canonicalizer;
+  private final SubjectNamePolicy namePolicy;
 
-  /** Uses {@link SubjectKeyCanonicalizer#defaults()}. */
+  /** Uses {@link SubjectKeyCanonicalizer#defaults()} and {@link SubjectNamePolicy#defaults()}. */
   public InMemoryCredentialStore() {
     this(SubjectKeyCanonicalizer.defaults());
   }
 
   /**
+   * Uses {@link SubjectNamePolicy#defaults()} for new registrations (SC060, since 00.87.00).
+   *
    * @param canonicalizer decides which spellings of a user name are the same
    *                      account; use the instance the login policy uses
    * @since 00.84.00
    */
   public InMemoryCredentialStore(SubjectKeyCanonicalizer canonicalizer) {
+    this(canonicalizer, SubjectNamePolicy.defaults());
+  }
+
+  /**
+   * @param canonicalizer decides which spellings of a user name are the same
+   *                      account; use the instance the login policy uses
+   * @param namePolicy    decides which names {@link #register} accepts;
+   *                      {@link SubjectNamePolicy#permissive()} accepts every name
+   * @since 00.87.00
+   */
+  public InMemoryCredentialStore(SubjectKeyCanonicalizer canonicalizer,
+                                 SubjectNamePolicy namePolicy) {
     this.canonicalizer = Objects.requireNonNull(canonicalizer, "canonicalizer");
+    this.namePolicy = Objects.requireNonNull(namePolicy, "namePolicy");
   }
 
   private String key(String username) {
@@ -88,9 +115,17 @@ public final class InMemoryCredentialStore implements CredentialStore {
    * already exists - including a name that differs only in a spelling the
    * canonicaliser folds (JS-SEC-123); the test fixtures expect callers to
    * be explicit.
+   *
+   * @throws IllegalArgumentException when the {@link SubjectNamePolicy} refuses the name
+   *     (SC060); the message carries the {@link SubjectNameRejection#code() code}, not the name
    */
   public CredentialRecord register(CredentialRecord record) {
     Objects.requireNonNull(record, "record");
+    Result<String, SubjectNameRejection> admitted = namePolicy.check(record.username());
+    if (admitted.isFailure()) {
+      throw new IllegalArgumentException("user name refused: "
+          + admitted.fold(name -> "", SubjectNameRejection::code));
+    }
     CredentialRecord prior = records.putIfAbsent(key(record.username()), record);
     if (prior != null) {
       throw new IllegalStateException(

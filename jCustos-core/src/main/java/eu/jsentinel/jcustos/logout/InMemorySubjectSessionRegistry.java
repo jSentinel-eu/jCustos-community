@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.logout;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.RateLimitedWarning;
+import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -102,6 +103,12 @@ public final class InMemorySubjectSessionRegistry implements SubjectSessionRegis
 
   /** One registration, for the registry-wide age order. */
   private record Registration(Principal principal, String sessionId) {
+    /** SC058 (JS-SEC-117, CWE-532): the session id may be a live one; only its reference. */
+    @Override
+    public String toString() {
+      return "Registration[principal=" + principal + ", sessionRef="
+          + SessionRef.ofNullable(sessionId) + "]";
+    }
   }
 
   private final TenantId boundTenant;

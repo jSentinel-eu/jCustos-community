@@ -248,6 +248,28 @@ class VaadinJCustosVersionChangeBridgePipelineTest {
   }
 
   @Test
+  @DisplayName("SC057 no snapshot and a resolver without a tenant: a change under DEFAULT is not this session's")
+  void noSnapshot_nullTenant_defaultChangeDoesNotReachTheSession() {
+    JCustosServiceResolver.setSubjectIdResolver(new SubjectIdResolver<String>() {
+      @Override public SubjectId resolve(String s) { return new SubjectId(s); }
+      @Override public TenantId tenantFor(String s) { return null; }
+    });
+    StubAuthorizationService.put("alice", Set.of(ADMIN), Set.of());
+    BridgeWorkView view = pipeline.navigate(BridgeWorkView.class);
+    assertTrue(view.delete.isEnabled(), "precondition: alice holds the role");
+    StubAuthorizationService.put("alice", Set.of(), Set.of());
+    pipeline.releaseLock();
+
+    // the DEFAULT account "alice" is another account than the one whose tenant is unknown
+    versionStore.increment(ALICE_KEY);
+
+    pipeline.reacquireLock();
+    assertTrue(view.delete.isEnabled(),
+        "until 00.87.00 the session was keyed (DEFAULT, alice) and refreshed by this change");
+    assertTrue(audit.all(SessionStale.class).isEmpty());
+  }
+
+  @Test
   @DisplayName("SL212 a session without a snapshot while a version store is registered: a change of its subject ends it")
   void noSnapshot_withRegisteredStore_changeEndsTheSession() {
     JCustosServiceResolver.setSubjectIdResolver((SubjectIdResolver<String>) SubjectId::new);

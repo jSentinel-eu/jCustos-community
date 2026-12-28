@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.session.vaadin;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.JCustosVersion;
@@ -59,8 +60,9 @@ public final class VaadinJCustosVersionContext {
    *
    * @param session   target session; non-null
    * @param subjectId authenticated subject; non-null
-   * @param tenant    tenant scope; {@code null} becomes
-   *                  {@link TenantId#DEFAULT}
+   * @param tenant    tenant scope; non-null. Until 00.87.00 {@code null} became
+   *                  {@link TenantId#DEFAULT}, which bound the session to the security
+   *                  version of another account (SC057, CWE-613)
    * @param snapshot  security version captured at login time;
    *                  non-null
    * @param sessionId non-secret session label for the {@code SessionStale}
@@ -76,11 +78,9 @@ public final class VaadinJCustosVersionContext {
                             String sessionId) {
     requireNonNull(session, "session must not be null");
     requireNonNull(subjectId, "subjectId must not be null");
+    requireNonNull(tenant, "tenant must not be null");
     requireNonNull(snapshot, "snapshot must not be null");
-    session.setAttribute(Snapshot.class,
-        new Snapshot(subjectId,
-            tenant == null ? TenantId.DEFAULT : tenant,
-            snapshot, sessionId));
+    session.setAttribute(Snapshot.class, new Snapshot(subjectId, tenant, snapshot, sessionId));
   }
 
   /**
@@ -88,8 +88,7 @@ public final class VaadinJCustosVersionContext {
    * No-op when no session is bound.
    *
    * @param subjectId authenticated subject; non-null
-   * @param tenant    tenant scope; {@code null} becomes
-   *                  {@link TenantId#DEFAULT}
+   * @param tenant    tenant scope; non-null (SC057, since 00.87.00)
    * @param snapshot  security version captured at login time;
    *                  non-null
    * @param sessionId opaque session identifier; may be {@code null}
@@ -165,6 +164,20 @@ public final class VaadinJCustosVersionContext {
       requireNonNull(subjectId, "subjectId must not be null");
       requireNonNull(tenant, "tenant must not be null");
       requireNonNull(snapshot, "snapshot must not be null");
+    }
+
+    /**
+     * The text form with the {@link SessionRef} of the session id (SC058, JS-SEC-117,
+     * CWE-532): the library records a reference already, an application that records the raw
+     * id is protected as well - {@code SessionRef.of} is idempotent.
+     *
+     * @return {@code Snapshot[subjectId=..., tenant=..., snapshot=..., sessionRef=...]}
+     * @since 00.87.00
+     */
+    @Override
+    public String toString() {
+      return "Snapshot[subjectId=" + subjectId + ", tenant=" + tenant + ", snapshot=" + snapshot
+          + ", sessionRef=" + SessionRef.ofNullable(sessionId) + "]";
     }
   }
 }

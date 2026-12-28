@@ -848,6 +848,54 @@ deploy.
 
 SC053 describes the same gap as SL014: the attempt operations of `LoginAttemptStore` are abstract since this release, the former defaults are `LegacyLoginAttemptStore`, and `bruteforce/store-not-atomic` reports such a store (see the SL014 entry). No further change.
 
+### A security-version snapshot without a tenant is refused, not filed under the default tenant (SC057, CWE-613, CWE-754, decision SC057-D1)
+
+| Area | Change |
+|---|---|
+| Cause | `JCustosVersionKey` and `VaadinJCustosVersionContext.record(...)` turned a missing tenant into `TenantId.DEFAULT`. A `SubjectIdResolver` whose `tenantFor` answered `null` for an account of another tenant thus had its sessions checked against the counter of the default tenant: a password change or a revocation that raised the counter of the real tenant never ended them, while a change in the default tenant ended sessions it did not concern. |
+| `JCustosVersionKey`, `VaadinJCustosVersionContext.record(...)` | Refuse a `null` tenant with a `NullPointerException` (`tenant must not be null`). |
+| `JCustosVersionEnforcer` | A snapshot without a tenant is treated as stale: `SessionStale` with drift to the next version is published, and a rate-limited WARN line with the new code `JCustosVersionEnforcer.TENANT_UNRESOLVED` (`session/version-tenant-unresolved`, experimental) is written without subject id. |
+| `LoginSessionRotation` | When `tenantFor` answers `null`, `afterLogin` refuses the login with `SnapshotCapture.FAILED` (the reason of SL212) and the same WARN line; `readVersionOf` answers `VERSION_UNREADABLE`. `LoginView`, the OAuth2 callback, the second-factor login and the WebAuthn login share this path. |
+| `VaadinJCustosVersionChangeBridge` | A session whose subject has no tenant has no key: a version change of the default tenant no longer reaches it. |
+| Docs | Javadoc of `SubjectIdResolver.tenantFor` ("never return null"), `JCustosVersionKey`, `JCustosVersionEnforcer`, `VaadinJCustosVersionContext`, `LoginSessionRotation`; the `SubjectIdResolverImpl` templates of the hardening skills and the three hardening demos rendered from them (which also gain the SC062 comment the templates already had, so `HardeningSkillTemplateParityTest` passes again); `docs/skills/claude/jcustos-vaadin-oidc/SKILL.md`; `FEATURES.md`. |
+| Tests | `JCustosVersionEnforcerTest` (`nullTenantIsStale`, `realTenantStillChecked`), `InMemoryJCustosVersionStoreTest` and `VaadinJCustosVersionContextTest` (`nullTenantIsRejected`, replacing `nullTenantBecomesDefault`), `LoginViewJCustosVersionCaptureTest` (`nullTenant_refusesTheLogin`, `throwingTenantFor_refusesTheLogin`), the shared path pinned for every other caller of `afterLogin` - `SecondFactorLoginVersionBindingBrowserlessTest` (`nullTenant_refusesTheLogin`, `throwingTenantFor_refusesTheLogin`), `OAuth2CallbackSessionRotationTest` (`nullTenant_loginIsAborted`, `throwingTenantFor_loginIsAborted`) and `SecurityKeyLoginSupportBrowserlessTest` (`nullTenant_endsTheSession`, `throwingTenantFor_endsTheSession`), each with a tenant that goes missing or fails during the rotation - `VaadinJCustosVersionChangeBridgePipelineTest` (`noSnapshot_nullTenant_defaultChangeDoesNotReachTheSession`). Without the change each of the `nullTenant` cases fails. The REST counterpart (`RestJCustosVersionContext` still maps a `null` tenant onto `TenantId.DEFAULT`) is recorded as a follow-up (`c8a780b9`). |
+
+### Live session ids no longer appear in the text form of records (SC058, CWE-532, decision SC058-D1; addition to JS-SEC-127 and SL056)
+
+| Area | Change |
+|---|---|
+| Cause | `LoginSessionRotation.Outcome` (`previousSessionId`, `currentSessionId`), `VaadinJCustosVersionContext.Snapshot`, `BackChannelLogoutOutcome.Accepted` (`terminatedSessionIds`), `SessionContext`, `LoginAttemptContext`, `LogoutOutcome` and two private records printed the raw HTTP or framework session id through the generated record `toString()`. A debug line, an assertion message or an exception carrying one of them put a live session credential into the log. `SecretBearingRecordToStringGuardTest` did not know these component names. |
+| Records | Written `toString()` that prints `SessionRef.of(...)` references (`sref-` and 16 hex digits; idempotent, so an id that already is a reference prints unchanged) instead of the ids: `LoginSessionRotation.Outcome`, `VaadinJCustosVersionContext.Snapshot`, `SessionLifetimeListener.Ending` (private), `BackChannelLogoutOutcome.Accepted`, `SessionContext` (also only the class of the subject and the number of attributes), `LoginAttemptContext`, `LogoutOutcome`, `InMemorySubjectSessionRegistry.Registration` (private). Accessors and `equals`/`hashCode` are unchanged. `SessionId` already masked itself (SL056). |
+| Guard | `previoussessionid`, `currentsessionid` and `terminatedsessionids` are secret names in all 29 library copies of `SecretBearingRecordToStringGuardTest`; `sessionid` counts as secret in the packages `session`, `bruteforce` and `logout` of jCustos-core and `session` of jCustos-vaadin (package-bound, because audit events carry a `SessionRef` under that name). The self-checks name the new records. The package lists of the other copies follow decision T4-D2. |
+| Docs | Javadoc of `LoginSessionRotation.RotationHook` and `Outcome` (the accessors and the hook arguments are live credentials); `docs/dx/5-minute-setup-oidc.md`; `docs/skills/claude/jcustos-vaadin-oidc/SKILL.md`; `FEATURES.md`. |
+| Tests | `SessionIdTextFormTest` (4, new, core), `LoginSessionRotationOutcomeToStringTest` (3, new, vaadin), `LoginSessionRotationPreLoginUiTest` (`outcomeOfARealRotation_printsReferencesOnly`, which compares the printed values, because the short ids of a browserless session also occur inside the hex digits of a reference), and the two guard tests. Without the change the new tests and the guards fail. |
+
+### A failing logout listener can reach the caller, and two silent teardown steps are logged (SC059, CWE-390, CWE-778, decision SC059-D1; completes SL057 and ER33)
+
+| Area | Change |
+|---|---|
+| Already fixed | SL057 (`LogoutIncomplete`, the retry of an incomplete session, `logoutWithOutcome`) and ER33 (WARN `logout/listener-failed`) cover steps 1 to 3 of the finding. |
+| `SubjectClearingLogoutService` | New opt-in `failClosed()` / `failsClosed()` (experimental): after the whole logout - every listener for every session, the audit, the retry memory - a listener failure is thrown as `IllegalStateException` starting with `logout/listener-failed` and naming the number of failed calls only. A subject-store failure is thrown first, with the listener failure attached as suppressed. The default stays non-blocking. |
+| `VaadinLogoutService` | `failClosed()` / `failsClosed()` pass the choice to the core service; the teardown is unchanged and the exception follows it. The sessions the core already audited are no longer audited a second time when the core throws. The steps `token-credential` and `session-policy` no longer swallow a failure silently: WARN `logout/teardown-step-failed` with the step name and the exception class. |
+| Docs | Javadoc of both services; `FEATURES.md` (`LogoutListener`, `VaadinLogoutService`). |
+| Tests | `SubjectClearingLogoutFailClosedTest` (3, new, core): with a token store that is down for one session, `failClosed()` throws after both sessions were notified and audited, the message carries no id, the next logout reaches the incomplete session; the default does not throw. `VaadinLogoutServiceTest` (+3): the exception after the teardown of all sessions (one `LogoutPerformed`, not two) and of the current session; the default does not throw. Without the change the fail-closed cases fail. |
+
+### Invisible characters no longer create a second account, and look-alike names are refused on registration (SC060, CWE-176, CWE-1007, decision SC060-D1)
+
+| Area | Change |
+|---|---|
+| Cause | `SubjectKeyCanonicalizer.defaults()` kept zero-width and other format characters inside a name: `ali` + U+200B + `ce` was an account key of its own that every list showed as `alice`, with its own throttle counter. A name with a Cyrillic `a` was a second key as well, and nothing refused it at registration. The Javadoc claimed that visually identical names share one key. |
+| `SubjectKeyCanonicalizer.defaults()` | Removes every Default_Ignorable_Code_Point (U+00AD, U+034F, U+061C, U+115F-1160, U+17B4-17B5, U+180B-180F, U+200B-200F, U+202A-202E, U+2060-206F, U+3164, U+FE00-FE0F, U+FEFF, U+FFA0, U+FFF0-FFF8, U+1BCA0-1BCA3, U+1D173-1D17A, U+E0000-E0FFF) and every other `Cf` character, anywhere in the name, before and after NFKC; the key stays an NFKC fixpoint. Look-alike letters of other scripts are deliberately not folded; the Javadoc says so. `exact()` is unchanged. |
+| `SubjectNamePolicy`, `SubjectNameRejection` (new, experimental, `util`) | Check a name that is to be registered: `EMPTY` (empty once canonicalised), `INVALID_CHARACTER` (Cc, Cf, Co, Cn, unpaired surrogates, and every invisible character the canonicaliser removes - one shared predicate, so the variation selectors, U+034F and the Hangul fillers of the categories `Mn` and `Lo` are refused as well and never enter a stored spelling, whichever canonicaliser the store uses), `MIXED_SCRIPTS` (beyond UTS #39 "Highly Restrictive": one script, or Latin with Han and Hiragana/Katakana, Bopomofo or Hangul). Result-based; `permissive()` is the named opt-out. Single-script look-alikes need `confusables.txt` and are not detected. |
+| `InMemoryCredentialStore` | `register` applies `SubjectNamePolicy.defaults()` and refuses with an `IllegalArgumentException` carrying the code, not the name; the new constructor `(canonicalizer, namePolicy)` takes another policy. Lookups never apply it. |
+| `DefaultIgnorables` (new, package-private, `util`) | The one predicate for the invisible characters: the canonicaliser removes what it names, the name policy refuses it. |
+| Docs | Javadoc of `SubjectKeyCanonicalizer`, `SubjectNamePolicy`, `InMemoryCredentialStore`; `FEATURES.md`. |
+| Tests | `SubjectKeyCanonicalizerTest` (+4: 29 invisible characters inside and around the name, fixpoint around combining marks, Cyrillic `a` stays apart, the store finds `alice` under the invisible variant and refuses it as duplicate), `SubjectNamePolicyTest` (8, new, every non-ASCII character written as a Unicode escape; `refusesInvalidCharacters` covers U+FE0F, U+034F, U+3164, U+115F, U+FFA0, U+E0100, U+17B4 and U+180B in Latin and Hangul names, `refusesWhatTheCanonicalizerRemoves` walks every code point that `defaults()` removes from inside `alice`, `exactStoreRefusesInvisibleVariants` keeps the invisible variants out of a store keyed with `exact()`), `InMemoryLoginAttemptPolicyTest` (`invisibleCharactersShareTheCounter`: failures under four invisible variants from four addresses lock `alice`). `CredentialLogInjectionTest` registers its line-break name through `CredentialTestKit(SubjectNamePolicy.permissive())`. Without the change the canonicaliser, policy and throttle cases fail; without the shared predicate three of the policy cases fail. |
+
+### Session durations beyond the `Instant` range (SC061) - already fixed by SL058
+
+SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond` in `SweepingSessionStore` and `TimeoutSessionPolicy`, the DX bootstrap refuses durations beyond the `Instant` range, and `SessionEvictionOrder.isRetired` compares without overflow (see the SL058 entry; `RestSweepingStoreRevocationHttpTest`, `SessionBootstrapTest`, `SessionDurationOverflowTest`). No further change.
+
 ### The subject-tenant attribute can no longer override the resolver's tenant (SC062, CWE-639, CWE-863)
 
 | Area | Change |
@@ -2850,6 +2898,10 @@ maintainer's confirmation:
 | SC055-D1 (`d0382cf4`) | How are refresh-token and remember-me stores without atomic operations made visible? | (a) The operations are abstract; the former defaults are `LegacyRefreshTokenStore` / `LegacyRememberMeTokenStore`, reported once per store class and in the bootstrap (recommended, proposed) |
 | SC055-D2 (`ad158d3f`) | Which severity has `dx/refresh-tokens-store-not-atomic`? | (a) Gate class UNSAFE: a WARNING, an ERROR in STRICT, as SL014-D1 (recommended, proposed) |
 | SC056-D1 (`7284a02f`) | Is a TOTP record that names another account only logged, or audited as well? | (a) A WARN line with `totp/credential-identity-mismatch` only, no new audit event (recommended, proposed) |
+| SC057-D1 (`70e64725`) | Is a missing tenant of a security-version snapshot mapped onto the default tenant or refused? | (b) Refused: NPE in the key, stale session in the enforcer, refused login (recommended, proposed) |
+| SC058-D1 (`dfa9c164`) | Is the toString guard extended now with package-bound session-id names, or with T4-D2? | (a) Now, in all copies for the new names and package-bound in core and vaadin (recommended, proposed) |
+| SC059-D1 (`fbee869f`) | Does a failing `LogoutListener` reach the caller by default? | (a) Non-blocking by default, opt-in `failClosed()` (recommended, proposed) |
+| SC060-D1 (`bcf8ee41`) | Does `InMemoryCredentialStore` apply the name policy by default? | (a) Yes, with `SubjectNamePolicy.permissive()` as opt-out (recommended, proposed) |
 
 ## Upgrading
 
@@ -4734,6 +4786,34 @@ deploying, check:
   any other record as `Unavailable` and logs `totp/credential-identity-mismatch`. Treat the code
   as an alarm. A contract test class can implement `plantForeignValue(...)` to have
   `foreignValueUnderAnotherKeyIsNotReturned` run against its store.
+- **A tenant is required for the security-version snapshot (SC057), behaviour change.**
+  `JCustosVersionKey` and `VaadinJCustosVersionContext.record(...)` throw a
+  `NullPointerException` for a `null` tenant instead of using `TenantId.DEFAULT`;
+  `JCustosVersionEnforcer` treats a snapshot without a tenant as stale, and
+  `LoginSessionRotation.afterLogin` refuses the login when `SubjectIdResolver.tenantFor` answers
+  `null` (`session/version-tenant-unresolved` in the log). Make `tenantFor` answer
+  `TenantId.DEFAULT` in a single-tenant application and the real tenant otherwise; never `null`.
+- **Text form of records with session ids (SC058), behaviour change.** `toString()` of
+  `LoginSessionRotation.Outcome`, `VaadinJCustosVersionContext.Snapshot`,
+  `BackChannelLogoutOutcome.Accepted`, `SessionContext`, `LoginAttemptContext` and
+  `LogoutOutcome` prints `SessionRef` references instead of the ids. Code that parsed the text
+  form uses the accessors instead - and keeps their values out of logs. A record of one's own in
+  the guarded packages with a `sessionId` component needs a written `toString()`.
+- **Fail-closed logout (SC059), opt-in.** Nothing changes by default. A caller that must learn
+  of a failing `LogoutListener` - an administrator ending all sessions of a compromised account -
+  calls `failClosed()` on `SubjectClearingLogoutService` or `VaadinLogoutService` once, when
+  wiring, and handles the `IllegalStateException` that follows the complete logout.
+- **User-name keys and registration (SC060), behaviour change.** `SubjectKeyCanonicalizer.defaults()`
+  removes invisible characters, so a name that differs from another only by such a character
+  now maps onto the same key: persisted keys that contain one (throttle state, stored credential
+  maps keyed by the canonical name) are no longer found under their old key - an account
+  registered with such a character signs in under the visible spelling. Check existing names for
+  `Cf` and default-ignorable characters before upgrading. `InMemoryCredentialStore.register`
+  refuses names with control, format, private-use, unassigned or other invisible characters
+  (every one `defaults()` removes, also variation selectors and Hangul fillers) and mixed-script
+  names (`subject-name/...` in the `IllegalArgumentException`); pass
+  `SubjectNamePolicy.permissive()` to the new constructor to keep registering them, and apply
+  `SubjectNamePolicy.defaults()` in a credential store of one's own.
 - **`sameTenant(..)`: the subject-tenant attribute must agree with the resolver (SC062),
   behaviour change.** When your `SubjectIdResolver.tenantFor(..)` answers a real tenant, an
   access attribute `subjectTenantId` that names another tenant is now denied with

@@ -31,21 +31,29 @@ import static java.util.Objects.requireNonNull;
  * the subject's sessions in another tenant, which is what the planned
  * {@code JCustosVersionCheck} interceptor relies on.
  *
- * @param tenant    tenant scope; {@code null} becomes {@link TenantId#DEFAULT}
+ * <p><strong>The tenant is required (SC057, since 00.87.00; CWE-613, CWE-754).</strong> Until
+ * 00.87.00 a {@code null} tenant became {@link TenantId#DEFAULT}. A
+ * {@code SubjectIdResolver} that could not determine the tenant of a subject in a multi-tenant
+ * installation thereby bound the session to the security version of {@code (DEFAULT, subject)},
+ * another account: a password change or a revoked role in the subject's real tenant never ended
+ * the session. Pass {@link TenantId#DEFAULT} explicitly where it is meant.
+ *
+ * @param tenant    tenant scope; non-null (since 00.87.00)
  * @param subjectId subject identifier; non-null
  */
 @ExperimentalJCustosApi
 public record JCustosVersionKey(TenantId tenant, SubjectId subjectId) {
 
   /**
-   * Validates the record components and normalises a {@code null}
-   * tenant to {@link TenantId#DEFAULT}.
+   * Validates the record components.
    *
-   * @param tenant    tenant scope; {@code null} becomes DEFAULT
+   * @param tenant    tenant scope; non-null
    * @param subjectId non-null subject id
+   * @throws NullPointerException when {@code tenant} or {@code subjectId} is {@code null}
    */
   public JCustosVersionKey {
-    tenant = tenant == null ? TenantId.DEFAULT : tenant;
+    // SC057 (decision SC057-D1): an unresolved tenant is no licence to use DEFAULT's version
+    requireNonNull(tenant, "tenant must not be null");
     requireNonNull(subjectId, "subjectId must not be null");
   }
 }

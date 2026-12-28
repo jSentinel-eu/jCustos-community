@@ -205,6 +205,81 @@ class LoginViewJCustosVersionCaptureTest {
   }
 
   @Test
+  @DisplayName("SC057 a resolver without a tenant refuses the login: no snapshot under DEFAULT")
+  void nullTenant_refusesTheLogin() throws Exception {
+    RecordingAuditSink audit = new RecordingAuditSink();
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    InMemoryVaadinSession session = bindSession();
+    InMemorySubjectStore subjectStore = new InMemorySubjectStore();
+    SubjectStores.setSubjectStore(subjectStore);
+    InMemoryJCustosVersionStore versionStore = new InMemoryJCustosVersionStore();
+    JCustosServiceResolver.setJCustosVersionStore(versionStore);
+    // the claim with the tenant is missing: the resolver breaks its "never null" contract
+    JCustosServiceResolver.setSubjectIdResolver(new SubjectIdResolver<String>() {
+      @Override public SubjectId resolve(String s) { return new SubjectId(s); }
+      @Override public TenantId tenantFor(String s) { return null; }
+    });
+
+    TestLoginView view = new TestLoginView();
+    view.acceptCredentials = true;
+    view.bindOnCheck = subjectStore;
+
+    String log = capturedLog(() -> invokeValidate(view));
+    VaadinSession.setCurrent(session);
+
+    // until 00.87.00 the snapshot (alice, DEFAULT, 0) was recorded and the login stood
+    assertFalse(view.navigatedToApp, "the application must not be reached");
+    assertEquals(1, view.failedReactions);
+    assertTrue(subjectStore.currentSubject(String.class).isEmpty(), "the login is undone");
+    assertTrue(VaadinJCustosVersionContext.current(session).isEmpty(),
+        "no snapshot that a bump of (DEFAULT, alice) could decide");
+    assertEquals(LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED,
+        audit.single(SessionInvalidated.class).reason());
+    assertTrue(log.contains(JCustosVersionEnforcer.TENANT_UNRESOLVED), log);
+    assertFalse(log.contains("subject=" + ALICE), "no subject id in the warning: " + log);
+
+    // a bump of the unrelated DEFAULT account changes nothing for anybody
+    versionStore.increment(new JCustosVersionKey(TenantId.DEFAULT, new SubjectId(ALICE)));
+    assertTrue(VaadinJCustosVersionContext.current(session).isEmpty());
+    assertTrue(subjectStore.currentSubject(String.class).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SC057 a resolver whose tenantFor throws refuses the login: no snapshot under DEFAULT")
+  void throwingTenantFor_refusesTheLogin() throws Exception {
+    RecordingAuditSink audit = new RecordingAuditSink();
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    InMemoryVaadinSession session = bindSession();
+    InMemorySubjectStore subjectStore = new InMemorySubjectStore();
+    SubjectStores.setSubjectStore(subjectStore);
+    JCustosServiceResolver.setJCustosVersionStore(new InMemoryJCustosVersionStore());
+    // the subject resolves, only the tenant directory behind tenantFor is down
+    JCustosServiceResolver.setSubjectIdResolver(new SubjectIdResolver<String>() {
+      @Override public SubjectId resolve(String s) { return new SubjectId(s); }
+      @Override public TenantId tenantFor(String s) {
+        throw new IllegalStateException("tenant directory failed for " + s);
+      }
+    });
+
+    TestLoginView view = new TestLoginView();
+    view.acceptCredentials = true;
+    view.bindOnCheck = subjectStore;
+
+    String log = capturedLog(() -> invokeValidate(view));
+    VaadinSession.setCurrent(session);
+
+    assertFalse(view.navigatedToApp, "the application must not be reached");
+    assertEquals(1, view.failedReactions);
+    assertTrue(subjectStore.currentSubject(String.class).isEmpty(), "the login is undone");
+    assertTrue(VaadinJCustosVersionContext.current(session).isEmpty(),
+        "no snapshot under a tenant nobody resolved");
+    assertEquals(LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED,
+        audit.single(SessionInvalidated.class).reason());
+    assertTrue(log.contains(IllegalStateException.class.getName()), log);
+    assertFalse(log.contains("tenant directory failed"), "SL210: the class only: " + log);
+  }
+
+  @Test
   @DisplayName("SL212 a version store that fails at the login refuses it; the next login with the store back succeeds")
   void failingStore_refusesTheLogin_untilTheStoreIsBack() throws Exception {
     RecordingAuditSink audit = new RecordingAuditSink();

@@ -61,6 +61,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Locale;
 import java.util.Optional;
+import java.util.function.Function;
 
 import static eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeyFixture.PASSWORD;
 import static eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeyFixture.answer;
@@ -318,6 +319,47 @@ class SecurityKeyLoginSupportBrowserlessTest extends BrowserlessTest {
     assertTrue(invalidations().contains(LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED),
         invalidations().toString());
     assertTrue(VaadinJCustosVersionContext.current(VaadinSession.getCurrent()).isEmpty());
+    assertTrue(VaadinAuthenticationAssurance.current().isEmpty(), "no proof of the key stays");
+  }
+
+  @Test
+  @DisplayName("SC057: a resolver without a tenant at the snapshot refuses the sign-in: no snapshot under DEFAULT")
+  void nullTenant_endsTheSession() {
+    assertBrokenTenantEndsTheSession(subject -> null);
+  }
+
+  @Test
+  @DisplayName("SC057: a resolver whose tenantFor throws at the snapshot refuses the sign-in and ends the session")
+  void throwingTenantFor_endsTheSession() {
+    assertBrokenTenantEndsTheSession(subject -> {
+      throw new IllegalStateException("tenant directory failed for " + subject);
+    });
+  }
+
+  /**
+   * SC057: the tenant goes missing while the session id rotates, after the passkey was verified
+   * and before the snapshot is recorded - the snapshot path of {@link LoginSessionRotation#afterLogin}
+   * that {@code LoginView} shares.
+   */
+  private void assertBrokenTenantEndsTheSession(Function<String, TenantId> brokenTenant) {
+    JCustosServiceResolver.setJCustosVersionStore(new InMemoryJCustosVersionStore());
+    EmulatedBrowser bobKey = newKey();
+    fixture.register("bob", bobKey);
+    TestViews.KeyLoginView view = loginView();
+    TestViews.whileRotating = () -> JCustosServiceResolver.setSubjectIdResolver(
+        new SubjectIdResolver<String>() {
+          @Override public SubjectId resolve(String subject) { return SubjectId.of(subject); }
+          @Override public TenantId tenantFor(String subject) { return brokenTenant.apply(subject); }
+        });
+
+    answerWithKey(passkey(), bobKey);
+
+    assertFalse(view.navigated, "until 00.87.00 a missing tenant was filed under TenantId.DEFAULT");
+    assertEquals(Optional.of(SecurityKeyLoginSupport.SNAPSHOT_CAPTURE_FAILED), view.passkey.lastRefusal());
+    assertTrue(invalidations().contains(LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED),
+        invalidations().toString());
+    assertTrue(VaadinJCustosVersionContext.current(VaadinSession.getCurrent()).isEmpty(),
+        "no snapshot that a bump of (DEFAULT, bob) could decide");
     assertTrue(VaadinAuthenticationAssurance.current().isEmpty(), "no proof of the key stays");
   }
 

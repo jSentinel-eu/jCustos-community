@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.bruteforce;
 
+import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 
@@ -141,5 +142,19 @@ public record LoginAttemptContext(
     return effective.equals(tenant)
         ? this
         : new LoginAttemptContext(username, clientAddress, sessionId, timestamp, effective);
+  }
+
+  /**
+   * The text form with the {@link SessionRef} of the session id instead of the id (SC058,
+   * JS-SEC-117, CWE-532): the session id of a login attempt may be the live session cookie.
+   *
+   * @return {@code LoginAttemptContext[username=..., clientAddress=..., sessionRef=..., ...]}
+   * @since 00.87.00
+   */
+  @Override
+  public String toString() {
+    return "LoginAttemptContext[username=" + username + ", clientAddress=" + clientAddress
+        + ", sessionRef=" + SessionRef.ofNullable(sessionId) + ", timestamp=" + timestamp
+        + ", tenant=" + tenant + "]";
   }
 }

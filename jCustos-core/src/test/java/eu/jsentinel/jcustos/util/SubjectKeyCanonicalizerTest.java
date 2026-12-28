@@ -22,10 +22,12 @@ import eu.jsentinel.jcustos.credential.store.InMemoryCredentialStore;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.text.Normalizer;
 import java.time.Instant;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** JS-SEC-123 (CWE-178): one key per account, whatever the spelling. */
@@ -116,5 +118,58 @@ class SubjectKeyCanonicalizerTest {
     assertTrue(store.findByUsername(overlong).isEmpty(), "padding beyond the cap is not trimmed");
     assertTrue(store.findByUsername("\uFDFA".repeat(100_000)).isEmpty());
     assertTrue(store.findByUsername("alice").isPresent());
+  }
+
+  @Test
+  @DisplayName("SC060: defaults remove invisible characters anywhere in the name")
+  void defaultsRemoveDefaultIgnorables() {
+    String[] invisible = {"\u00AD", "\u034F", "\u061C", "\u115F", "\u1160", "\u17B4", "\u180B",
+        "\u180E", "\u200B", "\u200C", "\u200D", "\u200E", "\u200F", "\u202A", "\u202E", "\u2060",
+        "\u2066", "\u2069", "\u206F", "\u3164", "\uFE00", "\uFE0F", "\uFEFF", "\uFFA0", "\uFFF0",
+        "\uD82F\uDCA0", "\uD834\uDD73", "\uDB40\uDC01", "\uDB40\uDD00"};
+    for (String character : invisible) {
+      assertEquals("alice", defaults.canonicalize("ali" + character + "ce"),
+          () -> "U+" + Integer.toHexString(character.codePointAt(0)).toUpperCase() + " kept");
+      assertEquals("alice", defaults.canonicalize(character + "Alice" + character),
+          () -> "U+" + Integer.toHexString(character.codePointAt(0)).toUpperCase() + " kept at the edge");
+    }
+    assertEquals("", defaults.canonicalize("\u200B\u200D\uFEFF"), "nothing visible: empty key");
+  }
+
+  @Test
+  @DisplayName("SC060: the key without invisible characters is still a fixpoint, also around combining marks")
+  void defaultsRemainIdempotentWithIgnorables() {
+    String[] samples = {"a\u0301\u034F\u0327", "\u3164x", "\uFFA0\u1160y", "Z\u200D\u0308",
+        "\uFF21\u200B\u0301"};
+    for (String sample : samples) {
+      String once = defaults.canonicalize(sample);
+      assertEquals(once, defaults.canonicalize(once), "not stable for " + sample);
+      assertEquals(once, Normalizer.normalize(once, Normalizer.Form.NFKC),
+          "not NFKC for " + sample);
+    }
+  }
+
+  @Test
+  @DisplayName("SC060: look-alike letters of other scripts are not folded - the name policy refuses them")
+  void defaultsKeepOtherScripts() {
+    String cyrillicA = "\u0430lice";
+    assertNotEquals(defaults.canonicalize("alice"), defaults.canonicalize(cyrillicA));
+    assertEquals(SubjectNameRejection.MIXED_SCRIPTS,
+        SubjectNamePolicy.defaults().check(cyrillicA).fold(name -> null, rejection -> rejection));
+  }
+
+  @Test
+  @DisplayName("SC060: a name with an invisible character is the same account in the store")
+  void storeTreatsAnInvisibleCharacterAsTheSameAccount() {
+    InMemoryCredentialStore store = new InMemoryCredentialStore(SubjectKeyCanonicalizer.defaults(),
+        SubjectNamePolicy.permissive());
+    store.register(CredentialRecord.initial("alice", "hash", CredentialStatus.ACTIVE,
+        Instant.parse("2026-12-28T10:00:00Z")));
+
+    assertTrue(store.findByUsername("ali\u200Bce").isPresent(), "the invisible variant finds alice");
+    assertThrows(IllegalStateException.class,
+        () -> store.register(CredentialRecord.initial("ali\u200Bce", "other", CredentialStatus.ACTIVE,
+            Instant.parse("2026-12-28T10:00:00Z"))),
+        "the invisible variant is a duplicate, not a second account");
   }
 }

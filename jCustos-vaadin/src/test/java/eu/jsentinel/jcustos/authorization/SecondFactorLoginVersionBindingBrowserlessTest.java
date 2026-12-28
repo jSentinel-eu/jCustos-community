@@ -55,6 +55,7 @@ import java.time.Instant;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -196,6 +197,49 @@ class SecondFactorLoginVersionBindingBrowserlessTest extends BrowserlessTest {
     assertEquals(1, audit.all(SessionInvalidated.class).stream()
         .filter(event -> LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED.equals(event.reason()))
         .count(), "the end of the session is audited once, next to the rotation: " + audit.events());
+    assertTrue(VaadinAuthenticationAssurance.current().isEmpty(), "no assurance is kept");
+  }
+
+  @Test
+  @DisplayName("SC057 a resolver without a tenant after the second factor refuses the login: no snapshot under DEFAULT")
+  void nullTenant_refusesTheLogin() {
+    assertBrokenTenantRefusesTheLogin(subject -> null);
+  }
+
+  @Test
+  @DisplayName("SC057 a resolver whose tenantFor throws after the second factor refuses the login and ends the session")
+  void throwingTenantFor_refusesTheLogin() {
+    assertBrokenTenantRefusesTheLogin(subject -> {
+      throw new IllegalStateException("tenant directory failed for " + subject);
+    });
+  }
+
+  /**
+   * SC057: the tenant is known when the password is verified and goes missing right after the
+   * rotation, before the snapshot is recorded - so the completion reaches the snapshot path of
+   * {@link LoginSessionRotation#afterLogin} that {@code LoginView} shares.
+   */
+  private void assertBrokenTenantRefusesTheLogin(Function<String, TenantId> brokenTenant) {
+    AtomicBoolean tenantBroken = new AtomicBoolean(false);
+    JCustosServiceResolver.setSubjectIdResolver(new SubjectIdResolver<String>() {
+      @Override public SubjectId resolve(String subject) { return SubjectId.of(subject); }
+      @Override public TenantId tenantFor(String subject) {
+        return tenantBroken.get() ? brokenTenant.apply(subject) : TenantId.DEFAULT;
+      }
+    });
+    PendingSecondFactor pending = begin("alice");
+
+    Result<PendingSecondFactor, String> done = SecondFactorLogin.complete(pending,
+        AuthenticationProof.totp(Instant.now()), (previous, current) -> tenantBroken.set(true));
+
+    assertEquals(SecondFactorLogin.SNAPSHOT_CAPTURE_FAILED, failureOf(done),
+        "until 00.87.00 a missing tenant was filed under TenantId.DEFAULT");
+    assertTrue(CurrentSubject.current().isEmpty(), "nothing stays bound");
+    assertTrue(VaadinJCustosVersionContext.current(VaadinSession.getCurrent()).isEmpty(),
+        "no snapshot that a bump of (DEFAULT, alice) could decide");
+    assertEquals(1, audit.all(SessionInvalidated.class).stream()
+        .filter(event -> LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED.equals(event.reason()))
+        .count(), audit.events().toString());
     assertTrue(VaadinAuthenticationAssurance.current().isEmpty(), "no assurance is kept");
   }
 

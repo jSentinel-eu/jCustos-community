@@ -57,7 +57,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>Module addition (T4 of 00.86.00): in {@code eu.jsentinel.jcustos.totp} a component called
  * {@code manualKey} holds the TOTP secret in Base32 for manual entry, and {@code otpauthUri}
- * the URI that carries it ({@link #PACKAGE_NAMES}). The rest of the rule is the shared one.</p>
+ * the URI that carries it ({@link #PACKAGE_NAMES}). Since 00.87.00 (SC058) {@code sessionId}
+ * counts in {@code eu.jsentinel.jcustos.session}, as in jCustos-core. The rest of the rule is
+ * the shared one.</p>
  */
 @DisplayName("JS-SEC-127 — secret-bearing records of jCustos-vaadin override toString")
 class SecretBearingRecordToStringGuardTest {
@@ -70,7 +72,10 @@ class SecretBearingRecordToStringGuardTest {
       "proofcompact",
       // SL013, SC054 (CWE-532, CWE-916): stored password hashes, their salt, the carrier of the
       // initial administrator and the inner hash of an envelope - kept in step with jCustos-core
-      "encoded", "encodedhash", "storedhash", "salt", "passwordhash", "innerhash");
+      "encoded", "encodedhash", "storedhash", "salt", "passwordhash", "innerhash",
+      // SC058 (JS-SEC-117, CWE-532): live servlet session ids - the ids of a login rotation and
+      // the sessions a back-channel logout ended
+      "previoussessionid", "currentsessionid", "terminatedsessionids");
 
   /**
    * Further secret names in the packages (and sub-packages) given: the token itself in a
@@ -84,7 +89,10 @@ class SecretBearingRecordToStringGuardTest {
       "eu.jsentinel.jcustos.oauth2", Set.of("code", "codeforchash", "body"),
       "eu.jsentinel.jcustos.oidc", Set.of("code", "codeforchash"),
       "eu.jsentinel.jcustos.propagation", Set.of("body"),
-      "eu.jsentinel.jcustos.totp", Set.of("manualkey", "otpauthuri"));
+      "eu.jsentinel.jcustos.totp", Set.of("manualkey", "otpauthuri"),
+      // SC058 (JS-SEC-117, CWE-532, decision SC058-D1): the session id of a version snapshot or
+      // a session ending may be the raw servlet id; as in jCustos-core, package-bound
+      "eu.jsentinel.jcustos.session", Set.of("sessionid"));
 
   private static final String JCUSTOS_PACKAGE = "eu.jsentinel.jcustos";
 
@@ -135,6 +143,12 @@ class SecretBearingRecordToStringGuardTest {
     // Self-check of the module addition: the open TOTP set-up holds the plain key
     assertTrue(guarded.contains("eu.jsentinel.jcustos.totp.vaadin.TotpEnrolmentPanel$OpenSetUp"),
         "the TOTP set-up record is guarded: " + guarded);
+    // SC058: the live session ids of a login rotation, a snapshot and a session ending
+    assertTrue(guarded.containsAll(Set.of(
+            "eu.jsentinel.jcustos.authorization.LoginSessionRotation$Outcome",
+            "eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionContext$Snapshot",
+            "eu.jsentinel.jcustos.session.vaadin.SessionLifetimeListener$Ending")),
+        "the session-id records are guarded: " + guarded);
     assertTrue(offenders.isEmpty(),
         "records with a secret-bearing component must override toString() and mask it "
             + "(JS-SEC-127, CWE-532): " + offenders);

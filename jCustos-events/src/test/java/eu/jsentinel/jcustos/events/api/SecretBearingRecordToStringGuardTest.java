@@ -75,7 +75,10 @@ class SecretBearingRecordToStringGuardTest {
       "proofcompact",
       // SL013, SC054 (CWE-532, CWE-916): stored password hashes, their salt, the carrier of the
       // initial administrator and the inner hash of an envelope - kept in step with jCustos-core
-      "encoded", "encodedhash", "storedhash", "salt", "passwordhash", "innerhash");
+      "encoded", "encodedhash", "storedhash", "salt", "passwordhash", "innerhash",
+      // SC058 (JS-SEC-117, CWE-532): live servlet session ids - the ids of a login rotation and
+      // the sessions a back-channel logout ended
+      "previoussessionid", "currentsessionid", "terminatedsessionids");
 
   /**
    * Further secret names in the packages (and sub-packages) given: the token itself in a

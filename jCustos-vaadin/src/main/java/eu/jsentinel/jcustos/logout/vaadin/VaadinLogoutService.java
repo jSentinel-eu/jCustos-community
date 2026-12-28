@@ -229,6 +229,7 @@ public final class VaadinLogoutService<U> implements LogoutService {
   private static final String STEP_CLOSE_OTHER_UIS = "close-other-uis";
   private static final String STEP_CLOSE_VAADIN_SESSION = "close-vaadin-session";
   private static final String STEP_INVALIDATE_HTTP_SESSION = "invalidate-http-session";
+  private static final String STEP_SESSION_POLICY = "session-policy";
 
   private final SubjectStore subjectStore;
   private final Class<U> subjectType;
@@ -417,6 +418,36 @@ public final class VaadinLogoutService<U> implements LogoutService {
   public VaadinLogoutService<U> useTenant(TenantId tenant) {
     this.tenant = tenant == null ? TenantId.DEFAULT : tenant;
     return this;
+  }
+
+  /**
+   * Makes a failure of a {@link LogoutListener} reach the caller (SC059, CWE-390, CWE-778):
+   * passed on to the core service, see {@link SubjectClearingLogoutService#failClosed()}. The
+   * teardown is unchanged - every session is still ended and every step runs; the
+   * {@link IllegalStateException} with {@value SubjectClearingLogoutService#LISTENER_FAILED} is
+   * thrown once the teardown is complete. On {@link LogoutScope#CurrentSession} the core runs
+   * first, so its exception is the first failure: it is the one thrown, and failures of later
+   * teardown steps are attached to it as suppressed. On {@link LogoutScope#AllSessionsOfSubject}
+   * a failed lookup of the session records takes precedence; otherwise the core exception is
+   * thrown after the records have been revoked. Meant to be called once, when the service is
+   * built.
+   *
+   * @return this service
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public VaadinLogoutService<U> failClosed() {
+    coreService.failClosed();
+    return this;
+  }
+
+  /**
+   * @return {@code true} when {@link #failClosed()} was called
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean failsClosed() {
+    return coreService.failsClosed();
   }
 
   @Override
@@ -622,10 +653,12 @@ public final class VaadinLogoutService<U> implements LogoutService {
     }
     // RF01: the sessions ended (or about to be), not the ones looked at
     int endedHere = resolver ? VaadinSessionRevocation.terminateAllOf(subjectId.value(), liveTenant) : 0;
-    Set<String> auditedByCore = Set.of();
+    // SC059: filled while the core runs, so a core that throws after auditing (failClosed)
+    // does not have its sessions audited twice below
+    Set<String> auditedByCore = new HashSet<>();
     if (consultCore) {
       try {
-        auditedByCore = coreLogoutAll(subjectId, liveTenant);
+        coreLogoutAll(subjectId, liveTenant, auditedByCore);
       } catch (RuntimeException coreFailure) {
         // SL055: a registry that cannot serve the tenant refuses; the records are revoked all
         // the same and the refusal is rethrown below
@@ -679,13 +712,12 @@ public final class VaadinLogoutService<U> implements LogoutService {
 
   /**
    * SB26: the core half - the application's registry is cleared and its sessions passed to
-   * the listeners. Returns the references of the sessions the core audited a
+   * the listeners. Adds to {@code audited} the references of the sessions the core audited a
    * {@code LogoutPerformed} for, so they are not audited twice. SL055: with a tenant, the
    * registry is cleared for that tenant only; {@code tenant == null} clears the tenant the
    * registry is bound to.
    */
-  private Set<String> coreLogoutAll(SubjectId subjectId, TenantId tenant) {
-    Set<String> audited = new HashSet<>();
+  private void coreLogoutAll(SubjectId subjectId, TenantId tenant, Set<String> audited) {
     coreAudit.audited.set(audited);
     try {
       if (tenant == null) {
@@ -696,7 +728,6 @@ public final class VaadinLogoutService<U> implements LogoutService {
     } finally {
       coreAudit.audited.remove();
     }
-    return audited;
   }
 
   /**
@@ -826,7 +857,11 @@ public final class VaadinLogoutService<U> implements LogoutService {
       JCustosServiceResolver.findTokenCredentialStore()
           .ifPresent(TokenCredentialStore::clear);
     } catch (RuntimeException cleanupFailure) {
-      // never block the logout flow
+      // never block the logout flow - but say so (SC059, CWE-390): a token credential left
+      // bound could sign the user in again. The class only; the message may carry the token.
+      HasLogger.staticLogger().warn("{}: the logout step {} failed ({}); a bound token"
+              + " credential may survive the logout", TEARDOWN_STEP_FAILED, STEP_TOKEN_CREDENTIAL,
+          cleanupFailure.getClass().getName());
     }
   }
 
@@ -857,7 +892,11 @@ public final class VaadinLogoutService<U> implements LogoutService {
       SessionPolicy<Object> policy = JCustosServiceResolver.sessionPolicy();
       policy.onLogout(sessionContext);
     } catch (RuntimeException notifyFailure) {
-      // never block the logout flow
+      // never block the logout flow - but say so (SC059, CWE-390, CWE-778): the policy audits
+      // SessionInvalidated. The class only.
+      HasLogger.staticLogger().warn("{}: the logout step {} failed ({}); the session policy"
+              + " was not told of the logout", TEARDOWN_STEP_FAILED, STEP_SESSION_POLICY,
+          notifyFailure.getClass().getName());
     }
   }
 

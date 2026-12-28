@@ -127,7 +127,10 @@ and then an ERROR in PRODUCTION and STRICT) and the redirect URI.
   the session and disconnects the push connections opened under the old id, and
   `RetiredSessionIdGuard` refuses the requests still carrying the old id (SB65). A callback
   that does not extend the base view must call
-  `LoginSessionRotation.afterLogin()` itself and pass `iss` into `CallbackParams`.
+  `LoginSessionRotation.afterLogin()` itself and pass `iss` into `CallbackParams`. The ids
+  in `LoginSessionRotation.Outcome` and in a `RotationHook` are live session credentials:
+  log `outcome.toString()`, which prints `SessionRef` references only (00.87.00, SC058),
+  never the accessors.
 - **Login facts for `@OidcAuthenticated` (00.85.00, SB82):** in `onTokens(...)`, pass the
   validated ID token to `recordFederatedLogin(validatedIdToken)`. Once the session id has
   rotated, the view keeps issuer, `acr`, `amr` and `auth_time` with the session
