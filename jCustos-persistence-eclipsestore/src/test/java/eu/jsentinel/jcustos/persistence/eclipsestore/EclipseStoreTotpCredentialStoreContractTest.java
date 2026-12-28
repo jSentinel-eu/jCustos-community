@@ -17,6 +17,9 @@
 package eu.jsentinel.jcustos.persistence.eclipsestore;
 
 import eu.jsentinel.jcustos.authentication.totp.TotpCredentialStore;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosRoot.TotpAccountKey;
 import eu.jsentinel.jcustos.persistence.testkit.TotpCredentialStoreContract;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.io.TempDir;
@@ -72,6 +75,22 @@ class EclipseStoreTotpCredentialStoreContractTest implements TotpCredentialStore
   @Override
   public Optional<TotpCredentialStore> newBoundedStore(int maxEntries) {
     return Optional.of(open(tempDir.resolve("storage-" + opened.size()), maxEntries));
+  }
+
+  /**
+   * Places the stored value of {@code from} under the slot of {@code to} through the storage's
+   * tables, as someone with write access to the storage directory could (SC056).
+   */
+  @Override
+  public boolean plantForeignValue(TotpCredentialStore store, TenantId tenant, SubjectId from,
+                                   SubjectId to) {
+    EclipseStoreJCustosStorage storage = byStore.get(store).storage();
+    storage.update(() -> {
+      StoredTable<TotpAccountKey, StoredTotpCredential> table = storage.tables().totpCredentials;
+      table.put(new TotpAccountKey(tenant.value(), to.value()),
+          table.get(new TotpAccountKey(tenant.value(), from.value())));
+    });
+    return true;
   }
 
   /** Closes the storage and opens it again at the same directory: a real restart. */

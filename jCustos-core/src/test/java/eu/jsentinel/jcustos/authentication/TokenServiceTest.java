@@ -259,7 +259,7 @@ class TokenServiceTest {
    * lets the first {@code parties} callers proceed only after all of them have
    * read, so both rotations observe the token as active before either claims it.
    */
-  private static final class GatedStore implements RefreshTokenStore {
+  private static final class GatedStore extends LegacyRefreshTokenStore {
     private final RefreshTokenStore delegate;
     private final CountDownLatch readGate;
     private final AtomicInteger saves = new AtomicInteger();

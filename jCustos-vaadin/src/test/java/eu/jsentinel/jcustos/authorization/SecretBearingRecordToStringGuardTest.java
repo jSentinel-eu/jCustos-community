@@ -67,7 +67,10 @@ class SecretBearingRecordToStringGuardTest {
       "token", "tokenplain", "plaintoken", "secret", "password",
       "refreshtoken", "accesstoken", "bootstraptoken", "idtoken", "idtokenhint",
       "accesstokenforathash", "privatekey", "clientsecret", "pkceverifier", "codeverifier",
-      "proofcompact");
+      "proofcompact",
+      // SL013, SC054 (CWE-532, CWE-916): stored password hashes, their salt, the carrier of the
+      // initial administrator and the inner hash of an envelope - kept in step with jCustos-core
+      "encoded", "encodedhash", "storedhash", "salt", "passwordhash", "innerhash");
 
   /**
    * Further secret names in the packages (and sub-packages) given: the token itself in a

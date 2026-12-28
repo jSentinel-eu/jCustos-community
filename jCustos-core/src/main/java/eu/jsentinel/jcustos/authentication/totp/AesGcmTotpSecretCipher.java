@@ -53,7 +53,9 @@ import java.util.regex.Pattern;
  * fixed domain label, the key id and the caller's associated data - for a stored credential
  * {@link TotpCredentialRecord#associatedData()}, which names tenant, account and enrolment. A
  * sealed secret copied into another account's record, a changed byte of nonce or ciphertext,
- * or another key under the same id all end in {@link TotpCipherFailure#UNAUTHENTIC}. With random
+ * or another key under the same id all end in {@link TotpCipherFailure#UNAUTHENTIC} - provided the
+ * caller passes the associated data of the account it checks, not those of the record it read
+ * (SC056, see {@link TotpSecretCipher}). With random
  * nonces NIST SP 800-38D allows at most 2<sup>32</sup> seals per key; a TOTP secret is sealed
  * once per enrolment and once per re-seal after a rotation, far below that bound.</p>
  *

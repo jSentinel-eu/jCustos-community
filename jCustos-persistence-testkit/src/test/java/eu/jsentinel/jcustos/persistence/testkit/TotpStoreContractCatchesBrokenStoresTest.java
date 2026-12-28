@@ -41,7 +41,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * compare-and-set, a store that lets the step go back, a store that re-activates the active
  * enrolment, a store whose {@code toString} prints its records with their sealed bytes, and two
  * stores whose removal epoch does not hold (RF09): one raises it only when a removal found a
- * credential, one checks it and writes in two steps. Each
+ * credential, one checks it and writes in two steps; and a store that returns the record of
+ * another account placed under an account's key (SC056). Each
  * passes the tests that do not concern its defect; the test aimed at the defect must fail.
  */
 @DisplayName("T2 - the TotpCredentialStore contract catches broken stores")
@@ -102,6 +103,27 @@ class TotpStoreContractCatchesBrokenStoresTest {
   }
 
   @Test
+  @DisplayName("a store that returns a value of another account under an account's key fails (SC056)")
+  void foreignValueUnderAnotherKeyFails() {
+    TotpCredentialStoreContract contract = new TotpCredentialStoreContract() {
+      @Override
+      public TotpCredentialStore newStore() {
+        return new LooseStore(Defect.NONE);
+      }
+
+      @Override
+      public boolean plantForeignValue(TotpCredentialStore store, TenantId tenant,
+                                       SubjectId from, SubjectId to) {
+        LooseStore loose = (LooseStore) store;
+        loose.records.put(LooseStore.key(tenant, to),
+            loose.records.get(LooseStore.key(tenant, from)));
+        return true;
+      }
+    };
+    assertThrows(AssertionError.class, contract::foreignValueUnderAnotherKeyIsNotReturned);
+  }
+
+  @Test
   @DisplayName("a correct store passes the tests the broken ones fail")
   void correctStorePasses() throws Exception {
     TotpCredentialStoreContract contract = InMemoryTotpCredentialStore::new;
@@ -116,7 +138,9 @@ class TotpStoreContractCatchesBrokenStoresTest {
 
   private enum Defect {
     SLOW_COMPARE_AND_SET, IGNORE_ENROLMENT, STEP_BACKWARDS, REACTIVATE, LEAKING_TO_STRING,
-    EPOCH_ONLY_ON_HIT, EPOCH_CHECK_THEN_WRITE
+    EPOCH_ONLY_ON_HIT, EPOCH_CHECK_THEN_WRITE,
+    /** No defect of its own; it does not compare the key with the value it returns (SC056). */
+    NONE
   }
 
   /** A store with one defect; otherwise it follows the contract sequentially. */

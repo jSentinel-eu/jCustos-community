@@ -34,7 +34,11 @@ import java.util.Optional;
  * <p>The secret is held only as an {@link EncryptedSecret}, sealed with
  * {@link #associatedData()} - tenant, account and enrolment. A record whose sealed secret was
  * copied from another account, or from an earlier enrolment of the same account, does not open
- * ({@link TotpCipherFailure#UNAUTHENTIC}).</p>
+ * ({@link TotpCipherFailure#UNAUTHENTIC}). A check of an account builds the associated data from
+ * the account it checks, with
+ * {@link #associatedData(TenantId, SubjectId, TotpCredentialId)}, and refuses a record that
+ * names another account: a whole record of another account opens with its own
+ * {@link #associatedData()} (SC056, CWE-345).</p>
  *
  * <p>{@link #lastAcceptedStep()} is the replay barrier of {@link TotpVerifier}: a code is
  * accepted only for a later step, and only when {@link TotpCredentialStore#advanceLastStep}
@@ -130,7 +134,14 @@ public record TotpCredentialRecord(TenantId tenant,
     return new TotpParameters(algorithm, digits, period, window);
   }
 
-  /** @return the associated data the secret of this record is sealed with */
+  /**
+   * The associated data of the record's own identity. Only for sealing the record's own secret,
+   * never for the check of a looked-up account: such a check passes the account it checks to
+   * {@link #associatedData(TenantId, SubjectId, TotpCredentialId)}, so that a record stored under
+   * the wrong account does not open (SC056, CWE-345).
+   *
+   * @return the associated data the secret of this record is sealed with
+   */
   public byte[] associatedData() {
     return associatedData(tenant, subject, credentialId);
   }

@@ -15,6 +15,10 @@ import eu.jsentinel.jcustos.authentication.ApiKeyAuthenticationService;
 import eu.jsentinel.jcustos.authentication.ApiKeyStore;
 import eu.jsentinel.jcustos.authentication.InMemoryApiKeyStore;
 import eu.jsentinel.jcustos.authentication.InMemoryRefreshTokenStore;
+import eu.jsentinel.jcustos.authentication.LegacyRefreshTokenStore;
+import eu.jsentinel.jcustos.authentication.RefreshTokenRecord;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
 import eu.jsentinel.jcustos.credential.token.TokenHasher;
 import eu.jsentinel.jcustos.authentication.TokenService;
@@ -43,8 +47,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -228,6 +234,69 @@ class DirectServiceBootstrapTest {
         .install();
     assertFalse(gated.warnings().stream()
         .anyMatch(w -> "dx/refresh-tokens-without-account-check".equals(w.code())));
+  }
+
+  @Test
+  @DisplayName("SC055: .refreshTokens(svc) over a legacy store is reported - WARNING, ERROR in STRICT")
+  void refreshTokensOverLegacyStoreIsReported() {
+    String code = "dx/refresh-tokens-store-not-atomic";
+    TokenService legacy = new TokenService(new OriginalOperationsRefreshStore(),
+        new Sha256TokenHasher(), new NoopJCustosAuditService());
+    JCustosRuntime production = new TestBootstrap()
+        .mode(JCustosBootstrapMode.PRODUCTION)
+        .refreshTokens(legacy)
+        .install();
+    assertTrue(has(production.warnings(), code, Severity.WARNING), production.warnings().toString());
+    assertTrue(production.warnings().stream().filter(w -> code.equals(w.code()))
+        .allMatch(w -> w.suggestedFix().contains("RefreshTokenStoreContract")));
+
+    JCustosServiceResolver.resetAll();
+    JCustosBootstrapException strict = assertThrows(JCustosBootstrapException.class,
+        () -> new TestBootstrap().mode(JCustosBootstrapMode.STRICT).refreshTokens(legacy).install());
+    assertTrue(has(strict.warnings(), code, Severity.ERROR), strict.warnings().toString());
+
+    JCustosServiceResolver.resetAll();
+    JCustosRuntime shipped = new TestBootstrap()
+        .mode(JCustosBootstrapMode.PRODUCTION)
+        .refreshTokens(new TokenService(new InMemoryRefreshTokenStore(), new Sha256TokenHasher(),
+            new NoopJCustosAuditService()))
+        .install();
+    assertFalse(has(shipped.warnings(), code), shipped.warnings().toString());
+  }
+
+  /** A store that implements the operations before 00.84.00 and keeps the rest legacy (SC055). */
+  private static final class OriginalOperationsRefreshStore extends LegacyRefreshTokenStore {
+    private final InMemoryRefreshTokenStore real = new InMemoryRefreshTokenStore();
+
+    @Override
+    public Optional<RefreshTokenRecord> findByHash(String tokenHash) {
+      return real.findByHash(tokenHash);
+    }
+
+    @Override
+    public void save(RefreshTokenRecord record) {
+      real.save(record);
+    }
+
+    @Override
+    public boolean markReplaced(String oldHash, String newHash, Instant at) {
+      return real.markReplaced(oldHash, newHash, at);
+    }
+
+    @Override
+    public boolean markRevoked(String tokenHash, Instant at) {
+      return real.markRevoked(tokenHash, at);
+    }
+
+    @Override
+    public int deleteBySubject(TenantId tenant, SubjectId subjectId) {
+      return real.deleteBySubject(tenant, subjectId);
+    }
+
+    @Override
+    public int purgeExpired(Instant now) {
+      return real.purgeExpired(now);
+    }
   }
 
   @Test

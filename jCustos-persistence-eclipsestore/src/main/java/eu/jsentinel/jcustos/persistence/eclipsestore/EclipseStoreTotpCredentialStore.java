@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.persistence.eclipsestore;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authentication.totp.EncryptedSecret;
 import eu.jsentinel.jcustos.authentication.totp.TotpCredentialRecord;
@@ -41,8 +42,16 @@ import static java.util.Objects.requireNonNull;
  * state, read and raised under the same lock, so that every store obtained from one storage shares
  * it; it starts again at 0 after a restart, which is enough to order a removal against a
  * confirmation of the running process. Bounded by the storage's bound of entries per store.
+ *
+ * <p>A slot whose value names another account than its key - a value copied from one account to
+ * another by someone who can write the storage directory, or a manipulated backup - is damage
+ * (SC056, CWE-345): {@link #find}, the compare-and-set and the duplicate check of an activation
+ * log {@value TotpCredentialStore#IDENTITY_MISMATCH_CODE} without any id and fail with an
+ * {@link IllegalStateException}. They answer neither empty nor stale: an empty answer would let
+ * the account enrol anew over the damage, a stale one would make the caller read it again.
+ * {@link #remove} still clears the slot.</p>
  */
-final class EclipseStoreTotpCredentialStore implements TotpCredentialStore {
+final class EclipseStoreTotpCredentialStore implements TotpCredentialStore, HasLogger {
 
   /** Diagnostic namespace of the capacity code. */
   static final String CAPACITY_NAMESPACE = "persistence/totp-credential-store";
@@ -66,6 +75,7 @@ final class EclipseStoreTotpCredentialStore implements TotpCredentialStore {
   public Optional<TotpCredentialRecord> find(TenantId tenant, SubjectId subject) {
     TotpAccountKey key = key(tenant, subject);
     return storage.read(() -> Optional.ofNullable(table().get(key))
+        .map(stored -> requireMatchingIdentity(key, stored))
         .map(StoredTotpCredential::toRecord));
   }
 
@@ -99,7 +109,8 @@ final class EclipseStoreTotpCredentialStore implements TotpCredentialStore {
         return Result.failure(new TotpStoreRefusal.Stale());
       }
       StoredTotpCredential current = table().get(key);
-      if (current != null && current.toRecord().sameCredential(record)) {
+      if (current != null && requireMatchingIdentity(key, current).toRecord()
+          .sameCredential(record)) {
         return Result.failure(new TotpStoreRefusal.Duplicate());
       }
       if (current == null && table().size() >= storage.maxEntries()) {
@@ -155,12 +166,28 @@ final class EclipseStoreTotpCredentialStore implements TotpCredentialStore {
       if (stored == null) {
         return Result.failure(new TotpStoreRefusal.NotFound());
       }
-      TotpCredentialRecord current = stored.toRecord();
+      TotpCredentialRecord current = requireMatchingIdentity(key, stored).toRecord();
       if (!current.sameCredential(expected) || current.version() != expected.version()) {
         return Result.failure(new TotpStoreRefusal.Stale());
       }
       return successor.apply(current)
           .peek(updated -> table().put(key, StoredTotpCredential.of(updated)));
     });
+  }
+
+  /**
+   * The stored value, when it names the account of its key (SC056).
+   *
+   * @throws IllegalStateException when it names another account
+   */
+  private StoredTotpCredential requireMatchingIdentity(TotpAccountKey key,
+                                                       StoredTotpCredential stored) {
+    if (stored.tenant().equals(key.tenant()) && stored.subject().equals(key.subjectId())) {
+      return stored;
+    }
+    logger().warn("{}: a stored TOTP credential names another account than its slot; treat the "
+        + "storage as manipulated", TotpCredentialStore.IDENTITY_MISMATCH_CODE);
+    throw new IllegalStateException(TotpCredentialStore.IDENTITY_MISMATCH_CODE
+        + ": a stored TOTP credential names another account");
   }
 }

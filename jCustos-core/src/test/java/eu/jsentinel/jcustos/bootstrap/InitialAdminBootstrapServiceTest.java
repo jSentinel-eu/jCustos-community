@@ -402,6 +402,45 @@ class InitialAdminBootstrapServiceTest {
     assertEquals(1, admins.adminCount(), "Exactly one administrator expected");
   }
 
+  @Test
+  @DisplayName("SC054: the record the store receives prints neither the hash nor the salt")
+  void storedRecordPrintsNoHash() {
+    List<String> printed = new ArrayList<>();
+    List<NewAdministrator> received = new ArrayList<>();
+    AdministratorAccountStore loggingStore = new AdministratorAccountStore() {
+      @Override
+      public synchronized boolean hasAnyAdministrator() {
+        return !received.isEmpty();
+      }
+
+      @Override
+      public synchronized void createAdministrator(NewAdministrator newAdministrator) {
+        // what an integrator's log line or exception message does with the record
+        printed.add(String.valueOf(newAdministrator));
+        received.add(newAdministrator);
+      }
+    };
+    InMemoryBootstrapTokenStore tokens = new InMemoryBootstrapTokenStore();
+    BootstrapStateService state =
+        new BootstrapStateService(loggingStore, BootstrapMode.TRANSIENT_CONSOLE);
+    BootstrapStartup.initializeIfRequired(
+        state, tokens, new BootstrapTokenGenerator(),
+        new ConsoleBootstrapTokenOutput(new PrintStream(new ByteArrayOutputStream()), ""),
+        BootstrapConfiguration.transientConsole());
+    InitialAdminBootstrapService service = new InitialAdminBootstrapService(
+        state, tokens, loggingStore, PasswordHashingServices.defaults(),
+        new MinimumLengthPasswordPolicy(8));
+
+    InitialAdminCreationResult result = service.createInitialAdmin(new CreateInitialAdminCommand(
+        tokenIn(tokens), "admin", OK_PASSWORD.toCharArray(), "Admin", "admin@example.invalid"));
+
+    assertInstanceOf(InitialAdminCreationResult.Created.class, result);
+    assertEquals(1, received.size());
+    String hash = received.getFirst().passwordHash();
+    assertTrue(hash.startsWith("$pwh$"), "the store receives the full envelope: " + hash);
+    NewAdministratorTest.assertMasked(printed.getFirst(), hash, "admin@example.invalid");
+  }
+
   // ── Test fixture ──────────────────────────────────────────────
 
   static final class FakeAdministratorStore implements AdministratorAccountStore {

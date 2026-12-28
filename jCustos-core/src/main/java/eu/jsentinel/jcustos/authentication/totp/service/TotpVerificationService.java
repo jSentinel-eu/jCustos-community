@@ -510,8 +510,18 @@ public final class TotpVerificationService implements HasLogger {
   private Optional<Result<TotpVerification, TotpVerificationError>> checkAgainst(
       TotpCredentialRecord record, char[] presented, ProofUse use, TenantId tenant,
       SubjectId subject, LoginAttemptContext attempt) {
+    if (!tenant.equals(record.tenant()) || !subject.equals(record.subject())) {
+      // SC056 (CWE-345): the store answered with a record of another account - damage, not a
+      // failed attempt of this one; no ids in the log line, nothing counted against the account
+      logger().warn("{}: the credential store returned a record that names another account; "
+          + "the check is refused", TotpCredentialStore.IDENTITY_MISMATCH_CODE);
+      giveBack(attempt);
+      return Optional.of(Result.failure(new TotpVerificationError.Unavailable()));
+    }
+    // SC056: the associated data of the account asked for, never those the record names - a
+    // second barrier should the identity check above ever go
     Result<byte[], TotpCipherFailure> opened = cipher.open(record.sealed(),
-        record.associatedData());
+        TotpCredentialRecord.associatedData(tenant, subject, record.credentialId()));
     if (opened instanceof Result.Failure<byte[], TotpCipherFailure> failed) {
       logger().warn("totp/secret-unreadable: {} for {}", failed.error().code(),
           record.credentialId());
@@ -543,7 +553,7 @@ public final class TotpVerificationService implements HasLogger {
           }
         };
       }
-      resealIfNeeded(advanced.getOrThrow(), secret);
+      resealIfNeeded(advanced.getOrThrow(), secret, tenant, subject);
       return Optional.of(confirm(use, tenant, subject, attempt, match, now));
     } finally {
       Arrays.fill(secret, (byte) 0);
@@ -587,14 +597,18 @@ public final class TotpVerificationService implements HasLogger {
         AuthenticationProof.totp(at), match.drift()));
   }
 
-  /** Seals the secret again with the active key after a rotation; best effort. */
-  private void resealIfNeeded(TotpCredentialRecord stored, byte[] secret) {
+  /**
+   * Seals the secret again with the active key after a rotation; best effort. Sealed with the
+   * associated data of the account checked (SC056), not with those the stored record names.
+   */
+  private void resealIfNeeded(TotpCredentialRecord stored, byte[] secret, TenantId tenant,
+                              SubjectId subject) {
     try {
       if (!cipher.needsReseal(stored.sealed())) {
         return;
       }
-      Result<EncryptedSecret, TotpCipherFailure> resealed =
-          cipher.seal(secret, stored.associatedData());
+      Result<EncryptedSecret, TotpCipherFailure> resealed = cipher.seal(secret,
+          TotpCredentialRecord.associatedData(tenant, subject, stored.credentialId()));
       if (resealed instanceof Result.Failure<EncryptedSecret, TotpCipherFailure> failed) {
         logger().warn("totp/reseal-failed: {}", failed.error().code());
         return;

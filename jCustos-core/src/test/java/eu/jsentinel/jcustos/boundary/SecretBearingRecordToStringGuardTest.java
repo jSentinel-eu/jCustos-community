@@ -56,7 +56,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * authorisation code in the OAuth2 and OIDC packages, {@code body} the
  * response of a token endpoint. Since 00.87.00 (SL013, CWE-532) the names of a
  * stored password hash count as well - {@code encoded}, {@code encodedHash},
- * {@code storedHash}, {@code salt} everywhere, and a {@code parameters} map in
+ * {@code storedHash}, {@code salt} everywhere (SC054 adds {@code passwordHash}, the carrier of
+ * the initial administrator, and {@code innerHash}), and a {@code parameters} map in
  * the authentication package, which carries the salt of a {@code PasswordHash}
  * (the {@code parameters} of the credential packages are KDF costs). Since 00.87.00 (SL194,
  * SL190) the OAuth2 and OIDC packages add the state and nonce of a pending sign-in
@@ -64,7 +65,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * ({@code sid}, {@code sessionState}), personal data ({@code claims}, {@code username}) and, in
  * the OAuth2 package, the foreign error value and free detail texts of a failure
  * ({@code oauthError}, {@code detail}). The module-local copies in the other modules keep their
- * lists until decision T4-D2 settles one shared list.</p>
+ * package lists until decision T4-D2 settles one shared list; the six names of a stored
+ * password hash are in every copy since SC054.</p>
  *
  * <p>Every other library module runs a copy of this guard with the same naming
  * rule (SA27 follow-up); a module cannot see another module's test classes. A
@@ -86,8 +88,9 @@ class SecretBearingRecordToStringGuardTest {
       "refreshtoken", "accesstoken", "bootstraptoken", "idtoken", "idtokenhint",
       "accesstokenforathash", "privatekey", "clientsecret", "pkceverifier", "codeverifier",
       "proofcompact",
-      // SL013 (CWE-532, CWE-916): stored password hashes and their salt
-      "encoded", "encodedhash", "storedhash", "salt");
+      // SL013 (CWE-532, CWE-916): stored password hashes and their salt; SC054 adds the
+      // carrier of the initial administrator and the inner hash of an envelope
+      "encoded", "encodedhash", "storedhash", "salt", "passwordhash", "innerhash");
 
   /**
    * Further secret names in the packages (and sub-packages) given: the token itself in a
@@ -182,6 +185,8 @@ class SecretBearingRecordToStringGuardTest {
             "eu.jsentinel.jcustos.oauth2.http.OAuth2FormPost$Outcome",
             "eu.jsentinel.jcustos.oidc.api.IdTokenExpectations",
             "eu.jsentinel.jcustos.authentication.PasswordHash",
+            // SC054: the carrier of the initial administrator's password hash
+            "eu.jsentinel.jcustos.bootstrap.NewAdministrator",
             // SL194 and SL190: state, nonce, personal data and foreign error values
             "eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow$AuthorizationRequest",
             "eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow$StartRequestParams",

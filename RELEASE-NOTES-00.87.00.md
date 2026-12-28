@@ -810,6 +810,44 @@ deploy.
 | Docs | Javadoc of `CeremonyBinding`, `WebAuthnCeremonyStore`, `WebAuthnConfiguration`, `DefaultWebAuthnCeremonyService`, `WebAuthnRestHandler`, `SecurityKeyCeremonies`; `FEATURES.md`; Architecture WebAuthn 6.1. |
 | Tests | `DefaultWebAuthnCeremonyServiceTest` (+7, `OriginOfTheCeremony`, a service with the origins `https://portal.example.com` and `https://admin.example.com`): a passwordless and a second-factor assertion signed on the portal do not finish an admin ceremony (no sign-in audited, the key unchanged), a registration signed on the admin origin does not finish a portal ceremony; a ceremony started through the admin origin is refused through the portal and then finishes through the admin origin; both origins still work on their own, a non-canonical spelling still names its origin, a foreign origin stays refused. `WebAuthnConfigurationTest` (+1, `configuredOrigin`), `WebAuthnCeremonyTypesTest` (+1: the origin narrows the digest, no split of key, scope and origin collides). Without the change four of the seven service cases fail (the three of gap A and the one of gap B). `CeremonyRecordLayoutCompatibilityTest` (SC048, Eclipse Store): a registration ceremony written by 00.86.00 is now refused as `BindingMismatch` by its own binding; the legacy mapping of the removal epoch is checked on the record read below the binding check. |
 
+### `NewAdministrator` no longer prints the password hash and the address (SC054, CWE-532, CWE-916; addition to SL013)
+
+| Area | Change |
+|---|---|
+| Cause | SL013 of this release masked `PasswordHash.toString()`. The record `NewAdministrator`, which carries the initial administrator from `InitialAdminBootstrapService` to the `AdministratorAccountStore`, still printed its components: the serialised `$pwh$` envelope with salt and derived key, and the e-mail address. A store of one's own that logged the record it was handed, or an exception message that formatted it, carried verifier material for an offline attack on the administrator password. |
+| `NewAdministrator` | `toString()` prints `NewAdministrator[username=…, displayName=…, email=<present>, passwordHash=<redacted>]` (`<absent>` without an address). The components, `equals` and the stored form are unchanged. |
+| Guard tests | `SecretBearingRecordToStringGuardTest` knows the component names `passwordHash` and `innerHash` and checks `NewAdministrator` in its self-check. The six names of a stored password hash (`encoded`, `encodedHash`, `storedHash`, `salt`, `passwordHash`, `innerHash`) are now in all 28 copies of the guard in the other library modules as well (decision SC054-D1); the package lists stay with decision T4-D2. |
+| Tests | `NewAdministratorTest` (2, new): neither the envelope, its salt, its derived key nor the address appear in `toString()` or `String.valueOf`; an absent address prints `<absent>`. `InitialAdminBootstrapServiceTest.storedRecordPrintsNoHash` (new): the record handed to a real recording store carries the `$pwh$` envelope and prints none of it. Without the override all three cases and the guard fail. |
+
+### Refresh-token and remember-me stores without atomic operations are a visible choice (SC055, CWE-367, CWE-613, CWE-294, decisions SC055-D1 and SC055-D2)
+
+| Area | Change |
+|---|---|
+| Cause | Since 00.84.00 (JS-SEC-128, JS-SEC-129) rotation and revocation rely on atomic store operations. `RefreshTokenStore` and `RememberMeTokenStore` still shipped default methods for them that keep the races of the earlier releases - a logout everywhere that lands during a rotation or an issuance is undone - and, for remember-me, keep no rotation trail, so a stolen token presented again is not recognised. A store written for 00.83 compiled unchanged and nothing told its author. |
+| `RefreshTokenStore` | `rotate`, `saveUnlessInvalidated` and the marking `deleteBySubject(tenant, subject, invalidBefore)` are abstract. **Breaking for stores of one's own** - see Upgrading. |
+| `RememberMeTokenStore` | `markRotated`, `findRotated`, `rotate`, `saveUnlessInvalidated` and the marking `deleteBySubject` are abstract. **Breaking for stores of one's own** - see Upgrading. |
+| `LegacyRefreshTokenStore`, `LegacyRememberMeTokenStore` (new, experimental) | The former defaults, unchanged, as abstract classes; a store that knowingly keeps the non-atomic, trail-less behaviour extends them. Static `isAtomic(store)` and, for remember-me, `keepsRotationTrail(store)` tell whether a store keeps one of their implementations (a subclass that overrides an operation itself counts as implementing it). Codes `authentication/legacy-refresh-store-not-atomic`, `authentication/legacy-remember-me-store-not-atomic`, `authentication/legacy-remember-me-store-no-trail`. |
+| `TokenService`, `StoreBackedRememberMeService` | Log the codes as WARN once per store class when they are built (the line names the store class, never a token or a subject); `withSignInGate` copies do not repeat it. New `storeIsAtomic()` and, for remember-me, `storeKeepsRotationTrail()` (experimental). |
+| Bootstrap | New finding `dx/refresh-tokens-store-not-atomic` for a `TokenService` registered through `.refreshTokens(...)` whose store is not atomic - gate class UNSAFE: a WARNING in COMMUNITY_DEFAULTS, DEVELOPMENT and PRODUCTION, an ERROR in STRICT (decision SC055-D2, as SL014-D1). |
+| Testkit | `RefreshTokenStoreContract` and `RememberMeTokenStoreContract` gain `sc055StoreDoesNotKeepTheLegacyOperations`: a store that does not opt out with `implementsAtomicRotation()` / `implementsRotationTrail()` must not keep a legacy implementation. |
+| Shipped stores | The in-memory and Eclipse Store stores implement all operations, as before; they are not reported. |
+| Tests | `LegacyTokenStoreDiagnosticTest` (8, new): the eight operations are abstract; the probes tell legacy, partly overridden and fully overridden stores apart; each service reports a legacy store exactly once per class and code, also across copies, and stays quiet for the shipped stores; a legacy store still issues and rotates. Without the reports three cases fail. `TokenStoreContractsCatchLegacyAdapterTest` (2, new, testkit): the new contract case fails for a store on the adapter without the opt-out and passes for the shipped stores. `DirectServiceBootstrapTest` (+1): WARNING in PRODUCTION, ERROR in STRICT, nothing for the in-memory store. `FindingCodeGateTableTest` pins the gate row. The test stores of core and testkit that relied on the defaults extend the adapters. |
+
+### A TOTP credential is only used for the account that it names (SC056, CWE-639, CWE-345, decision SC056-D1)
+
+| Area | Change |
+|---|---|
+| Cause | `TotpVerificationService` opened the sealed secret with the associated data built from the record the store returned (`record.associatedData()`), not from the account it had asked for. A store that returned the record of another account under the key of the victim - a faulty or manipulated store, a copied storage entry - made the AES-GCM binding check that record against itself: the code of the other account signed in as the victim, and a reseal after a key rotation wrote the foreign secret under the victim. |
+| `TotpVerificationService` | Checks that the returned record names exactly the requested tenant and subject; otherwise the check is refused as `Unavailable`, nothing is counted, the attempt is given back, and a WARN line with the new code `TotpCredentialStore.IDENTITY_MISMATCH_CODE` (`totp/credential-identity-mismatch`, experimental) is written without account ids. The secret is opened and resealed with the associated data of the requested identity. |
+| `EclipseStoreTotpCredentialStore` | `find`, the duplicate check of `activate` and `compareAndSet` refuse a stored value that names another account than its key with an `IllegalStateException` carrying the code and log it without ids. `InMemoryTotpCredentialStore` checks the same. |
+| `TotpCredentialStore` and testkit | The SPI Javadoc states the rule "identity of the record". `TotpCredentialStoreContract` asserts the identity of every returned record and gains `foreignValueUnderAnotherKeyIsNotReturned` behind the new hook `plantForeignValue(...)` (skipped where a binding cannot plant a value; the Eclipse Store binding plants one). |
+| Docs | Javadoc of `TotpCredentialStore`, `TotpCredentialRecord`, `TotpSecretCipher`, `AesGcmTotpSecretCipher`; `docs/operations/second-factors.md` (key section and log table: the code is an alarm); `FEATURES.md`. |
+| Tests | `TotpCredentialIdentityTest` (4, new, core): with a store that returns the record of `alice` for `bob`, sign-in and step-up are refused seven times as `Unavailable` without counting, the WARN line carries no ids, `alice` still signs in; no reseal after a key rotation; a control run over the real store. Without the change three cases fail. `EclipseStoreTotpCredentialIdentityTest` (1, new): a value of `mallory` planted under the victim's key survives a restart and is refused on every path, the slot of `mallory` still works. `TotpStoreContractCatchesBrokenStoresTest` (+1): the new contract case fails for a store that returns a planted value. |
+
+### `LoginAttemptStore` without atomic attempt operations (SC053) - already fixed by SL014
+
+SC053 describes the same gap as SL014: the attempt operations of `LoginAttemptStore` are abstract since this release, the former defaults are `LegacyLoginAttemptStore`, and `bruteforce/store-not-atomic` reports such a store (see the SL014 entry). No further change.
+
 ### The abuse detection counts an IPv6 client for its /64 (SL033)
 
 | Area | Change |
@@ -2779,6 +2817,10 @@ maintainer's confirmation:
 | SC049-D1 (`3cf6a7a9`) | How does the ceremony service learn that an account holds a second factor? | (c) It reads the keys itself and asks `otherSecondFactors(...)` for the rest; method-aware fresh-proof check, fail closed (recommended, proposed) |
 | SC049-D2 (`e108e56e`) | How does an account that needs two keys register the second? | (a) After a step-up with the first key (recommended, proposed) |
 | SC052-D1 (`ff3856f8`) | Where is a WebAuthn ceremony bound to the origin of its adapter? | (a) The canonical origin is part of the binding digest; the stored form stays (recommended, proposed) |
+| SC054-D1 (`e2f77887`) | Are the names of a stored password hash taken into all 28 copies of the guard test now? | (a) Yes, now; the package lists stay with T4-D2 (recommended, proposed) |
+| SC055-D1 (`d0382cf4`) | How are refresh-token and remember-me stores without atomic operations made visible? | (a) The operations are abstract; the former defaults are `LegacyRefreshTokenStore` / `LegacyRememberMeTokenStore`, reported once per store class and in the bootstrap (recommended, proposed) |
+| SC055-D2 (`ad158d3f`) | Which severity has `dx/refresh-tokens-store-not-atomic`? | (a) Gate class UNSAFE: a WARNING, an ERROR in STRICT, as SL014-D1 (recommended, proposed) |
+| SC056-D1 (`7284a02f`) | Is a TOTP record that names another account only logged, or audited as well? | (a) A WARN line with `totp/credential-identity-mismatch` only, no new audit event (recommended, proposed) |
 
 ## Upgrading
 
@@ -4645,3 +4687,21 @@ deploying, check:
   of all sessions of a subject, a restored session of that subject is ended at its first request
   on this node even when it was signed in after the logout on another node; the user signs in
   again.
+- **Refresh-token and remember-me stores of one's own (SC055), breaking.** `RefreshTokenStore`
+  (`rotate`, `saveUnlessInvalidated`, `deleteBySubject(tenant, subject, invalidBefore)`) and
+  `RememberMeTokenStore` (additionally `markRotated`, `findRotated`) have no defaults any more; a
+  store that relied on them no longer compiles. Implement the operations atomically (one
+  transaction or one lock with the marking `deleteBySubject`) and run `RefreshTokenStoreContract`
+  / `RememberMeTokenStoreContract` against the store. To keep the former, non-atomic behaviour on
+  purpose, extend `LegacyRefreshTokenStore` / `LegacyRememberMeTokenStore` instead of implementing
+  the interface; the services then log `authentication/legacy-refresh-store-not-atomic`,
+  `authentication/legacy-remember-me-store-not-atomic` or
+  `authentication/legacy-remember-me-store-no-trail` once per store class, and a `TokenService`
+  registered through `.refreshTokens(...)` is reported as `dx/refresh-tokens-store-not-atomic`
+  (ERROR in STRICT). A contract test class that opts out with `implementsAtomicRotation()` or
+  `implementsRotationTrail()` keeps working. The shipped stores are not affected.
+- **TOTP credential stores of one's own (SC056).** `TotpCredentialStore.find` must return a
+  record that names exactly the requested tenant and subject; `TotpVerificationService` refuses
+  any other record as `Unavailable` and logs `totp/credential-identity-mismatch`. Treat the code
+  as an alarm. A contract test class can implement `plantForeignValue(...)` to have
+  `foreignValueUnderAnotherKeyIsNotReturned` run against its store.

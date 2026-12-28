@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.persistence.testkit;
 
+import eu.jsentinel.jcustos.authentication.LegacyRememberMeTokenStore;
 import eu.jsentinel.jcustos.authentication.RememberMeTokenRecord;
 import eu.jsentinel.jcustos.authentication.RememberMeTokenStore;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -36,7 +37,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * only the five methods of the releases before 00.84.00 and inherits
  * {@code markRotated}, {@code findRotated}, {@code rotate},
  * {@code saveUnlessInvalidated} and the marking {@code deleteBySubject} from
- * the SPI defaults. It opts out of the rotation-trail and atomic-rotation tests
+ * {@code LegacyRememberMeTokenStore}, the former SPI defaults (SC055). It opts out of the rotation-trail and atomic-rotation tests
  * ({@link #implementsRotationTrail()}, {@link #implementsAtomicRotation()}),
  * which proves that the base contract does not demand more than the defaults
  * deliver and that the opt-outs skip exactly the JS-SEC-128 and JS-SEC-129
@@ -76,7 +77,7 @@ class DefaultsOnlyRememberMeTokenStoreContractTest implements RememberMeTokenSto
     assertTrue(store.findRotated("h1").isEmpty(), "the gap the opt-out documents");
   }
 
-  private static final class DefaultsOnlyStore implements RememberMeTokenStore {
+  private static final class DefaultsOnlyStore extends LegacyRememberMeTokenStore {
 
     private final ConcurrentHashMap<String, RememberMeTokenRecord> tokens = new ConcurrentHashMap<>();
 

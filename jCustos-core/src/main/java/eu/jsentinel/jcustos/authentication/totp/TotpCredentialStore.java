@@ -46,6 +46,15 @@ import java.util.Optional;
  *       administrator's reset or a removal by the holder that overlaps a confirmation is never
  *       overtaken by the credential that confirmation activates (RF09 of 00.86.00).</li>
  *   <li><strong>Tenant separation</strong> on every read and write.</li>
+ *   <li><strong>Identity of the record</strong> (SC056, CWE-345, since 00.87.00).
+ *       {@link #find find(tenant, subject)} returns only a record whose
+ *       {@link TotpCredentialRecord#tenant()} and {@link TotpCredentialRecord#subject()} equal
+ *       the arguments. A stored value that names another account is damage - a swapped backup, a
+ *       wrong join or cache key - and must not be returned: the store reports it as
+ *       {@value #IDENTITY_MISMATCH_CODE} and fails, it does not answer empty, because an empty
+ *       answer would let the account enrol anew over the damage. The verification service checks
+ *       the identity again and opens the secret with the associated data of the account it
+ *       checks, never with those the record names.</li>
  *   <li><strong>Only sealed secrets.</strong> The store keeps the {@link EncryptedSecret} as it
  *       receives it and never sees the plaintext.</li>
  *   <li><strong>Bounded</strong> where the store is held in memory or keyed by request data
@@ -58,11 +67,25 @@ import java.util.Optional;
 public interface TotpCredentialStore {
 
   /**
-   * The active credential of an account.
+   * Diagnostic code of a stored record that names another account than the one it is stored
+   * under (SC056, CWE-345): logged by the stores of jCustos and by {@code TotpVerificationService}
+   * without any account or enrolment id. Such a record is damage to be treated as an incident; the
+   * check that met it is refused as unavailable.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  String IDENTITY_MISMATCH_CODE = "totp/credential-identity-mismatch";
+
+  /**
+   * The active credential of an account. A returned record names exactly this tenant and account
+   * (SC056); a stored value that names another account is not returned - the store fails with
+   * {@value #IDENTITY_MISMATCH_CODE} instead.
    *
    * @param tenant  the tenant; non-null
    * @param subject the account; non-null
-   * @return the record, or empty
+   * @return the record, or empty when the account has no credential
+   * @throws IllegalStateException when the stored value names another account
    */
   Optional<TotpCredentialRecord> find(TenantId tenant, SubjectId subject);
 

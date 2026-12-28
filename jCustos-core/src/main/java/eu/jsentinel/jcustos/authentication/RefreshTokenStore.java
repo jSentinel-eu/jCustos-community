@@ -21,7 +21,6 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 
 import java.time.Instant;
-import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -36,16 +35,27 @@ import java.util.Optional;
  * {@link TokenService} revokes the chain.
  *
  * <h2>Atomicity (JS-SEC-129, CWE-367, CWE-613)</h2>
- * <p>Three operations were added in 00.84.00 as default methods:
- * {@link #rotate}, {@link #saveUnlessInvalidated} and
- * {@link #deleteBySubject(TenantId, SubjectId, Instant)}. Their defaults
- * are built from the older single-record operations and keep the
- * behaviour — and the races — of the releases before: a revocation that
- * lands between the claim and the storing of the successor is lost. The
- * shipped stores override all three with one critical section each.
- * <strong>A store that keeps the defaults should override them</strong>;
- * the defaults exist so that such a store still compiles and works, not
- * because they are sufficient.</p>
+ * <p>Three operations were added in 00.84.00: {@link #rotate},
+ * {@link #saveUnlessInvalidated} and
+ * {@link #deleteBySubject(TenantId, SubjectId, Instant)}. The shipped
+ * stores implement each with one critical section.</p>
+ *
+ * <p><strong>The three operations are abstract (SC055, CWE-367, CWE-613,
+ * since 00.87.00).</strong> Until 00.87.00 they were {@code default}
+ * methods built from the older single-record operations, which kept the
+ * races of the releases before: a revocation that lands between the claim
+ * and the storing of the successor was lost, and an issuance that started
+ * before a {@code revokeAll} stored its token after it - silently, because a
+ * store written before 00.84.00 compiled and started unchanged. The
+ * non-atomic behaviour is still available as a visible choice: a store that
+ * extends {@link LegacyRefreshTokenStore} inherits it, {@link TokenService}
+ * logs {@value LegacyRefreshTokenStore#NOT_ATOMIC_CODE} once for such a
+ * store class and answers {@code false} from
+ * {@link TokenService#storeIsAtomic()}, and the bootstrap reports
+ * {@code dx/refresh-tokens-store-not-atomic} for a service registered with
+ * {@code .refreshTokens(...)}. {@code RefreshTokenStoreContract} in
+ * {@code jCustos-persistence-testkit} states what an atomic implementation
+ * has to satisfy.</p>
  *
  * <p>Implementations must be thread-safe.
  */
@@ -96,13 +106,8 @@ public interface RefreshTokenStore {
    * stored; no other thread can observe one without the other. On refusal
    * nothing is changed and the successor is not stored.</p>
    *
-   * <p><strong>The default is not atomic.</strong> It calls
-   * {@link #markReplaced}, re-reads the old record and stores the successor
-   * with {@link #save}. It refuses a record that was revoked or had expired
-   * before the claim, but a {@link #markRevoked} or {@link #deleteBySubject}
-   * that lands between its claim and its save is lost — the behaviour before
-   * 00.84.00. It is kept so that existing implementations continue to work
-   * and is deprecated as an implementation: override this method.</p>
+   * <p>Abstract since 00.87.00 (SC055); the former non-atomic default lives
+   * on in {@link LegacyRefreshTokenStore#rotate}.</p>
    *
    * @param oldHash   hash of the presented token; non-blank
    * @param successor the record that replaces it; non-null, with a hash
@@ -112,21 +117,7 @@ public interface RefreshTokenStore {
    *     the successor
    * @since 00.84.00
    */
-  default boolean rotate(String oldHash, RefreshTokenRecord successor, Instant now) {
-    Objects.requireNonNull(successor, "successor must not be null");
-    Objects.requireNonNull(now, "now must not be null");
-    if (!markReplaced(oldHash, successor.tokenHash(), now)) {
-      return false;
-    }
-    Optional<RefreshTokenRecord> claimed = findByHash(oldHash);
-    if (claimed.isEmpty() || claimed.get().isRevoked() || claimed.get().isExpired(now)) {
-      // Revoked, expired or deleted before the claim: the claim spent a dead
-      // token; do not give it a successor.
-      return false;
-    }
-    save(successor);
-    return true;
-  }
+  boolean rotate(String oldHash, RefreshTokenRecord successor, Instant now);
 
   /**
    * Stores {@code record} unless the subject's tokens were invalidated at a
@@ -143,18 +134,16 @@ public interface RefreshTokenStore {
    * the issuance. A store must compare the record's {@code createdAt}, never
    * its own clock.</p>
    *
-   * <p>The default stores unconditionally and returns {@code true} — a store
-   * that keeps it has no mark and behaves as before 00.84.00.</p>
+   * <p>Abstract since 00.87.00 (SC055); the former default, which stores
+   * unconditionally, lives on in
+   * {@link LegacyRefreshTokenStore#saveUnlessInvalidated}.</p>
    *
    * @param record record to persist; non-null
    * @return {@code true} when the record was stored, {@code false} when the
    *     subject's invalidation mark refused it
    * @since 00.84.00
    */
-  default boolean saveUnlessInvalidated(RefreshTokenRecord record) {
-    save(record);
-    return true;
-  }
+  boolean saveUnlessInvalidated(RefreshTokenRecord record);
 
   /**
    * Marks the record for {@code tokenHash} revoked at {@code at}.
@@ -186,8 +175,9 @@ public interface RefreshTokenStore {
    * atomic step; a later mark replaces an earlier one, an earlier one is
    * ignored. The mark survives a restart in a persistent store.
    *
-   * <p>The default deletes without leaving a mark, which is the behaviour
-   * before 00.84.00.</p>
+   * <p>Abstract since 00.87.00 (SC055); the former default, which deletes
+   * without leaving a mark, lives on in
+   * {@link LegacyRefreshTokenStore#deleteBySubject(TenantId, SubjectId, Instant)}.</p>
    *
    * @param tenant        tenant scope; non-null
    * @param subjectId     subject; non-null
@@ -195,10 +185,7 @@ public interface RefreshTokenStore {
    * @return number of records removed
    * @since 00.84.00
    */
-  default int deleteBySubject(TenantId tenant, SubjectId subjectId, Instant invalidBefore) {
-    Objects.requireNonNull(invalidBefore, "invalidBefore must not be null");
-    return deleteBySubject(tenant, subjectId);
-  }
+  int deleteBySubject(TenantId tenant, SubjectId subjectId, Instant invalidBefore);
 
   /**
    * Drops every record whose {@link RefreshTokenRecord#expiresAt()}

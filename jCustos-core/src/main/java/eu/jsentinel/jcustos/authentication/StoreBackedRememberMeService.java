@@ -35,6 +35,7 @@ import java.util.Base64;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
@@ -63,7 +64,11 @@ import static java.util.Objects.requireNonNull;
  * consequence, because a browser sends parallel requests with the same
  * cookie. Replay detection needs a store that keeps the trail of rotated
  * tokens ({@link RememberMeTokenStore#findRotated}); with a store that does
- * not, rotation still works and a replayed token is simply unknown.</p>
+ * not, rotation still works and a replayed token is simply unknown. Since
+ * 00.87.00 (SC055) such a store is a visible choice - it extends
+ * {@link LegacyRememberMeTokenStore} - and the service logs
+ * {@value LegacyRememberMeTokenStore#NO_TRAIL_CODE} once per store class and
+ * answers {@code false} from {@link #storeKeepsRotationTrail()}.</p>
  *
  * <p>The replay is audited: a {@link SessionInvalidated} event with the reason
  * {@value #REASON_TOKEN_REPLAY} and the subject whose remembered logins were
@@ -84,7 +89,10 @@ import static java.util.Objects.requireNonNull;
  * password change - that landed between them was undone by the successor, and
  * an {@code issue} that began before the revocation stored its token after it.
  * The guarantees hold with a store that implements the atomic operations; both
- * shipped stores do.</p>
+ * shipped stores do. A store that keeps the non-atomic implementations of
+ * {@link LegacyRememberMeTokenStore} is logged as
+ * {@value LegacyRememberMeTokenStore#NOT_ATOMIC_CODE} once per store class
+ * (SC055) and answers {@code false} from {@link #storeIsAtomic()}.</p>
  *
  * <h2>Account state (SB08, CWE-613, CWE-285)</h2>
  * <p>The service judges a token by its record alone. Without a gate it does
@@ -197,6 +205,12 @@ public final class StoreBackedRememberMeService implements HasLogger {
   private final JCustosAuditService auditService;
   /** Asked before a token is issued, accepted or rotated (SB08); allow-all by default. */
   private final SubjectSignInGate signInGate;
+  /**
+   * SC055: the store classes already reported - once per class and code, not per service:
+   * {@link #withSignInGate} copies the service. Bounded by the number of store classes.
+   */
+  private static final Set<Class<?>> REPORTED_NOT_ATOMIC = ConcurrentHashMap.newKeySet();
+  private static final Set<Class<?>> REPORTED_NO_TRAIL = ConcurrentHashMap.newKeySet();
 
   /**
    * Convenience constructor: binds to {@link TenantId#DEFAULT},
@@ -269,6 +283,27 @@ public final class StoreBackedRememberMeService implements HasLogger {
     this.tokenSource = requireNonNull(tokenSource, "tokenSource must not be null");
     this.auditService = auditService;
     this.signInGate = requireNonNull(signInGate, "signInGate must not be null");
+    reportLegacyStore(store);
+  }
+
+  /** SC055 (CWE-367, CWE-613, CWE-294): names the store class, never a token or a subject. */
+  private void reportLegacyStore(RememberMeTokenStore store) {
+    Class<?> type = store.getClass();
+    if (!LegacyRememberMeTokenStore.isAtomic(store) && REPORTED_NOT_ATOMIC.add(type)) {
+      logger().warn("{}: the remember-me store {} keeps a non-atomic implementation of rotate, "
+              + "saveUnlessInvalidated or deleteBySubject(tenant, subject, invalidBefore) from "
+              + "LegacyRememberMeTokenStore; a revocation that races a rotation or an issuance "
+              + "can be lost. Implement all three atomically and run "
+              + "RememberMeTokenStoreContract.", LegacyRememberMeTokenStore.NOT_ATOMIC_CODE,
+          type.getName());
+    }
+    if (!LegacyRememberMeTokenStore.keepsRotationTrail(store) && REPORTED_NO_TRAIL.add(type)) {
+      logger().warn("{}: the remember-me store {} keeps no rotation trail (markRotated and "
+              + "findRotated of LegacyRememberMeTokenStore); a replayed remember-me token is not "
+              + "recognised, so a theft is neither revoked nor audited. Implement both and run "
+              + "RememberMeTokenStoreContract.", LegacyRememberMeTokenStore.NO_TRAIL_CODE,
+          type.getName());
+    }
   }
 
   /**
@@ -294,6 +329,34 @@ public final class StoreBackedRememberMeService implements HasLogger {
    */
   public boolean checksAccountState() {
     return signInGate != SubjectSignInGate.allowAll();
+  }
+
+  /**
+   * Whether the store of this service implements rotation and revocation atomically itself
+   * (SC055, CWE-367): {@code false} for a store that keeps a non-atomic implementation of
+   * {@link LegacyRememberMeTokenStore}. {@code true} does not prove atomicity - only
+   * {@code RememberMeTokenStoreContract} does.
+   *
+   * @return {@code false} when a revocation that races a rotation can be lost
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean storeIsAtomic() {
+    return LegacyRememberMeTokenStore.isAtomic(store);
+  }
+
+  /**
+   * Whether the store of this service keeps the trail of rotated tokens (SC055, CWE-294):
+   * {@code false} for a store that keeps the trail-less {@code markRotated} or
+   * {@code findRotated} of {@link LegacyRememberMeTokenStore}; a replayed token is then not
+   * recognised.
+   *
+   * @return {@code false} when replay detection cannot work
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean storeKeepsRotationTrail() {
+    return LegacyRememberMeTokenStore.keepsRotationTrail(store);
   }
 
   /**

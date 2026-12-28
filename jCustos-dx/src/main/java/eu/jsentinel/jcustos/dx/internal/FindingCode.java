@@ -325,6 +325,11 @@ public enum FindingCode {
   /** Refresh tokens without an account check. */
   REFRESH_TOKENS_WITHOUT_ACCOUNT_CHECK("dx/refresh-tokens-without-account-check",
       GateClass.ADVISORY),
+  /**
+   * SC055: refresh tokens over a store that extends {@code LegacyRefreshTokenStore} and keeps a
+   * non-atomic rotation or revocation.
+   */
+  REFRESH_TOKENS_STORE_NOT_ATOMIC("dx/refresh-tokens-store-not-atomic", GateClass.UNSAFE),
 
   // ---- SA12-2-D1: bootstrap extensions -------------------------------------------------------
 

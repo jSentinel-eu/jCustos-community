@@ -28,7 +28,11 @@ import java.util.Objects;
  * do; it is stored only in sealed form. An implementation encrypts with authenticated
  * encryption and binds the result to associated data: {@link TotpCredentialRecord#associatedData()}
  * names tenant, account and enrolment, so a sealed secret copied into the record of another
- * account does not open ({@link TotpCipherFailure#UNAUTHENTIC}). Where the key lives is the
+ * account does not open ({@link TotpCipherFailure#UNAUTHENTIC}). The binding holds only when the
+ * caller builds the associated data from the identity it checks - for a check of an account
+ * {@code TotpCredentialRecord.associatedData(tenant, subject, credentialId)} of that account -
+ * not from the record it has read: a whole record of another account placed under the key of the
+ * account opens with its own associated data (SC056, CWE-345). Where the key lives is the
  * application's choice: {@link AesGcmTotpSecretCipher} holds it in the JVM, loaded like the
  * pepper from a key file or the environment (decision TOTP-3 a); a cipher on a PKCS#11 token is
  * the planned next stage.</p>

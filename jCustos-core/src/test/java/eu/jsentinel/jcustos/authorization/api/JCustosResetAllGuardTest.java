@@ -116,6 +116,10 @@ class JCustosResetAllGuardTest {
       + "earlier failures";
   private static final String CONSTANT = "constant set or lookup table, initialised once and "
       + "never mutated";
+  private static final String WARN_ONCE_LEGACY_STORE = "SC055 warn-once set of the token-store "
+      + "classes reported as keeping a legacy, non-atomic or trail-less implementation: a JVM-wide "
+      + "diagnostic bounded by the number of store classes, not configuration, so a reset does not "
+      + "repeat the warning";
   private static final String WARN_ONCE_CORRELATION = "R5 warn-once flag of a failing "
       + "correlation-id resolver: JVM-wide by design, like the Noop fallback warnings, so a reset "
       + "does not repeat the warning";
@@ -189,7 +193,15 @@ class JCustosResetAllGuardTest {
       Map.entry("eu.jsentinel.jcustos.authentication.assurance.AmrValues#KNOWLEDGE", CONSTANT),
       Map.entry("eu.jsentinel.jcustos.authentication.assurance.AmrValues#POSSESSION", CONSTANT),
       Map.entry("eu.jsentinel.jcustos.authentication.assurance.AmrValues#INHERENCE", CONSTANT),
-      Map.entry("eu.jsentinel.jcustos.authentication.assurance.AmrValues#REGISTERED", CONSTANT));
+      Map.entry("eu.jsentinel.jcustos.authentication.assurance.AmrValues#REGISTERED", CONSTANT),
+      Map.entry("eu.jsentinel.jcustos.authentication.TokenService#REPORTED_NOT_ATOMIC",
+          WARN_ONCE_LEGACY_STORE),
+      Map.entry(
+          "eu.jsentinel.jcustos.authentication.StoreBackedRememberMeService#REPORTED_NOT_ATOMIC",
+          WARN_ONCE_LEGACY_STORE),
+      Map.entry(
+          "eu.jsentinel.jcustos.authentication.StoreBackedRememberMeService#REPORTED_NO_TRAIL",
+          WARN_ONCE_LEGACY_STORE));
 
   /** Real instances for plain reference slots, keyed by the declared type of the slot. */
   private static final Map<Class<?>, Supplier<Object>> SAMPLES = Map.of(

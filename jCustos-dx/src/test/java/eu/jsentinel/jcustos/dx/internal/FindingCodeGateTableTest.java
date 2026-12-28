@@ -176,6 +176,8 @@ class FindingCodeGateTableTest {
         "WWWE");
     row(FindingCode.REFRESH_TOKENS_WITHOUT_ACCOUNT_CHECK,
         "dx/refresh-tokens-without-account-check", "WWWW");
+    row(FindingCode.REFRESH_TOKENS_STORE_NOT_ATOMIC, "dx/refresh-tokens-store-not-atomic",
+        "WWWE");
     row(FindingCode.EXTENSION_LOAD_FAILURE, "bootstrap/extension-load-failure", "WWEE");
     row(FindingCode.EXTENSION_FAILED, "bootstrap/extension-failed", "WWEE");
     row(FindingCode.EXTENSION_REFUSED, "bootstrap/extension-refused", "EEEE");

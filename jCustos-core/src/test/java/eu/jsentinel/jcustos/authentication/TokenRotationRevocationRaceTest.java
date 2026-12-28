@@ -138,9 +138,10 @@ class TokenRotationRevocationRaceTest {
 
   /**
    * A store as a third party would have written it before 00.84.00: the
-   * original operations only, the new ones inherited as defaults.
+   * original operations only, the new ones inherited from LegacyRefreshTokenStore (the former
+   * defaults, SC055).
    */
-  private static final class LegacyStore implements RefreshTokenStore {
+  private static final class LegacyStore extends LegacyRefreshTokenStore {
     final InMemoryRefreshTokenStore real = new InMemoryRefreshTokenStore();
     final AtomicReference<Runnable> beforeClaim = new AtomicReference<>();
 

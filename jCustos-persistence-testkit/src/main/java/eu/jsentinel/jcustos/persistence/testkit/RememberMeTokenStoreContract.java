@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.persistence.testkit;
 
+import eu.jsentinel.jcustos.authentication.LegacyRememberMeTokenStore;
 import eu.jsentinel.jcustos.authentication.RememberMeTokenRecord;
 import eu.jsentinel.jcustos.authentication.RememberMeTokenStore;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -50,8 +51,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * {@link RememberMeTokenStore#findRotated}. It is what lets
  * {@code StoreBackedRememberMeService.rotate} recognise a token that was
  * already exchanged and is presented again. A store that implements the trail
- * passes; a store that still inherits the default methods does not, because
- * the defaults keep no trail. Such a store overrides
+ * passes; a store that keeps the former defaults - since 00.87.00 (SC055) by
+ * extending {@code LegacyRememberMeTokenStore} - does not, because they keep
+ * no trail. Such a store overrides
  * {@link #implementsRotationTrail()} to return {@code false} until it has
  * caught up, which skips these tests and documents the gap in its own test
  * class — with it, rotation works and a replayed token is merely unknown.</p>
@@ -60,8 +62,14 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * operations added in 00.84.00 — {@link RememberMeTokenStore#rotate},
  * {@link RememberMeTokenStore#saveUnlessInvalidated} and the marking
  * {@link RememberMeTokenStore#deleteBySubject(TenantId, SubjectId, Instant)}.
- * A store that inherits the defaults overrides
- * {@link #implementsAtomicRotation()} to return {@code false}.</p>
+ * A store that keeps the former defaults overrides
+ * {@link #implementsAtomicRotation()} to return {@code false}. At run time
+ * {@code StoreBackedRememberMeService} still logs
+ * {@code authentication/legacy-remember-me-store-not-atomic} and
+ * {@code authentication/legacy-remember-me-store-no-trail} for such a store;
+ * with the defaults of the two opt-outs,
+ * {@code sc055StoreDoesNotKeepTheLegacyOperations} checks that the store keeps
+ * none of the legacy implementations.</p>
  *
  * <p>Since 00.87.00 (SL020, CWE-613) the trail of a {@link RememberMeTokenStore#rotate} names
  * the successor's hash ({@link RememberMeTokenStore.RotatedToken#successorHash()}), so that
@@ -108,6 +116,28 @@ public interface RememberMeTokenStoreContract {
    */
   default boolean implementsAtomicRotation() {
     return true;
+  }
+
+  /**
+   * SC055: a store that claims the trail or the atomic operations does not keep the
+   * implementations of {@link LegacyRememberMeTokenStore} for them.
+   *
+   * @since 00.87.00
+   */
+  @Test
+  @DisplayName("SC055: a store with trail and atomic rotation keeps no legacy implementation")
+  default void sc055StoreDoesNotKeepTheLegacyOperations() {
+    RememberMeTokenStore store = newStore();
+    if (implementsRotationTrail()) {
+      assertTrue(LegacyRememberMeTokenStore.keepsRotationTrail(store),
+          "the store keeps the trail-less markRotated or findRotated of "
+              + "LegacyRememberMeTokenStore: " + store.getClass().getName());
+    }
+    if (implementsAtomicRotation()) {
+      assertTrue(LegacyRememberMeTokenStore.isAtomic(store),
+          "the store keeps a non-atomic implementation of LegacyRememberMeTokenStore: "
+              + store.getClass().getName());
+    }
   }
 
   Instant T0 = Instant.parse("2026-01-01T00:00:00Z");

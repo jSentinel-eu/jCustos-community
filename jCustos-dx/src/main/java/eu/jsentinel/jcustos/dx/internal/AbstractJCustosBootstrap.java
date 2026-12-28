@@ -3115,6 +3115,18 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
                 + "pair is handed out; wire a RevokingCredentialChangeListener into "
                 + "CredentialLifecycleService as well.");
       }
+      // SC055 (CWE-367, CWE-613): a store that keeps the legacy, non-atomic rotation loses a
+      // logout everywhere that races a rotation; WARNING, ERROR in STRICT (decision SC055-D2).
+      if (!state.tokenService().storeIsAtomic()) {
+        report(warnings, FindingCode.REFRESH_TOKENS_STORE_NOT_ATOMIC,
+            "TokenService runs over a RefreshTokenStore that extends LegacyRefreshTokenStore "
+                + "and keeps a non-atomic rotate, saveUnlessInvalidated or deleteBySubject("
+                + "tenant, subject, invalidBefore): a revocation that races a rotation or an "
+                + "issuance can be lost.",
+            "Implement the three operations atomically in the store (one transaction or one "
+                + "lock with the marking deleteBySubject) and run RefreshTokenStoreContract "
+                + "against it.");
+      }
     }
   }
 

@@ -61,9 +61,20 @@ public final class InMemoryTotpCredentialStore implements TotpCredentialStore {
     this.maxEntries = CapacityBound.requirePositiveCapacity(maxEntries);
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The key is built from the record when it is stored, so a record of another account cannot
+   * get here; the check is kept as the pattern for stores of one's own (SC056).</p>
+   */
   @Override
   public synchronized Optional<TotpCredentialRecord> find(TenantId tenant, SubjectId subject) {
-    return Optional.ofNullable(records.get(new AccountKey(tenant, subject)));
+    TotpCredentialRecord found = records.get(new AccountKey(tenant, subject));
+    if (found != null && (!found.tenant().equals(tenant) || !found.subject().equals(subject))) {
+      throw new IllegalStateException(IDENTITY_MISMATCH_CODE
+          + ": a stored TOTP credential names another account");
+    }
+    return Optional.ofNullable(found);
   }
 
   @Override

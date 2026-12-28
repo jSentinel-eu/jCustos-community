@@ -184,11 +184,12 @@ class RememberMeRevokeAfterRotationTest {
   }
 
   /**
-   * A real store that rotates through the SPI defaults - {@code markRotated}, then
-   * {@code saveUnlessInvalidated} - and so leaves a trail without the successor, as a store
-   * written before 00.87.00 or a trail read back from older storage does.
+   * A real store that rotates through the former SPI defaults of LegacyRememberMeTokenStore
+   * (SC055) - {@code markRotated}, then {@code saveUnlessInvalidated} - and so leaves a trail
+   * without the successor, as a store written before 00.87.00 or a trail read back from older
+   * storage does.
    */
-  private static final class TrailWithoutSuccessorStore implements RememberMeTokenStore {
+  private static final class TrailWithoutSuccessorStore extends LegacyRememberMeTokenStore {
     private final InMemoryRememberMeTokenStore real = new InMemoryRememberMeTokenStore();
 
     @Override

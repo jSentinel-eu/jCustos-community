@@ -36,13 +36,12 @@ import java.util.Optional;
  *
  * <h2>Rotation (JS-SEC-128, CWE-613)</h2>
  * <p>{@link StoreBackedRememberMeService#rotate} replaces a token on every
- * use. Two operations were added for it in 00.84.00 as default methods:
+ * use. Two operations were added for it in 00.84.00:
  * {@link #markRotated} claims the presented token, and {@link #findRotated}
  * answers whether a hash that is no longer live was consumed by a rotation —
- * the signal that a consumed token is being presented again. The defaults
- * keep existing implementations working: rotation itself works with any
- * store, but a store that keeps the default of {@link #findRotated} cannot
- * recognise a replayed token. The shipped in-memory store implements both.</p>
+ * the signal that a consumed token is being presented again. A store without
+ * such a trail cannot recognise a replayed token. The shipped stores
+ * implement both.</p>
  *
  * <h2>Atomic rotation and revocation (JS-SEC-129, CWE-367, CWE-613)</h2>
  * <p>Three further operations follow the pattern of {@link RefreshTokenStore}:
@@ -52,8 +51,23 @@ import java.util.Optional;
  * {@link #saveUnlessInvalidated} refuses a record that is older than that
  * mark. Until 00.84.00 the service claimed and stored in two calls, and a
  * {@code revokeAll} that landed between them was undone by the successor. The
- * defaults keep that behaviour; the shipped stores override all three.
- * <strong>A store that keeps the defaults should override them</strong>.</p>
+ * shipped stores implement all three atomically.</p>
+ *
+ * <p><strong>The five operations are abstract (SC055, CWE-367, CWE-613,
+ * CWE-294, since 00.87.00).</strong> Until 00.87.00 they were
+ * {@code default} methods that kept the races and recorded no trail: a store
+ * written before 00.84.00 compiled and started unchanged, a revocation that
+ * raced a rotation could be lost, and a stolen token that was rotated away
+ * and presented again by its owner was neither recognised nor revoked nor
+ * audited - without any signal. The former defaults are still available as a
+ * visible choice: a store that extends {@link LegacyRememberMeTokenStore}
+ * inherits them, and {@link StoreBackedRememberMeService} logs
+ * {@value LegacyRememberMeTokenStore#NOT_ATOMIC_CODE} and, where the trail is
+ * missing as well, {@value LegacyRememberMeTokenStore#NO_TRAIL_CODE} once for
+ * such a store class ({@link StoreBackedRememberMeService#storeIsAtomic()},
+ * {@link StoreBackedRememberMeService#storeKeepsRotationTrail()}).
+ * {@code RememberMeTokenStoreContract} in {@code jCustos-persistence-testkit}
+ * states what an implementation has to satisfy.</p>
  *
  * <p>Implementations must be thread-safe.
  */
@@ -95,32 +109,28 @@ public interface RememberMeTokenStore {
    * {@link #deleteByHash}, {@link #deleteBySubject} or {@link #purgeExpired}
    * leaves no trail.</p>
    *
-   * <p>The default claims through {@link #deleteByHash} and keeps no trail.</p>
+   * <p>Abstract since 00.87.00 (SC055); the former default, which claims
+   * through {@link #deleteByHash} and keeps no trail, lives on in
+   * {@link LegacyRememberMeTokenStore#markRotated}.</p>
    *
    * @param tokenHash hash of the presented token; non-blank
    * @param at        rotation instant; non-null
    * @return {@code true} when this call retired a live record
    * @since 00.84.00
    */
-  default boolean markRotated(String tokenHash, Instant at) {
-    Objects.requireNonNull(at, "at must not be null");
-    return deleteByHash(tokenHash);
-  }
+  boolean markRotated(String tokenHash, Instant at);
 
   /**
    * Looks up the trail {@link #markRotated} left for {@code tokenHash}.
    *
-   * <p>The default returns empty: the store keeps no trail, and a token
-   * that was rotated away is indistinguishable from one that never
-   * existed.</p>
+   * <p>Abstract since 00.87.00 (SC055); the former default, which always
+   * answers empty, lives on in {@link LegacyRememberMeTokenStore#findRotated}.</p>
    *
    * @param tokenHash token hash; non-blank
    * @return the consumed record and the instant of its rotation, if known
    * @since 00.84.00
    */
-  default Optional<RotatedToken> findRotated(String tokenHash) {
-    return Optional.empty();
-  }
+  Optional<RotatedToken> findRotated(String tokenHash);
 
   /**
    * Trail of a token that was consumed by a rotation.
@@ -187,11 +197,8 @@ public interface RememberMeTokenStore {
    * ({@link RotatedToken#successorHash()}), so that a revocation with the old token reaches the
    * successor; {@code RememberMeTokenStoreContract} checks it.</p>
    *
-   * <p><strong>The default is not atomic.</strong> It calls
-   * {@link #markRotated} and then {@link #saveUnlessInvalidated}; a
-   * {@link #deleteBySubject} that lands between the two is undone by the
-   * successor unless {@code saveUnlessInvalidated} refuses it - the
-   * behaviour before 00.84.00. Override this method.</p>
+   * <p>Abstract since 00.87.00 (SC055); the former non-atomic default
+   * lives on in {@link LegacyRememberMeTokenStore#rotate}.</p>
    *
    * @param oldHash   hash of the presented token; non-blank
    * @param successor the record that replaces it; non-null, with a hash
@@ -202,14 +209,7 @@ public interface RememberMeTokenStore {
    *     successor
    * @since 00.84.00
    */
-  default boolean rotate(String oldHash, RememberMeTokenRecord successor, Instant now) {
-    Objects.requireNonNull(successor, "successor must not be null");
-    Objects.requireNonNull(now, "now must not be null");
-    if (!markRotated(oldHash, now)) {
-      return false;
-    }
-    return saveUnlessInvalidated(successor);
-  }
+  boolean rotate(String oldHash, RememberMeTokenRecord successor, Instant now);
 
   /**
    * Stores {@code record} unless the subject's tokens were invalidated at a
@@ -220,16 +220,15 @@ public interface RememberMeTokenStore {
    * created at or after the mark is stored. Check and store are one atomic
    * step.
    *
-   * <p>The default stores unconditionally and returns {@code true}.</p>
+   * <p>Abstract since 00.87.00 (SC055); the former default, which stores
+   * unconditionally, lives on in
+   * {@link LegacyRememberMeTokenStore#saveUnlessInvalidated}.</p>
    *
    * @param record record to persist; non-null
    * @return {@code true} when the record was stored
    * @since 00.84.00
    */
-  default boolean saveUnlessInvalidated(RememberMeTokenRecord record) {
-    save(record);
-    return true;
-  }
+  boolean saveUnlessInvalidated(RememberMeTokenRecord record);
 
   /**
    * Drops every token and trail of {@code subjectId} within {@code tenant}
@@ -241,7 +240,9 @@ public interface RememberMeTokenStore {
    * one, an earlier one is ignored. The mark survives a restart in a
    * persistent store.
    *
-   * <p>The default deletes without leaving a mark.</p>
+   * <p>Abstract since 00.87.00 (SC055); the former default, which deletes
+   * without leaving a mark, lives on in
+   * {@link LegacyRememberMeTokenStore#deleteBySubject(TenantId, SubjectId, Instant)}.</p>
    *
    * @param tenant        tenant scope; non-null
    * @param subjectId     subject; non-null
@@ -249,10 +250,7 @@ public interface RememberMeTokenStore {
    * @return number of live records removed
    * @since 00.84.00
    */
-  default int deleteBySubject(TenantId tenant, SubjectId subjectId, Instant invalidBefore) {
-    Objects.requireNonNull(invalidBefore, "invalidBefore must not be null");
-    return deleteBySubject(tenant, subjectId);
-  }
+  int deleteBySubject(TenantId tenant, SubjectId subjectId, Instant invalidBefore);
 
   /**
    * Drops every token issued to {@code subjectId} within

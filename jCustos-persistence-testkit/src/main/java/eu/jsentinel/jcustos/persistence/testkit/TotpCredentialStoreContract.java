@@ -53,6 +53,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Contract every {@link TotpCredentialStore} must satisfy (00.86.00, T2; TOTP concept A.3;
@@ -62,10 +63,14 @@ import static org.junit.jupiter.api.Assertions.fail;
  * separation; a removal epoch that every removal raises and that a conditional activation checks
  * in the same atomic step (RF09); the sealed secret kept byte for byte, so that it opens for its
  * own account only; a bound that refuses and changes nothing; restart; no secret in
- * {@code toString}.
+ * {@code toString}; and, since 00.87.00 (SC056, CWE-345), a {@code find} that returns only a
+ * record of the account asked for.
  *
  * <p>A binding implements {@link #newStore()}, declares its bound ({@link #newBoundedStore(int)},
- * SB89) and its restart ({@link #reopen} or {@link #processScoped()}, SB90).</p>
+ * SB89) and its restart ({@link #reopen} or {@link #processScoped()}, SB90). A binding whose
+ * store can hold a value under a key that the value does not name - a table, a map or a row keyed
+ * apart from the record - implements {@link #plantForeignValue}, so that the contract checks
+ * that such damage is not returned.</p>
  *
  * @since 00.86.00
  */
@@ -112,6 +117,26 @@ public interface TotpCredentialStoreContract {
 
   /** @return {@code true} for a store that lives as long as its process */
   default boolean processScoped() {
+    return false;
+  }
+
+  /**
+   * Places the stored value of {@code from} unchanged under the key of {@code to} as well, the way
+   * someone with write access to the backend but without the cipher key would (SC056, CWE-345).
+   * The default answers {@code false}: the binding cannot do it, and the test that needs it is
+   * skipped. A store that derives its key from the record it stores cannot hold such a value and
+   * keeps the default; a store over a table, a map or rows keyed apart from the value should
+   * implement it.
+   *
+   * @param store  a store of {@link #newStore()} holding a credential of both accounts
+   * @param tenant the tenant of both accounts
+   * @param from   the account whose value is copied
+   * @param to     the account whose slot receives the copy
+   * @return {@code true} when the value was placed
+   * @since 00.87.00
+   */
+  default boolean plantForeignValue(TotpCredentialStore store, TenantId tenant, SubjectId from,
+                                    SubjectId to) {
     return false;
   }
 
@@ -189,6 +214,7 @@ public interface TotpCredentialStoreContract {
     assertEquals(Optional.empty(), store.find(TenantId.DEFAULT, ALICE));
     TotpCredentialRecord alice = stored(store, activated(TenantId.DEFAULT, ALICE, "e1"));
     assertEquals(Optional.of(alice), store.find(TenantId.DEFAULT, ALICE));
+    assertNamesTheAccount(store, TenantId.DEFAULT, ALICE);
     assertEquals(alice.sealed(), store.find(TenantId.DEFAULT, ALICE).orElseThrow().sealed(),
         "the sealed secret is kept byte for byte");
     assertEquals(Optional.empty(), store.find(TenantId.DEFAULT, BOB));
@@ -210,6 +236,8 @@ public interface TotpCredentialStoreContract {
     TotpCredentialRecord other = stored(store, activated(OTHER_TENANT, ALICE, "e1"));
     assertEquals(Optional.of(alice), store.find(TenantId.DEFAULT, ALICE));
     assertEquals(Optional.of(other), store.find(OTHER_TENANT, ALICE));
+    assertNamesTheAccount(store, TenantId.DEFAULT, ALICE);
+    assertNamesTheAccount(store, OTHER_TENANT, ALICE);
     assertTrue(store.advanceLastStep(other, STEP, T0).isSuccess());
     assertEquals(TotpVerifier.NO_ACCEPTED_STEP,
         store.find(TenantId.DEFAULT, ALICE).orElseThrow().lastAcceptedStep(),
@@ -479,6 +507,47 @@ public interface TotpCredentialStoreContract {
     assertEquals(TotpCipherFailure.UNAUTHENTIC, cipher.open(otherTenant.sealed(),
         otherTenant.associatedData()).fold(opened -> null, failure -> failure),
         "the same account name in another tenant");
+  }
+
+  /**
+   * Fails unless the record {@code find} returns for the account names exactly that tenant and
+   * account (SC056).
+   *
+   * @param store   the store
+   * @param tenant  the tenant asked for
+   * @param subject the account asked for
+   */
+  default void assertNamesTheAccount(TotpCredentialStore store, TenantId tenant,
+                                     SubjectId subject) {
+    TotpCredentialRecord found = store.find(tenant, subject).orElseThrow();
+    assertEquals(tenant, found.tenant(), "find returned a record of another tenant");
+    assertEquals(subject, found.subject(), "find returned a record of another account");
+  }
+
+  /**
+   * A value of another account placed under the key of an account is damage (SC056, CWE-345): a
+   * whole record of alice under bob's key would open with alice's own associated data and accept
+   * the codes of alice's app as bob's second factor. {@code find} must not return it - neither as
+   * alice's record nor as empty, which would let bob enrol anew over the damage - but fail with an
+   * {@link IllegalStateException}, and alice's own slot keeps working. Runs where the binding
+   * implements {@link #plantForeignValue}.
+   */
+  @Test
+  @DisplayName("a value of another account under an account's key is not returned (SC056)")
+  default void foreignValueUnderAnotherKeyIsNotReturned() {
+    TotpCredentialStore store = newStore();
+    TotpCredentialRecord alice = stored(store, activated(TenantId.DEFAULT, ALICE, "e1"));
+    stored(store, activated(TenantId.DEFAULT, BOB, "e2"));
+    assumeTrue(plantForeignValue(store, TenantId.DEFAULT, ALICE, BOB),
+        "the binding cannot place a value under a foreign key");
+    assertThrows(IllegalStateException.class, () -> store.find(TenantId.DEFAULT, BOB),
+        "a record of alice under bob's key must not be returned");
+    assertEquals(Optional.of(alice), store.find(TenantId.DEFAULT, ALICE),
+        "alice's own slot is unaffected");
+    TotpCredentialRecord advanced = store.advanceLastStep(alice, STEP, T0).getOrThrow();
+    assertEquals(Optional.of(advanced), store.find(TenantId.DEFAULT, ALICE));
+    assertThrows(IllegalStateException.class, () -> store.find(TenantId.DEFAULT, BOB),
+        "the copy under bob's key stays refused");
   }
 
   /** Neither the secret nor the sealed bytes appear in {@code toString}. */

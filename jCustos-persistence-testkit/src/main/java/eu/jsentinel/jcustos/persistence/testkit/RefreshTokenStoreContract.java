@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.persistence.testkit;
 
+import eu.jsentinel.jcustos.authentication.LegacyRefreshTokenStore;
 import eu.jsentinel.jcustos.authentication.RefreshTokenRecord;
 import eu.jsentinel.jcustos.authentication.RefreshTokenStore;
 import eu.jsentinel.jcustos.authentication.TokenService;
@@ -50,11 +51,15 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * operations added in 00.84.00 — {@link RefreshTokenStore#rotate},
  * {@link RefreshTokenStore#saveUnlessInvalidated} and the marking
  * {@link RefreshTokenStore#deleteBySubject(TenantId, SubjectId, Instant)}. A
- * store that implements them passes; a store that still inherits the default
- * methods does not, because the defaults keep the races of the earlier
- * releases. Such a store overrides {@link #implementsAtomicRotation()} to
- * return {@code false} until it has caught up, which skips these tests and
- * documents the gap in its own test class.</p>
+ * store that implements them passes; a store that keeps the former defaults
+ * - since 00.87.00 (SC055) by extending {@code LegacyRefreshTokenStore} - does
+ * not, because they keep the races of the earlier releases. Such a store
+ * overrides {@link #implementsAtomicRotation()} to return {@code false} until
+ * it has caught up, which skips these tests and documents the gap in its own
+ * test class; at run time {@code TokenService} still logs
+ * {@code authentication/legacy-refresh-store-not-atomic} for it. With the
+ * default, {@code sc055StoreDoesNotKeepTheLegacyOperations} checks that the
+ * store does not keep one of the legacy implementations.</p>
  *
  * <p>The tests whose name starts with {@code SB09} drive a real
  * {@link TokenService} over the store under test: a refresh-token family that
@@ -108,6 +113,22 @@ public interface RefreshTokenStoreContract {
    */
   default boolean implementsAtomicRotation() {
     return true;
+  }
+
+  /**
+   * SC055: a store that claims the atomic operations does not keep the non-atomic ones of
+   * {@link LegacyRefreshTokenStore} - for example through a base class it extends.
+   *
+   * @since 00.87.00
+   */
+  @Test
+  @DisplayName("SC055: a store with atomic rotation keeps no legacy implementation")
+  default void sc055StoreDoesNotKeepTheLegacyOperations() {
+    assumeTrue(implementsAtomicRotation());
+    RefreshTokenStore store = newStore();
+    assertTrue(LegacyRefreshTokenStore.isAtomic(store),
+        "the store keeps a non-atomic implementation of LegacyRefreshTokenStore: "
+            + store.getClass().getName());
   }
 
   /**

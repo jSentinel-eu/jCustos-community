@@ -234,6 +234,23 @@ The bound is global: a client that refreshes in a tight loop fills it with
 its own anchors and then pushes out other users' tokens, so put a rate
 limit on the refresh endpoint as well.
 
+## Refresh-token and remember-me stores of your own (SC055)
+
+Since 00.87.00 `RefreshTokenStore` (`rotate`, `saveUnlessInvalidated`, the
+marking `deleteBySubject`) and `RememberMeTokenStore` (additionally
+`markRotated`, `findRotated`) have no default methods: implement them
+atomically - one transaction or one lock shared with the marking
+`deleteBySubject` - and run `RefreshTokenStoreContract` /
+`RememberMeTokenStoreContract` against the store. A store that extends
+`LegacyRefreshTokenStore` or `LegacyRememberMeTokenStore` keeps the former,
+non-atomic behaviour: a logout everywhere that races a rotation can be lost,
+and without a trail a replayed remember-me token is not recognised. The
+services log `authentication/legacy-refresh-store-not-atomic`,
+`authentication/legacy-remember-me-store-not-atomic` and
+`authentication/legacy-remember-me-store-no-trail` once per store class, and
+the bootstrap reports such a refresh-token store as
+`dx/refresh-tokens-store-not-atomic` (an ERROR in STRICT).
+
 ## Parallel requests (SB78)
 
 Since 00.85.00 the `RestServer` of layers 1 and 2, which this layer

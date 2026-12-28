@@ -64,9 +64,10 @@ class RememberMeRotationTest {
 
   /**
    * A store as a third party would have written it before 00.84.00: it
-   * implements the original operations only and inherits the new defaults.
+   * implements the original operations only and inherits the rest from
+   * LegacyRememberMeTokenStore (the former defaults, SC055).
    */
-  private static final class StoreWithoutRotationTrail implements RememberMeTokenStore {
+  private static final class StoreWithoutRotationTrail extends LegacyRememberMeTokenStore {
     final InMemoryRememberMeTokenStore real = new InMemoryRememberMeTokenStore();
 
     @Override

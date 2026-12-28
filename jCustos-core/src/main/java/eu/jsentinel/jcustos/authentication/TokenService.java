@@ -37,6 +37,7 @@ import java.util.Base64;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
@@ -118,8 +119,11 @@ import static java.util.Objects.requireNonNull;
  * finish after it (JS-SEC-129, CWE-613). A record stamped with the instant
  * of the mark itself is kept: within one tick of the clock the order of the
  * two cannot be told, and a sign-in that follows a revocation must work. The guarantees hold with a store
- * that implements the atomic operations — both shipped stores do; see
- * {@link RefreshTokenStore} for the defaults a third-party store inherits.
+ * that implements the atomic operations — both shipped stores do. Since 00.87.00 (SC055) the
+ * operations are abstract; a store that extends {@link LegacyRefreshTokenStore} keeps the former
+ * non-atomic implementations, and the service logs
+ * {@value LegacyRefreshTokenStore#NOT_ATOMIC_CODE} once per store class when it is built and
+ * answers {@code false} from {@link #storeIsAtomic()}.
  *
  * <h2>Account state (SB08, CWE-613, CWE-285)</h2>
  * <p>The service judges a refresh token by its record alone. Without a gate it
@@ -217,6 +221,12 @@ public final class TokenService implements HasLogger {
   private final SubjectSignInGate signInGate;
   /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
   private final SafeAuditPublisher audit = new SafeAuditPublisher(TokenService.class);
+  /**
+   * SC055: the store classes already reported as not atomic - once per class, not per service:
+   * {@link #withSignInGate} copies the service, and applications may build one per request.
+   * Bounded by the number of store classes.
+   */
+  private static final Set<Class<?>> REPORTED_NOT_ATOMIC = ConcurrentHashMap.newKeySet();
 
   /**
    * Convenience constructor: tenant {@link TenantId#DEFAULT},
@@ -279,6 +289,16 @@ public final class TokenService implements HasLogger {
     this.accessTtl = requirePositive(accessTtl, "accessTtl");
     this.refreshTtl = requirePositive(refreshTtl, "refreshTtl");
     this.signInGate = requireNonNull(signInGate, "signInGate must not be null");
+    if (!LegacyRefreshTokenStore.isAtomic(store)
+        && REPORTED_NOT_ATOMIC.add(store.getClass())) {
+      // SC055 (CWE-367, CWE-613): no token value and no subject in the line
+      logger().warn("{}: the refresh-token store {} keeps a non-atomic implementation of "
+              + "rotate, saveUnlessInvalidated or deleteBySubject(tenant, subject, "
+              + "invalidBefore) from LegacyRefreshTokenStore; a revocation that races a rotation "
+              + "or an issuance can be lost. Implement all three atomically and run "
+              + "RefreshTokenStoreContract.", LegacyRefreshTokenStore.NOT_ATOMIC_CODE,
+          store.getClass().getName());
+    }
   }
 
   /**
@@ -304,6 +324,21 @@ public final class TokenService implements HasLogger {
    */
   public boolean checksAccountState() {
     return signInGate != SubjectSignInGate.allowAll();
+  }
+
+  /**
+   * Whether the store of this service implements the atomic operations itself (SC055, CWE-367):
+   * {@code false} for a store that keeps a non-atomic implementation of
+   * {@link LegacyRefreshTokenStore}. {@code true} does not prove atomicity - only
+   * {@code RefreshTokenStoreContract} does - it says that the store did not choose the
+   * non-atomic implementation. The bootstrap reads it for {@code dx/refresh-tokens-store-not-atomic}.
+   *
+   * @return {@code false} when a revocation that races a rotation can be lost
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean storeIsAtomic() {
+    return LegacyRefreshTokenStore.isAtomic(store);
   }
 
   /**

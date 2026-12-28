@@ -129,6 +129,15 @@ decision TOTP-3 a); the associated data bind it to tenant, account and enrolment
 the storage **and** the key can compute the account's codes; whoever holds only one of them
 cannot. Keep them apart.
 
+Whoever can only write the storage cannot compute the codes of an account, and since 00.87.00
+(SC056) cannot slip a credential of their own under another account either: the check builds the
+associated data from the account it checks, and the stores refuse a stored value that names
+another account than its slot. Such a value - copied from one account to another, or brought in
+with a manipulated backup - is logged as `totp/credential-identity-mismatch` without any account
+or enrolment id; the check ends as unavailable, counts no failed attempt and grants nothing.
+Treat the log line as an incident: find the slot, compare it with a trusted backup and clear it
+with a TOTP reset of the account, which then enrols again.
+
 **Provisioning.** One file per key in a key directory, named like the key id, holding the 32 key
 bytes in Base64 - the rules of the pepper files (`SecretKeyFiles`):
 
@@ -448,6 +457,7 @@ ended since:
 | Log `credential/legacy-reset-store-not-atomic` | warning | A custom reset-token store still redeems in two steps; replace it. |
 | Log `step-up/federated-standard-vocabulary` | warning | The federated step-up sends the jCustos `acr` values; a provider that does not know them ends every step-up. |
 | Log `totp/cipher-keys-loaded` | info | Number of TOTP keys and the active key id at start-up. |
+| Log `totp/credential-identity-mismatch` | alarm | A stored TOTP credential names another account than the one it is stored under (SC056); the check was refused. The TOTP storage was manipulated or a custom store returns wrong rows - see "Keys that seal the TOTP secrets". |
 
 The audit events reach the event bus, SIEM and webhooks through `MultiFactorEvents`; link
 selectors stay in the audit trail and are not forwarded.
