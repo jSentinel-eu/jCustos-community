@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.credential.password.policy.PasswordHashValidationExc
 
 import java.util.Base64;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Bounds the bcrypt envelope parameters before any KDF call.
@@ -73,6 +74,32 @@ public final class BcryptParameterValidator implements PasswordHashParameterVali
       Map<String, String> minimum,
       Map<String, String> maximum) {
     check(parameters, minimum, maximum, true);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The baseline is OWASP's work factor 10, {@link BcryptDefaults#MIN_COST}.</p>
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public Optional<String> baselineAdvisory(Map<String, String> parameters) {
+    String raw = parameters.get(BcryptParameterNames.COST);
+    if (raw == null) {
+      return Optional.empty();
+    }
+    int cost;
+    try {
+      cost = Integer.parseInt(raw);
+    } catch (NumberFormatException notAnInteger) {
+      return Optional.empty();
+    }
+    if (cost >= BcryptDefaults.MIN_COST) {
+      return Optional.empty();
+    }
+    return Optional.of("bcrypt cost=" + cost + " is below the OWASP baseline cost="
+        + BcryptDefaults.MIN_COST);
   }
 
   private static void check(

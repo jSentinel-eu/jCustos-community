@@ -25,6 +25,7 @@ package eu.jsentinel.jcustos.credential.password.policy;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Algorithm-specific validator for a {@code parameters} map carried by a
@@ -100,5 +101,28 @@ public interface PasswordHashParameterValidator {
       Map<String, String> minimum,
       Map<String, String> maximum) {
     validate(parameters, minimum, maximum);
+  }
+
+  /**
+   * Whether a parameter set lies below the OWASP Password Storage Cheat Sheet baseline of the
+   * primitive, whatever the policy's own bounds (SC043, CWE-916, since 00.87.00).
+   *
+   * <p>The policy bounds are set by the operator; an operator who lowers the defaults and the
+   * minimum together stays inside the policy and below OWASP. The pipeline asks this method for
+   * the defaults of the preferred algorithm when it is built and logs the answer as the WARN line
+   * {@code credential/kdf-below-owasp-baseline}; it never refuses the start for it. The answer
+   * is a short text without secrets that names the parameters and the baseline.</p>
+   *
+   * <p>The default answers empty, so a validator written before 00.87.00 keeps its behaviour;
+   * the validators shipped with jCustos override it. A parameter that is missing or not an
+   * integer is no advisory - {@link #validate(Map, Map, Map)} refuses such a set.</p>
+   *
+   * @param parameters the parameters to judge, typically the policy's defaults
+   * @return the advisory, or empty when the parameters reach the baseline
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<String> baselineAdvisory(Map<String, String> parameters) {
+    return Optional.empty();
   }
 }

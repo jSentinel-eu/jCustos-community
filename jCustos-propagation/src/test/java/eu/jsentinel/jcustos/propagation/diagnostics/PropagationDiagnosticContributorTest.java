@@ -80,12 +80,45 @@ class PropagationDiagnosticContributorTest {
   @Test
   @DisplayName("Non-thread-safe store → propagation/store-not-thread-safe")
   void nonThreadSafeStoreWarns() {
-    JCustosServiceResolver.setTokenCredentialStore(new InMemoryTokenCredentialStore());
+    JCustosServiceResolver.setTokenCredentialStore(new SessionBoundStub());
     RecordingBuilder builder = new RecordingBuilder();
     contributor.contribute(builder);
     assertTrue(builder.warnings.stream()
             .anyMatch(w -> "propagation/store-not-thread-safe".equals(w.code())),
-        "expected propagation/store-not-thread-safe for InMemoryTokenCredentialStore");
+        "expected propagation/store-not-thread-safe for a store without the marker");
+  }
+
+  @Test
+  @DisplayName("SC042: the in-memory store is reported as process-wide, never as fine")
+  void processWideStoreReported() {
+    JCustosServiceResolver.setTokenCredentialStore(new InMemoryTokenCredentialStore());
+    RecordingBuilder builder = new RecordingBuilder();
+    contributor.contribute(builder);
+    assertTrue(builder.warnings.stream()
+            .anyMatch(w -> "propagation/store-process-wide".equals(w.code())),
+        "expected propagation/store-process-wide; got: " + builder.warnings);
+    assertFalse(builder.warnings.stream()
+            .anyMatch(w -> w.suggestedFix().contains("this is fine")), builder.warnings.toString());
+    assertFalse(builder.warnings.stream()
+            .anyMatch(w -> "propagation/store-not-thread-safe".equals(w.code())),
+        "a process-wide store gets its own code only");
+  }
+
+  @Test
+  @DisplayName("SC042: a session-bound store is not process-wide; the hint names UI threads")
+  void sessionBoundStoreNotReportedAsProcessWide() {
+    JCustosServiceResolver.setTokenCredentialStore(new SessionBoundStub());
+    RecordingBuilder builder = new RecordingBuilder();
+    contributor.contribute(builder);
+    assertFalse(builder.warnings.stream()
+        .anyMatch(w -> "propagation/store-process-wide".equals(w.code())));
+    ServiceWarning notThreadSafe = builder.warnings.stream()
+        .filter(w -> "propagation/store-not-thread-safe".equals(w.code()))
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("not reported: " + builder.warnings));
+    assertTrue(notThreadSafe.suggestedFix().contains("UI request threads only"),
+        notThreadSafe.suggestedFix());
+    assertFalse(notThreadSafe.suggestedFix().contains("this is fine"));
   }
 
   @Test
@@ -139,6 +172,18 @@ class PropagationDiagnosticContributorTest {
 
   /** A second registration of the store SPI. */
   public static final class RegisteredStoreB extends RegisteredStoreA {
+  }
+
+  /** Stands in for a session-bound store: one credential per session key, no marker. */
+  private static final class SessionBoundStub implements TokenCredentialStore {
+    private final java.util.concurrent.ConcurrentHashMap<String, TokenCredential> bySession =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    private final String session = "session-a";
+    @Override public void bind(TokenCredential credential) { bySession.put(session, credential); }
+    @Override public Optional<TokenCredential> current() {
+      return Optional.ofNullable(bySession.get(session));
+    }
+    @Override public void clear() { bySession.remove(session); }
   }
 
   private static final class ThreadSafeStub

@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.credential.password.policy.PasswordHashValidationExc
 
 import java.util.Base64;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Bounds the Argon2id wire parameters before any BouncyCastle KDF call.
@@ -45,6 +46,13 @@ import java.util.Map;
  * 19&nbsp;MiB and is reported for a rehash.</p>
  */
 public final class Argon2idParameterValidator implements PasswordHashParameterValidator {
+
+  /**
+   * SC043: the OWASP Password Storage Cheat Sheet rows for Argon2id with {@code p=1}, as
+   * {@code {t, minimum m in KiB}}; a time cost above the last row needs the memory of the last.
+   */
+  private static final int[][] OWASP_ROWS = {
+      {1, 47_104}, {2, 19_456}, {3, 12_288}, {4, 9_216}, {5, 7_168}};
 
   @Override
   public String algorithm() {
@@ -70,6 +78,42 @@ public final class Argon2idParameterValidator implements PasswordHashParameterVa
       Map<String, String> minimum,
       Map<String, String> maximum) {
     check(parameters, minimum, maximum, true);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The baseline is the OWASP table of equivalent rows ({@code p=1}): {@code t=1} needs
+   * {@code m >= 47104} KiB, {@code t=2} 19456, {@code t=3} 12288, {@code t=4} 9216 and
+   * {@code t >= 5} 7168. The table judges the pair, so it also reports a set the single
+   * minimum limits of a deliberately lowered policy let through.</p>
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public Optional<String> baselineAdvisory(Map<String, String> parameters) {
+    Integer t = parseOrNull(parameters.get(Argon2idParameterNames.ITERATIONS));
+    Integer m = parseOrNull(parameters.get(Argon2idParameterNames.MEMORY_KIB));
+    if (t == null || m == null || t < 1) {
+      return Optional.empty();
+    }
+    int[] row = OWASP_ROWS[Math.min(t, OWASP_ROWS.length) - 1];
+    if (m >= row[1]) {
+      return Optional.empty();
+    }
+    return Optional.of("Argon2id t=" + t + ", m=" + m + " KiB is below the OWASP baseline: t="
+        + t + " needs m >= " + row[1] + " KiB");
+  }
+
+  private static Integer parseOrNull(String raw) {
+    if (raw == null) {
+      return null;
+    }
+    try {
+      return Integer.parseInt(raw);
+    } catch (NumberFormatException notAnInteger) {
+      return null;
+    }
   }
 
   private static void check(

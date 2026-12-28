@@ -47,6 +47,12 @@ import java.util.function.LongSupplier;
  * {@link CalibrationProfile} the operator persists; production code
  * reloads the profile through {@link eu.jsentinel.jcustos.credential.password.calibration.CalibrationProfileStore}
  * and never recalibrates on startup (CWE-754).</p>
+ *
+ * <p>Since 00.87.00 (SC043) the iteration count of the profile is bounded by
+ * {@code [Pbkdf2Defaults.MIN_ITERATIONS, Pbkdf2Defaults.MAX_ITERATIONS]}: when
+ * the target runtime would need fewer iterations than the OWASP minimum, the
+ * minimum decides and the measured runtime of the profile is the one of the
+ * last attempt. Until then the profile could go down to 1 000 iterations.</p>
  */
 public final class Pbkdf2ParameterCalibrator implements ParameterCalibrationService {
 
@@ -60,11 +66,15 @@ public final class Pbkdf2ParameterCalibrator implements ParameterCalibrationServ
   private final int startIterations;
   private final int keyLengthBytes;
 
+  /**
+   * A calibrator on the JDK provider and the system clocks that starts at
+   * {@link Pbkdf2Defaults#DEFAULT_ITERATIONS} (until 00.87.00 at the minimum).
+   */
   public Pbkdf2ParameterCalibrator() {
     this(new Pbkdf2PasswordHashProvider(),
         System::nanoTime,
         Clock.systemUTC(),
-        Pbkdf2Defaults.MIN_ITERATIONS,
+        Pbkdf2Defaults.DEFAULT_ITERATIONS,
         Pbkdf2Defaults.DEFAULT_KEY_LENGTH);
   }
 
@@ -120,8 +130,12 @@ public final class Pbkdf2ParameterCalibrator implements ParameterCalibrationServ
           MIN_ATTEMPT_ITERATIONS, MAX_ATTEMPT_ITERATIONS);
     }
 
+    // SC043 (SBK105, CWE-916): the measurement bounds only the attempts; the profile never falls
+    // below the policy minimum, nor above its maximum - on slow hardware the minimum decides
+    int profileIterations = clamp(iterations,
+        Pbkdf2Defaults.MIN_ITERATIONS, Pbkdf2Defaults.MAX_ITERATIONS);
     Map<String, String> calibrated = new LinkedHashMap<>();
-    calibrated.put(Pbkdf2ParameterNames.ITERATIONS, Integer.toString(iterations));
+    calibrated.put(Pbkdf2ParameterNames.ITERATIONS, Integer.toString(profileIterations));
     calibrated.put(Pbkdf2ParameterNames.KEY_LENGTH,
         Integer.toString(keyLengthBytes));
 

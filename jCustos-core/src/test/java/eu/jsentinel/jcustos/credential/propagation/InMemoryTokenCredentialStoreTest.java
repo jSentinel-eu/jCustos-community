@@ -13,7 +13,11 @@ package eu.jsentinel.jcustos.credential.propagation;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -68,5 +72,29 @@ class InMemoryTokenCredentialStoreTest {
   void bindNullRejected() {
     TokenCredentialStore store = new InMemoryTokenCredentialStore();
     assertThrows(NullPointerException.class, () -> store.bind(null));
+  }
+
+  @Test
+  @DisplayName("SC042: one slot for every thread - B sees A's token, B's clear() empties A's")
+  void slotIsSharedAcrossThreads() throws InterruptedException {
+    InMemoryTokenCredentialStore store = new InMemoryTokenCredentialStore();
+    assertInstanceOf(ProcessWideTokenCredentialStore.class, store);
+    Thread sessionA = new Thread(() -> store.bind(new BearerToken("synthetic-token-A")));
+    sessionA.start();
+    sessionA.join();
+    AtomicReference<Optional<TokenCredential>> seenByB = new AtomicReference<>();
+    Thread sessionB = new Thread(() -> {
+      seenByB.set(store.current());
+      store.clear();
+    });
+    sessionB.start();
+    sessionB.join();
+    assertEquals("synthetic-token-A", ((BearerToken) seenByB.get().orElseThrow()).value(),
+        "the store is process-wide: a session that never bound sees another one's token");
+    AtomicReference<Optional<TokenCredential>> seenByA = new AtomicReference<>();
+    Thread again = new Thread(() -> seenByA.set(store.current()));
+    again.start();
+    again.join();
+    assertTrue(seenByA.get().isEmpty(), "a clear() of one session empties the slot for all");
   }
 }

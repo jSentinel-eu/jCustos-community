@@ -85,9 +85,11 @@ class Pbkdf2ParameterCalibratorTest {
   @Test
   @DisplayName("calibrate scales iterations toward the target when the clock reports a fixed step")
   void calibrateScalesTowardsTarget() {
-    // Attempt 0 (iterations=1000) reports 5 ms; calibrator computes
-    // scale = 50/5 = 10 → iterations grows to 10000.
-    // Attempt 1 (iterations=10000) reports 50 ms → within tolerance, exit.
+    // Attempt 0 (iterations=100000) reports 5 ms; calibrator computes
+    // scale = 50/5 = 10 → iterations grows to 1000000.
+    // Attempt 1 (iterations=1000000) reports 50 ms → within tolerance, exit.
+    // SC043: the start lies so high that the scaled count is above the profile
+    // floor Pbkdf2Defaults.MIN_ITERATIONS (600000), which is not what this test is about.
     Clock wall = Clock.fixed(Instant.parse("2026-06-01T12:00:00Z"), ZoneOffset.UTC);
     Pbkdf2ParameterCalibrator calibrator = new Pbkdf2ParameterCalibrator(
         new Pbkdf2PasswordHashProvider(),
@@ -95,12 +97,12 @@ class Pbkdf2ParameterCalibratorTest {
             0L, 5_000_000L,
             10_000_000L, 60_000_000L),
         wall,
-        1_000,
+        100_000,
         Pbkdf2Defaults.DEFAULT_KEY_LENGTH);
     CalibrationProfile profile = calibrator.calibrate(Duration.ofMillis(50));
     int iterations = Integer.parseInt(
         profile.parameters().get(Pbkdf2ParameterNames.ITERATIONS));
-    assertEquals(10_000, iterations,
+    assertEquals(1_000_000, iterations,
         "calibrator should land on the 10x-scaled iteration count");
     assertEquals(50L, profile.measuredMillis());
   }

@@ -33,6 +33,8 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.stream.Stream;
@@ -54,6 +56,18 @@ class LocalBlocklistHardeningTest {
   @TempDir
   Path dir;
 
+  /**
+   * SC044: the list mode set explicitly ({@code 0644}), so that the umask of the host does not
+   * decide whether the trust rules of {@code fromFile} accept the file.
+   */
+  private static Path listMode(Path file) throws IOException {
+    if (Files.exists(file)
+        && Files.getFileAttributeView(file, PosixFileAttributeView.class) != null) {
+      Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-r--r--"));
+    }
+    return file;
+  }
+
   private static boolean listed(CompromisedPasswordChecker checker, String candidate) {
     return checker.check(SecretValue.ofString(candidate))
         instanceof CompromisedPasswordResult.Pwned;
@@ -65,7 +79,7 @@ class LocalBlocklistHardeningTest {
     Path file = dir.resolve("list.txt");
     Files.writeString(file, "password\n", StandardCharsets.UTF_8);
     List<CompromisedPasswordChecker> checkers = List.of(
-        LocalBlocklistCompromisedPasswordChecker.fromFile(file),
+        LocalBlocklistCompromisedPasswordChecker.fromFile(listMode(file)),
         LocalBlocklistCompromisedPasswordChecker.fromLines(Stream.of("password")),
         new LocalBlocklistCompromisedPasswordChecker(List.of("password")));
     for (CompromisedPasswordChecker checker : checkers) {
@@ -96,7 +110,7 @@ class LocalBlocklistHardeningTest {
     Files.writeString(file, "\\#1lover\n# 1lover\n#2secret\nplain\n", StandardCharsets.UTF_8);
 
     LocalBlocklistCompromisedPasswordChecker standard =
-        LocalBlocklistCompromisedPasswordChecker.fromFile(file);
+        LocalBlocklistCompromisedPasswordChecker.fromFile(listMode(file));
     assertTrue(listed(standard, "#1lover"), "the escaped line is an entry with a #");
     assertFalse(listed(standard, "\\#1lover"), "the backslash is not part of the entry");
     assertFalse(listed(standard, "# 1lover"), "a comment is no entry");
@@ -106,7 +120,7 @@ class LocalBlocklistHardeningTest {
     Path raw = dir.resolve("raw.txt");
     Files.writeString(raw, "#1lover\n\n#2secret\n\\#3\n", StandardCharsets.UTF_8);
     LocalBlocklistCompromisedPasswordChecker rawList =
-        LocalBlocklistCompromisedPasswordChecker.fromFile(raw,
+        LocalBlocklistCompromisedPasswordChecker.fromFile(listMode(raw),
             BlocklistLoadOptions.defaults().rawLines());
     assertTrue(listed(rawList, "#1lover"));
     assertTrue(listed(rawList, "#2secret"));
@@ -125,7 +139,7 @@ class LocalBlocklistHardeningTest {
     Path file = dir.resolve("report.txt");
     Files.writeString(file, "password\nPassword\n# Kommentar\n\nsecret-entry-x\n",
         StandardCharsets.UTF_8);
-    String log = captureStdErr(() -> LocalBlocklistCompromisedPasswordChecker.fromFile(file));
+    String log = captureStdErr(() -> LocalBlocklistCompromisedPasswordChecker.fromFile(listMode(file)));
     assertTrue(log.contains("blocklist/loaded: 2 entries from 5 lines (1 comments, 1 blank)"),
         log);
     assertFalse(log.contains("secret-entry-x"), "no entry may reach the log");

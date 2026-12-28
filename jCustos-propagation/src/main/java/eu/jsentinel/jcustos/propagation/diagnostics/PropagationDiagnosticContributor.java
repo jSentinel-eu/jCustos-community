@@ -12,6 +12,7 @@ package eu.jsentinel.jcustos.propagation.diagnostics;
 
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.autoservice.api.JCustosAutoService;
+import eu.jsentinel.jcustos.credential.propagation.ProcessWideTokenCredentialStore;
 import eu.jsentinel.jcustos.credential.propagation.ThreadSafeTokenCredentialStore;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.dx.diagnostics.DiagnosticContributor;
@@ -29,9 +30,15 @@ import java.util.Optional;
  *   <li>{@code propagation/missing-credential-store} — no SPI store
  *       registered and no {@code .propagation(p -> p.credentialStore(...))}
  *       chain.</li>
+ *   <li>{@code propagation/store-process-wide} — the registered store
+ *       carries the {@link ProcessWideTokenCredentialStore} marker: one slot
+ *       for the whole process, so every user sends the last bound token
+ *       (SC042, since 00.87.00). Such a store gets no other code; the DX
+ *       bootstrap reports the same code (ERROR in STRICT).</li>
  *   <li>{@code propagation/store-not-thread-safe} — INFO when the
  *       registered store lacks the {@link ThreadSafeTokenCredentialStore}
- *       marker.</li>
+ *       marker. The hint no longer calls such a store fine as such: only a
+ *       session-bound store accessed from UI request threads is (SC042).</li>
  *   <li>{@code propagation/credential-store-ambiguous} — several stores
  *       are registered through {@code META-INF/services} and none was set
  *       explicitly; the resolver refuses to pick one, and the finding names
@@ -53,6 +60,15 @@ public final class PropagationDiagnosticContributor implements DiagnosticContrib
    * implementations; the DX bootstrap reports the same code.
    */
   static final String CREDENTIAL_STORE_AMBIGUOUS = "propagation/credential-store-ambiguous";
+
+  /**
+   * SC042: code of the finding for a store with the {@link ProcessWideTokenCredentialStore}
+   * marker; the DX bootstrap reports the same code.
+   */
+  static final String STORE_PROCESS_WIDE = "propagation/store-process-wide";
+
+  /** Code of the finding for a store without the thread-safety marker. */
+  static final String STORE_NOT_THREAD_SAFE = "propagation/store-not-thread-safe";
 
   /** ServiceLoader requires a public no-arg constructor. */
   public PropagationDiagnosticContributor() {
@@ -87,13 +103,25 @@ public final class PropagationDiagnosticContributor implements DiagnosticContrib
                 + "store via .propagation(p -> p.credentialStore(...))."));
         return;
       }
+      if (store.get() instanceof ProcessWideTokenCredentialStore) {
+        // SC042: one slot for every user - never "fine", whatever the threading model
+        builder.addWarning(new ServiceWarning(
+            STORE_PROCESS_WIDE,
+            "Registered TokenCredentialStore '" + store.get().getClass().getName()
+                + "' keeps one slot for the whole process; every user sends the last bound "
+                + "token, and every sign-out clears it for all.",
+            "Use VaadinSessionTokenCredentialStore for UI-originated calls or "
+                + "ThreadLocalTokenCredentialStore for REST/standalone."));
+        return;
+      }
       if (!(store.get() instanceof ThreadSafeTokenCredentialStore)) {
         builder.addWarning(new ServiceWarning(
-            "propagation/store-not-thread-safe",
+            STORE_NOT_THREAD_SAFE,
             "Registered TokenCredentialStore '" + store.get().getClass().getName()
                 + "' does not carry the ThreadSafeTokenCredentialStore marker.",
-            "If your runtime is single-thread (Vaadin per UI) this is fine; multi-thread "
-                + "REST / Standalone setups should use a ThreadSafe store."));
+            "Session-bound stores such as VaadinSessionTokenCredentialStore are fine when "
+                + "accessed from UI request threads only; multi-thread REST / standalone "
+                + "set-ups need a ThreadSafe store."));
       }
     } catch (RuntimeException e) {
       builder.addWarning(new ServiceWarning(

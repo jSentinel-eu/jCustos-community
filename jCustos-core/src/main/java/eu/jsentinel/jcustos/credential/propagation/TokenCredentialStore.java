@@ -32,6 +32,10 @@ import java.util.Optional;
  *       on logout (SL177).</li>
  * </ul>
  *
+ * <p>{@link InMemoryTokenCredentialStore} in this module is test only and
+ * process-wide: one slot for every user ({@link ProcessWideTokenCredentialStore},
+ * reported as {@code propagation/store-process-wide}, SC042).
+ *
  * <p><strong>Thread-bound stores outlive the request (SB61, CWE-226).</strong>
  * A {@code ThreadLocal} slot stays on the worker thread, and servers reuse
  * worker threads for the next request. In a REST service whoever binds

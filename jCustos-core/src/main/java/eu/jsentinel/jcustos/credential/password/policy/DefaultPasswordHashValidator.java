@@ -208,4 +208,21 @@ public final class DefaultPasswordHashValidator implements PasswordHashValidator
       return false;
     }
   }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Asks the parameter validator of the preferred algorithm about the policy's defaults for
+   * it; empty when no validator is registered for that algorithm.</p>
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public Optional<String> baselineAdvisory(PasswordHashPolicy policy) {
+    Objects.requireNonNull(policy, "policy");
+    String algorithm = policy.preferredAlgorithm();
+    return registry.lookup(algorithm)
+        .flatMap(parameterValidator ->
+            parameterValidator.baselineAdvisory(policy.defaultParameters(algorithm)));
+  }
 }

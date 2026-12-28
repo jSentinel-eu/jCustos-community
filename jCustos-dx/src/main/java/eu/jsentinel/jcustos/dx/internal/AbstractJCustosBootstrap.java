@@ -653,24 +653,30 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
 
     // Credential store: explicit chain wins over SPI default.
     if (propagation.credentialStore() != null) {
-      JCustosServiceResolver.setTokenCredentialStore(propagation.credentialStore());
-      services.add(new RegisteredJCustosService(
-          eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore.class,
-          propagation.credentialStore().getClass(),
-          ServiceSource.EXPLICIT.value(),
-          false));
+      // SC042: a process-wide store is reported, and in STRICT never installed - the STRICT
+      // gate of the adapter runs only after this configuration
+      if (!reportProcessWideStore(warnings, propagation.credentialStore())) {
+        JCustosServiceResolver.setTokenCredentialStore(propagation.credentialStore());
+        services.add(new RegisteredJCustosService(
+            eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore.class,
+            propagation.credentialStore().getClass(),
+            ServiceSource.EXPLICIT.value(),
+            false));
+      }
     } else {
       // SPI default. Applications that bring two adapter modules (e.g. Vaadin starter +
       // in-process REST backend) see several SPI providers; the resolver refuses to pick one.
       // ER50 (CWE-392): the store stays unset, and the ambiguity is reported - WARNING, ERROR in
       // STRICT (ER50-D1, option a) - instead of leaving propagation silently inactive.
       try {
-        JCustosServiceResolver.findTokenCredentialStore().ifPresent(spi ->
-            services.add(new RegisteredJCustosService(
-                eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore.class,
-                spi.getClass(),
-                ServiceSource.SPI_DEFAULT.value(),
-                true)));
+        JCustosServiceResolver.findTokenCredentialStore().ifPresent(spi -> {
+          reportProcessWideStore(warnings, spi);
+          services.add(new RegisteredJCustosService(
+              eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore.class,
+              spi.getClass(),
+              ServiceSource.SPI_DEFAULT.value(),
+              true));
+        });
       } catch (IllegalStateException multipleSpi) {
         report(warnings, FindingCode.PROPAGATION_CREDENTIAL_STORE_AMBIGUOUS,
             "Several TokenCredentialStore implementations are registered and none was passed "
@@ -704,6 +710,32 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
           ServiceSource.STRATEGY.value(name),
           false));
     });
+  }
+
+  /**
+   * SC042 (CWE-488, CWE-668): reports a token credential store that holds one credential for the
+   * whole process ({@link eu.jsentinel.jcustos.credential.propagation.ProcessWideTokenCredentialStore}),
+   * such as {@code InMemoryTokenCredentialStore}: every user would send the token the last
+   * sign-in bound, and every sign-out would clear it for all. ERROR in STRICT, WARNING in
+   * PRODUCTION and without {@code .mode(...)}, INFO in DEVELOPMENT.
+   *
+   * @param warnings findings, appended to
+   * @param store    the store about to be used; non-null
+   * @return whether an ERROR was appended - the caller then does not install the store
+   */
+  private boolean reportProcessWideStore(List<JCustosBootstrapWarning> warnings,
+                                         eu.jsentinel.jcustos.credential.propagation
+                                             .TokenCredentialStore store) {
+    if (!(store instanceof eu.jsentinel.jcustos.credential.propagation
+        .ProcessWideTokenCredentialStore)) {
+      return false;
+    }
+    return report(warnings, FindingCode.PROPAGATION_STORE_PROCESS_WIDE, false,
+        "The TokenCredentialStore " + store.getClass().getName() + " keeps one slot for the "
+            + "whole process; every user sends the last bound token, and every sign-out clears "
+            + "it for all.",
+        "Use VaadinSessionTokenCredentialStore for UI-originated calls or "
+            + "ThreadLocalTokenCredentialStore for REST/standalone.");
   }
 
   /**

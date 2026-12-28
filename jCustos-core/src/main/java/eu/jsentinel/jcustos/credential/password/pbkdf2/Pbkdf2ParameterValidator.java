@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.credential.password.policy.PasswordHashValidationExc
 
 import java.util.Base64;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Parameter validator for the Phase-1a PBKDF2 algorithm.
@@ -73,6 +74,35 @@ public final class Pbkdf2ParameterValidator implements PasswordHashParameterVali
       Map<String, String> minimum,
       Map<String, String> maximum) {
     check(parameters, minimum, maximum, true);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The baseline is OWASP's 600 000 iterations for PBKDF2-HMAC-SHA256,
+   * {@link Pbkdf2Defaults#MIN_ITERATIONS}.</p>
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public Optional<String> baselineAdvisory(Map<String, String> parameters) {
+    Integer iterations = parseOrNull(parameters.get(Pbkdf2ParameterNames.ITERATIONS));
+    if (iterations == null || iterations >= Pbkdf2Defaults.MIN_ITERATIONS) {
+      return Optional.empty();
+    }
+    return Optional.of("PBKDF2-HMAC-SHA256 i=" + iterations + " is below the OWASP baseline i="
+        + Pbkdf2Defaults.MIN_ITERATIONS);
+  }
+
+  private static Integer parseOrNull(String raw) {
+    if (raw == null) {
+      return null;
+    }
+    try {
+      return Integer.parseInt(raw);
+    } catch (NumberFormatException notAnInteger) {
+      return null;
+    }
   }
 
   private static void check(

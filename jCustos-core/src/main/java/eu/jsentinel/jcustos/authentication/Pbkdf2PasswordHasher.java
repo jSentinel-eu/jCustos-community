@@ -76,8 +76,9 @@ public final class Pbkdf2PasswordHasher implements PasswordHasher {
    * @param iterations PBKDF2 iteration count for new hashes; {@code 1..}
    *                   {@link Pbkdf2Defaults#MAX_ITERATIONS}. Production
    *                   deployments should not go below
-   *                   {@link Pbkdf2Defaults#MIN_ITERATIONS}; smaller values
-   *                   are accepted for tests only.
+   *                   {@link Pbkdf2Defaults#MIN_ITERATIONS} (600 000, the
+   *                   OWASP value for PBKDF2-HMAC-SHA256 since 00.87.00,
+   *                   SC043); smaller values are accepted for tests only.
    * @param random     salt source; non-null
    * @throws IllegalArgumentException when {@code iterations} is outside the range
    */

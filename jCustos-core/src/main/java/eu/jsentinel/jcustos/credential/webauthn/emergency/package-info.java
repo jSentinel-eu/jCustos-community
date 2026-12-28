@@ -42,7 +42,11 @@
  * </ul>
  * <p>The redemption of an emergency link is part of
  * {@link eu.jsentinel.jcustos.credential.webauthn.enrolment.EnrolmentLinkRedemption}: it revokes
- * every key of the account ({@code withEmergencyRevocation}) besides its sessions and tokens.</p>
+ * every key of the account ({@code withEmergencyRevocation}) besides its sessions and tokens,
+ * and since 00.87.00 (SC040) retires its open recovery codes ({@code withRecoveryCodes}, or
+ * {@code withoutRecoveryCodes} for an application without codes) and removes the step-up
+ * assurances of all its sessions ({@code withStepUp}); without these an emergency link is
+ * refused before it is consumed.</p>
  *
  * @since 00.86.00
  */

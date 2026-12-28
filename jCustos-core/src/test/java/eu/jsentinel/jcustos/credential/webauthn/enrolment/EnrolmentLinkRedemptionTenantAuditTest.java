@@ -26,6 +26,8 @@ import eu.jsentinel.jcustos.audit.InMemoryAuditEventStore;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.MultiFactorAuditEvent;
 import eu.jsentinel.jcustos.audit.StoreBackedJCustosAuditService;
+import eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore;
+import eu.jsentinel.jcustos.authentication.assurance.StoreBackedStepUpService;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
@@ -80,7 +82,9 @@ class EnrolmentLinkRedemptionTenantAuditTest {
       EnrolmentPasswordCheck.over(kit.credentials, kit.hashing, SubjectId::value), RP_ID)
       .withClock(clock)
       .withChangeListener((username, cause, at) -> { })
-      .withEmergencyRevocation(EmergencyKeyRevocation.over(new InMemoryWebAuthnCredentialStore()));
+      .withEmergencyRevocation(EmergencyKeyRevocation.over(new InMemoryWebAuthnCredentialStore()))
+      .withStepUp(new StoreBackedStepUpService(new InMemoryAuthenticationAssuranceStore()))
+      .withoutRecoveryCodes();
 
   SecretValue emergencyLink(TenantId tenant) {
     return links.issue(tenant, BOB, RP_ID, EnrolmentLinkPurpose.EMERGENCY, Optional.empty(),

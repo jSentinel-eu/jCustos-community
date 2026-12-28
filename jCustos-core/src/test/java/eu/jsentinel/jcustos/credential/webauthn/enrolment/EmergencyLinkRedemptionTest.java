@@ -23,6 +23,14 @@ import eu.jsentinel.jcustos.audit.EmergencyAccessRejected;
 import eu.jsentinel.jcustos.audit.EnrolmentLinkRedeemed;
 import eu.jsentinel.jcustos.audit.EnrolmentLinkRejected;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authentication.assurance.AssuranceVocabulary;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceStore;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
+import eu.jsentinel.jcustos.authentication.assurance.AvailableProofMethods;
+import eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore;
+import eu.jsentinel.jcustos.authentication.assurance.StepUpCheck;
+import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
+import eu.jsentinel.jcustos.authentication.assurance.StoreBackedStepUpService;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
@@ -44,15 +52,20 @@ import eu.jsentinel.jcustos.credential.webauthn.EnrolmentLinkPurpose;
 import eu.jsentinel.jcustos.credential.webauthn.KeyStatus;
 import eu.jsentinel.jcustos.credential.webauthn.KeyTransport;
 import eu.jsentinel.jcustos.credential.webauthn.UserHandle;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.DefaultRecoveryCodeService;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeService;
 import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.InMemorySecurityKeyAccountStateStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.InMemoryWebAuthnCredentialStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.SessionId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -101,15 +114,27 @@ class EmergencyLinkRedemptionTest {
   final EnrolmentLinkStore links = new EnrolmentLinkStore(EnrolmentLinkStore.service(
       new InMemorySingleUseTokenStore<>(), new TokenDigestService(), clock));
   final List<String> changes = new ArrayList<>();
+  final InMemoryAuthenticationAssuranceStore assurances =
+      new InMemoryAuthenticationAssuranceStore();
+  final StoreBackedStepUpService stepUp = new StoreBackedStepUpService(assurances,
+      AvailableProofMethods.accepted(), AssuranceVocabulary.standard(), audit, clock);
+  final DefaultRecoveryCodeService recoveryCodes = new DefaultRecoveryCodeService(
+      new InMemorySingleUseTokenStore<>(), kit.hashing, (tenant, subject) -> Result.success(true),
+      stepUp, SignInPathPolicies.of(new InMemoryLoginAttemptPolicy()))
+      .withClock(clock).withAudit(audit);
   final EnrolmentLinkRedemption unconfigured = new EnrolmentLinkRedemption(links, paths,
       accountStates, EnrolmentPasswordCheck.over(kit.credentials, kit.hashing, SubjectId::value),
       RP_ID)
       .withClock(clock)
       .withAudit(audit);
   final EnrolmentLinkRedemption withoutRevocation = unconfigured
-      .withChangeListener((username, cause, at) -> changes.add(username + ":" + cause));
-  final EnrolmentLinkRedemption withoutListener =
-      unconfigured.withEmergencyRevocation(EmergencyKeyRevocation.over(keys));
+      .withChangeListener((username, cause, at) -> changes.add(username + ":" + cause))
+      .withStepUp(stepUp)
+      .withRecoveryCodes(recoveryCodes);
+  final EnrolmentLinkRedemption withoutListener = unconfigured
+      .withEmergencyRevocation(EmergencyKeyRevocation.over(keys))
+      .withStepUp(stepUp)
+      .withRecoveryCodes(recoveryCodes);
   final EnrolmentLinkRedemption redemption =
       withoutRevocation.withEmergencyRevocation(EmergencyKeyRevocation.over(keys));
 
@@ -381,7 +406,9 @@ class EmergencyLinkRedemptionTest {
     EnrolmentLinkRedemption shared = unconfigured
         .withChangeListener(RevokingCredentialChangeListener.builder().versionStore(versions)
             .failClosed().build())
-        .withEmergencyRevocation(EmergencyKeyRevocation.over(keys));
+        .withEmergencyRevocation(EmergencyKeyRevocation.over(keys))
+        .withStepUp(stepUp)
+        .withoutRecoveryCodes();
     SecretValue link = links.issue(beta, ADMIN, RP_ID, EnrolmentLinkPurpose.EMERGENCY,
         Optional.empty(), EnrolmentLinkStore.DEFAULT_EMERGENCY_TTL).getOrThrow().token();
 
@@ -391,5 +418,158 @@ class EmergencyLinkRedemptionTest {
         new JCustosVersionKey(beta, ADMIN)));
     assertEquals(new JCustosVersion(0), versions.current(
         new JCustosVersionKey(TENANT, ADMIN)));
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // SC040 (00.87.00): the emergency path ends like the administrative reset of RF01
+
+  static final SessionId ATTACKER_SESSION = new SessionId("attacker-session-S");
+  static final SessionId SECOND_SESSION = new SessionId("admin-session-2");
+
+  /** A key proof of {@code session} at the current time, as a sign-in with a key leaves it. */
+  void keyProof(SessionId session) {
+    assurances.recordProof(session, TENANT, ADMIN,
+        AuthenticationProof.deviceBoundKey(clock.instant(), true), clock.instant()).getOrThrow();
+  }
+
+  /** Recovery codes of the admin, issued with the fresh proof of a second session. */
+  int adminCodes() {
+    keyProof(SECOND_SESSION);
+    recoveryCodes.regenerate(TENANT, ADMIN, SECOND_SESSION).getOrThrow();
+    return recoveryCodes.remaining(TENANT, ADMIN);
+  }
+
+  @Test
+  @DisplayName("SC040: redeeming an emergency link removes the key proofs and retires the codes")
+  void emergencyRedemptionRemovesAssurancesAndCodes() {
+    hardwareKey(ADMIN);
+    assertTrue(adminCodes() > 0);
+    keyProof(ATTACKER_SESSION);
+    SecretValue link = emergencyLink(ADMIN);
+    clock.advance(Duration.ofMinutes(1));
+
+    redeem(redemption, link).getOrThrow();
+
+    assertEquals(List.of(), keys.listFor(TENANT, ADMIN, RP_ID));
+    assertTrue(assurances.find(ATTACKER_SESSION).isEmpty(),
+        "no session keeps a proof of a revoked key");
+    assertTrue(assurances.find(SECOND_SESSION).isEmpty());
+    assertEquals(0, recoveryCodes.remaining(TENANT, ADMIN), "the open codes are retired");
+    assertFalse(stepUp.check(ATTACKER_SESSION, TENANT, ADMIN,
+            StepUpRequirement.securityKey(StepUpRequirement.DEFAULT_MAX_AGE))
+        instanceof StepUpCheck.Satisfied, "the proof of 09:00 meets no requirement any more");
+    assertEquals(1, audited(EmergencyAccessRedeemed.class).size());
+  }
+
+  @Test
+  @DisplayName("SC040: an assurance store that cannot remove fails the redemption closed")
+  void failingAssuranceRemoval_failsClosed() {
+    hardwareKey(ADMIN);
+    keyProof(ATTACKER_SESSION);
+    StoreBackedStepUpService broken = new StoreBackedStepUpService(failingRemoveAllOf(assurances),
+        AvailableProofMethods.accepted(), AssuranceVocabulary.standard(), audit, clock);
+    EnrolmentLinkRedemption failing = redemption.withStepUp(broken);
+
+    assertInstanceOf(EnrolmentRedemptionError.Unavailable.class,
+        failure(redeem(failing, emergencyLink(ADMIN))));
+
+    assertEquals(List.of(EmergencyAccessRejected.Reason.UNAVAILABLE), emergencyRefusals());
+    assertEquals(List.of(), audited(EmergencyAccessRedeemed.class));
+    assertEquals(List.of(), audited(EnrolmentLinkRedeemed.class));
+    assertEquals(List.of("admin:" + CredentialChangeListener.Cause.SECURITY_KEYS_RESET), changes,
+        "the removal comes after the sessions were revoked");
+  }
+
+  @Test
+  @DisplayName("SC040: a failing code retirement fails closed before any key is revoked")
+  void failingCodeRetirement_failsClosedBeforeKeys() {
+    hardwareKey(ADMIN);
+    int codes = adminCodes();
+    EnrolmentLinkRedemption failing = redemption.withRecoveryCodes(failingRetireAllOf(recoveryCodes));
+
+    assertInstanceOf(EnrolmentRedemptionError.Unavailable.class,
+        failure(redeem(failing, emergencyLink(ADMIN))));
+
+    assertEquals(List.of(EmergencyAccessRejected.Reason.UNAVAILABLE), emergencyRefusals());
+    assertEquals(1, keys.listFor(TENANT, ADMIN, RP_ID).size(), "codes before keys");
+    assertEquals(codes, recoveryCodes.remaining(TENANT, ADMIN));
+    assertEquals(List.of(), changes, "the listener was not reached");
+    assertEquals(List.of(), audited(EmergencyAccessRedeemed.class));
+  }
+
+  @Test
+  @DisplayName("SC040: without the step-up service an emergency link is refused before consumption")
+  void withoutStepUp_refusesBeforeConsumption() {
+    hardwareKey(ADMIN);
+    EnrolmentLinkRedemption incomplete = unconfigured
+        .withChangeListener((username, cause, at) -> changes.add(username + ":" + cause))
+        .withEmergencyRevocation(EmergencyKeyRevocation.over(keys))
+        .withRecoveryCodes(recoveryCodes);
+    assertRefusedBeforeConsumption(incomplete);
+  }
+
+  @Test
+  @DisplayName("SC040: without a decision on recovery codes an emergency link is refused before "
+      + "consumption")
+  void withoutRecoveryDecision_refusesBeforeConsumption() {
+    hardwareKey(ADMIN);
+    EnrolmentLinkRedemption incomplete = unconfigured
+        .withChangeListener((username, cause, at) -> changes.add(username + ":" + cause))
+        .withEmergencyRevocation(EmergencyKeyRevocation.over(keys))
+        .withStepUp(stepUp);
+    assertRefusedBeforeConsumption(incomplete);
+  }
+
+  private void assertRefusedBeforeConsumption(EnrolmentLinkRedemption incomplete) {
+    assertFalse(incomplete.redeemsEmergencyLinks());
+    SecretValue link = emergencyLink(ADMIN);
+    assertInstanceOf(EnrolmentRedemptionError.Unavailable.class,
+        failure(redeem(incomplete, link)));
+    assertEquals(1, links.openFor(TENANT, ADMIN).size(), "the link was not consumed");
+    assertEquals(1, keys.listFor(TENANT, ADMIN, RP_ID).size(), "no key was revoked");
+    assertEquals(List.of(), changes);
+    assertEquals(List.of(EmergencyAccessRejected.Reason.UNAVAILABLE), emergencyRefusals());
+  }
+
+  @Test
+  @DisplayName("SC040: the explicit waiver of recovery codes redeems and removes the key proofs")
+  void withoutRecoveryCodes_redeems() {
+    hardwareKey(ADMIN);
+    keyProof(ATTACKER_SESSION);
+    EnrolmentLinkRedemption noCodes = unconfigured
+        .withChangeListener((username, cause, at) -> changes.add(username + ":" + cause))
+        .withEmergencyRevocation(EmergencyKeyRevocation.over(keys))
+        .withStepUp(stepUp)
+        .withoutRecoveryCodes();
+    assertTrue(noCodes.redeemsEmergencyLinks());
+
+    redeem(noCodes, emergencyLink(ADMIN)).getOrThrow();
+
+    assertTrue(assurances.find(ATTACKER_SESSION).isEmpty());
+    assertEquals(List.of(), keys.listFor(TENANT, ADMIN, RP_ID));
+  }
+
+  /** An assurance store that fails only on {@code removeAllFor} - a JDK dynamic proxy. */
+  static AuthenticationAssuranceStore failingRemoveAllOf(AuthenticationAssuranceStore delegate) {
+    return failing(AuthenticationAssuranceStore.class, delegate, "removeAllFor");
+  }
+
+  /** A recovery-code service that fails only on {@code retireAll} - a JDK dynamic proxy. */
+  static RecoveryCodeService failingRetireAllOf(RecoveryCodeService delegate) {
+    return failing(RecoveryCodeService.class, delegate, "retireAll");
+  }
+
+  static <T> T failing(Class<T> type, T delegate, String failingMethod) {
+    return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
+        (proxy, method, args) -> {
+          if (method.getName().equals(failingMethod)) {
+            throw new IllegalStateException("store down");
+          }
+          try {
+            return method.invoke(delegate, args);
+          } catch (InvocationTargetException e) {
+            throw e.getCause();
+          }
+        }));
   }
 }

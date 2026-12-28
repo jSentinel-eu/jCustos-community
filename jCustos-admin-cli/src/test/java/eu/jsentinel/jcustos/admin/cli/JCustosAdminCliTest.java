@@ -23,6 +23,8 @@ import eu.jsentinel.jcustos.admin.emergency.EmergencyTestBackend;
 import eu.jsentinel.jcustos.audit.EmergencyAccessIssued;
 import eu.jsentinel.jcustos.audit.EmergencyAccessRedeemed;
 import eu.jsentinel.jcustos.audit.EmergencyAccessRejected;
+import eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore;
+import eu.jsentinel.jcustos.authentication.assurance.StoreBackedStepUpService;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
@@ -362,7 +364,9 @@ class JCustosAdminCliTest {
           .withClock(backend.clock)
           .withAudit(backend.audit)
           .withChangeListener((username, cause, at) -> revoked.add(username + ":" + cause))
-          .withEmergencyRevocation(EmergencyKeyRevocation.over(keys));
+          .withEmergencyRevocation(EmergencyKeyRevocation.over(keys))
+          .withStepUp(new StoreBackedStepUpService(new InMemoryAuthenticationAssuranceStore()))
+          .withoutRecoveryCodes();
     }
 
     void hardwareKey(SubjectId subject) {

@@ -15,17 +15,25 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Single-slot in-memory store. Not thread-safe — intended for unit
- * tests and reference tooling. Production code uses the adapter
- * defaults ({@code VaadinSessionTokenCredentialStore},
- * {@code ThreadLocalTokenCredentialStore}).
+ * One slot for the whole JVM - every caller and every user sees the last bound credential, and
+ * any {@link #clear()} empties it for everyone. For unit tests and single-user tooling only;
+ * never use it in a multi-user application: there the last sign-in of any user decides the
+ * token every other user sends downstream (SC042, CWE-488, CWE-668). Production code uses the
+ * adapter stores ({@code VaadinSessionTokenCredentialStore} for calls from the UI,
+ * {@code ThreadLocalTokenCredentialStore} for REST and standalone).
+ *
+ * <p>The class carries the {@link ProcessWideTokenCredentialStore} marker (since 00.87.00): the
+ * DX bootstrap reports it as {@code propagation/store-process-wide} and refuses it in
+ * {@code STRICT}. The slot is {@code volatile}, so that the single-user use is well defined across
+ * threads; it is no isolation between users.</p>
  *
  * @since 00.74.00
  */
-public final class InMemoryTokenCredentialStore implements TokenCredentialStore {
+public final class InMemoryTokenCredentialStore implements ProcessWideTokenCredentialStore {
 
-  private TokenCredential current;
+  private volatile TokenCredential current;
 
+  /** A store with an empty slot. */
   public InMemoryTokenCredentialStore() {
   }
 

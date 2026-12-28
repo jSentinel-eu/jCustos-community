@@ -57,7 +57,9 @@ import java.util.Optional;
  * administrative reset of security keys
  * ({@code DefaultSecurityKeyAdministration#resetKeys}, RF01) - both refuse to
  * run without a configured listener and treat an exception it throws as a
- * failure of the flow; both call it after the keys are revoked. They see a
+ * failure of the flow; both call it after the keys are revoked, and both
+ * remove the step-up assurances of the account after it (SC040), because the
+ * listener does not touch them. They see a
  * failure only as an exception: a listener that logs its own failure and
  * returns normally cannot be told apart from a successful one, which is why
  * {@link RevokingCredentialChangeListener.Builder#failClosed()} exists.</p>

@@ -19,7 +19,8 @@ audit-chain storages work the same way and are described in the enterprise guide
 
 Since 00.86.00 two files outside the storages belong to a complete backup when the application
 uses second factors: the emergency store of the host command (`FileEmergencyAccessStore`, with the
-data directory) and the directory of the keys that seal the TOTP secrets - the latter **apart from**
+data directory - restore it with its owner and a directory mode of `0700`, `0750` or `0755`, which
+the store checks since 00.87.00, SC041) and the directory of the keys that seal the TOTP secrets - the latter **apart from**
 the storage backups, because a backup that holds both gives every TOTP secret away. What a restore
 takes back for keys, recovery codes, TOTP and the PUK, and the points of no return of the new
 tables, are described in `docs/operations/second-factors.md`.

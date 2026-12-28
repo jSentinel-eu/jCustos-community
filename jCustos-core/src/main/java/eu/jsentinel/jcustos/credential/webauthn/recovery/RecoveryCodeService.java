@@ -84,8 +84,9 @@ public interface RecoveryCodeService {
   int remaining(TenantId tenant, SubjectId subject);
 
   /**
-   * Retires every open code of the account - for the administrative reset (Architecture 5.8)
-   * or when the account is locked. Not audited here; the caller audits what caused it.
+   * Retires every open code of the account - for the administrative reset (Architecture 5.8),
+   * the redemption of an emergency enrolment link (SC040, since 00.87.00) or when the account is
+   * locked. Not audited here; the caller audits what caused it.
    *
    * @param tenant  the tenant; non-null
    * @param subject the account; non-null

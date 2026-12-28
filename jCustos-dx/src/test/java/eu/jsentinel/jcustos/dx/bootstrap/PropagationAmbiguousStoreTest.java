@@ -11,7 +11,6 @@
 package eu.jsentinel.jcustos.dx.bootstrap;
 
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
-import eu.jsentinel.jcustos.credential.propagation.InMemoryTokenCredentialStore;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredential;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.dx.internal.AbstractJCustosBootstrap;
@@ -115,7 +114,8 @@ class PropagationAmbiguousStoreTest {
   @DisplayName("an explicit .propagation(p -> p.credentialStore(...)) wins and is not reported")
   void explicitStore_isNotReported(JCustosBootstrapMode mode) throws IOException {
     register(StoreA.class, StoreB.class);
-    TokenCredentialStore explicit = new InMemoryTokenCredentialStore();
+    // SC042: not the process-wide in-memory store, which STRICT refuses on its own
+    TokenCredentialStore explicit = new StoreA();
 
     JCustosRuntime runtime = withRegistrations(() -> strictReady(mode)
         .propagation(p -> p.credentialStore(explicit))

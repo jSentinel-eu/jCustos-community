@@ -654,7 +654,7 @@ deploy.
 | `CalibrationProfileStore.load` (CWE-732, CWE-59) | Reads a profile only when it is a regular file with a single name, judged without following a link, on POSIX owned by the process user and not writable by group or others (reading may stay open - the profile is no secret), opened without following a link, compared by identity and size with the checked entry, and at most 16 KiB (`MAX_PROFILE_BYTES`) long; every `param.*` value must be an integer. A refused file ends in `IllegalStateException` with `calibration/profile-refused` (`REFUSED_CODE`); a missing file is still an `UncheckedIOException`. On a filesystem without POSIX attributes owner and permissions are not checked and a WARN line says so (JS-SEC-016). The rules are those of `PepperSourceFiles`, repeated here (decision SC036-D1, option b). |
 | `CalibrationProfile.requireWithin(minimum, maximum)` (new, experimental, CWE-1284) | Checks every parameter of a profile against the bounds of the provider (for PBKDF2 `Pbkdf2Defaults.minimumParameters()` / `maximumParameters()`) and answers `Result<CalibrationProfile, String>` with a message naming algorithm, parameter, value and bound. The store stays algorithm-neutral; a policy built through `DefaultPasswordHashPolicy.builder()` with the reference minimum refuses such defaults already (SB24). |
 | Docs | Javadoc of `CalibrationProfileStore` and `CalibrationProfile`; `README.md` (phase 2). |
-| Tests | `CalibrationProfileStoreTest` (19, of which 11 new in `FileTrust`): a link at the old fixed temporary name is not followed (the target keeps its content, the profile is a regular `rw-------` file); a link at the profile path is refused by `save`; no temporary file remains; parent directories are `rwx------`; a profile writable by group or others is refused, a world-readable one is loaded; a link and a hard link are refused by `load`; a 64 KiB profile is refused; escaped names and values survive the round trip and a line break injects no parameter; a non-integer parameter is refused by `save` and `load`; `requireWithin` refuses `i=1` against the PBKDF2 minimum of 210000. |
+| Tests | `CalibrationProfileStoreTest` (19, of which 11 new in `FileTrust`): a link at the old fixed temporary name is not followed (the target keeps its content, the profile is a regular `rw-------` file); a link at the profile path is refused by `save`; no temporary file remains; parent directories are `rwx------`; a profile writable by group or others is refused, a world-readable one is loaded; a link and a hard link are refused by `load`; a 64 KiB profile is refused; escaped names and values survive the round trip and a line break injects no parameter; a non-integer parameter is refused by `save` and `load`; `requireWithin` refuses `i=1` against the PBKDF2 minimum (210000 at the time; 600000 since SC043). |
 
 ### The context-aware password validator documents the copies it cannot erase (SC037, addition to SL036)
 
@@ -682,6 +682,54 @@ deploy.
 | Adapter duty | The class comment, `revokeAll` and `request` state it: call `revokeAll(subject)` on every change of the account's address, independently of whether a link for the new address is requested; never derive "the current address is verified" from a consumed record without comparing the two. |
 | Docs | Javadoc of `EmailVerificationService`, `EmailVerificationRejected`, comment on the unreachable `CheckFailed` branch of `accountlifecycle.PasswordResetService`; `docs/security/credentials/playbooks/reset-abuse.md` (section 2a), `README.md`, `FEATURES.md`. |
 | Tests | `AccountLifecycleSingleUseCoreTest.Verification` (+3): after six accepted requests for `old@example.org` the request for `new@example.net` is throttled, `consume(L1, ...)` with a check for the new address is empty, `L1` still validates, no `EmailVerified` is published and the refusal is `ADDRESS_CHANGED` for `alice` and the hash of `L1`; with a check for the old address it is consumed once, the second consume is `ALREADY_USED`; `revokeAll` on an address change closes the link (`RETIRED`); a check that throws consumes nothing. |
+
+### Redeeming an emergency link also retires recovery codes and step-up assurances (SC040, CWE-613, CWE-287, decision SC040-D1)
+
+| Area | Change |
+|---|---|
+| `EnrolmentLinkRedemption` (CWE-613, CWE-287) | Redeeming an emergency enrolment link now retires every open recovery code of the account and removes its step-up assurances, besides revoking every key and notifying the credential-change listener. The order is codes, keys, listener, assurances; a failure in any step is logged as `webauthn/enrolment-unavailable`, audited as an `UNAVAILABLE` rejection and answered with `EnrolmentRedemptionError.Unavailable` (fail closed). The `emergency/access-redeemed` line counts the retired codes and the removed assurances. Until now an attacker who held a recovery code or a fresh step-up proof of the account kept it across the emergency recovery that was meant to lock him out. |
+| `withStepUp(StepUpService)`, `withRecoveryCodes(RecoveryCodeService)`, `withoutRecoveryCodes()` (new, experimental) | Required for emergency links (decision SC040-D1, option a): without the step-up service and an explicit decision on recovery codes an emergency link is refused before it is consumed, and the refusal names the missing piece. Ordinary enrolment links are unchanged. |
+| Docs | Javadoc of `EnrolmentLinkRedemption`, `StepUpService`, `RecoveryCodeService`, `CredentialChangeListener`, the `emergency` package and `EmergencyAccessService`; `docs/operations/second-factors.md` ("Using the PUK", step 5), `README.md`, `FEATURES.md`. |
+| Tests | `EmergencyLinkRedemptionTest` (19, of which 6 new; real stores, `StoreBackedStepUpService`, `DefaultRecoveryCodeService`): a redemption removes assurances and codes; a failing assurance removal and a failing code retirement (JDK proxies) fail closed, the latter before any key is revoked; a redemption without step-up or without a decision on codes is refused before consumption; `withoutRecoveryCodes()` redeems. `FreshProofCheckEmergencyTest` (new, `jCustos-webauthn`): a fresh proof is no longer fresh after the redemption. `EnrolmentLinkRedemptionTenantAuditTest` and `JCustosAdminCliTest` wired accordingly. |
+
+### The emergency store checks its directory and binds reads and writes to the checked file (SC041, CWE-732, CWE-59, CWE-367, decision SC041-D1)
+
+| Area | Change |
+|---|---|
+| `FileEmergencyAccessStore` directory | Before the lock file is opened the directory is judged: a symbolic link or no directory is refused, as is one that belongs to another user (root excepted) or that group or others can write without the sticky bit; on POSIX without the `unix` view any group or other write is refused (fail closed). Until now the store trusted whatever directory it was given, so an account that could write it could put a PUK file of its own in place. |
+| `FileEmergencyAccessStore` read and write | A read compares identity, type and size of the opened file with the checked one and reads exactly the checked size. A write creates its temporary file under a random name (`.emergency-access-<random>.tmp`) with `CREATE_NEW` and `NOFOLLOW_LINKS` and owner-only permissions, retries on a name collision, and checks before and after the atomic move that the file in place is the one it wrote; a mismatch is refused ("replaced while it was written"). Until now the fixed temporary name could be planted as a link. The rename itself cannot be guarded without pinning the directory (decision SC041-D1, option a): a swap at that instant is detected afterwards and refused, never accepted silently. |
+| Docs | Javadoc of `FileEmergencyAccessStore`; `docs/operations/second-factors.md`, `docs/operations/backup-and-restore.md`, `FEATURES.md`. |
+| Tests | `FileEmergencyAccessStoreDirectoryTrustTest` (7, new; real files, explicit modes): a world-writable directory is refused before a lock file exists, `01777` is accepted; `0770` is refused, `0750` and `0700` accepted; a symlinked directory is refused; a temporary file swapped for a link at the move is refused and the target stays unchanged; a link planted at a temporary name is not followed; a file swapped after the check is refused. `FileEmergencyAccessStoreTest` and `FileEmergencyAccessStoreDurabilityTest` unchanged and green. |
+
+### A process-wide token credential store is reported, and refused in STRICT (SC042, CWE-488, CWE-668, decision SC042-D1)
+
+| Area | Change |
+|---|---|
+| `ProcessWideTokenCredentialStore` (new, experimental marker) | Marks a `TokenCredentialStore` that holds one credential for the whole process. `InMemoryTokenCredentialStore` carries it; its slot is now `volatile`, and its Javadoc says plainly that it is for tests and single-user tools: in a multi-user application every user sends the token of the last sign-in, and every sign-out clears it for all. |
+| DX bootstrap | `.propagation(p -> p.credentialStore(...))` and an SPI default with the marker are reported as `propagation/store-process-wide` (gate class `SECURE_DEFAULT_OFF`): ERROR in `STRICT`, where the store is not installed and the start is refused, WARNING in `PRODUCTION` and without `.mode(...)`, INFO in `DEVELOPMENT` (decision SC042-D1, option a). Until now the bootstrap installed it without a word. |
+| `PropagationDiagnosticContributor` | Reports the same code for a store with the marker, and no longer calls a store without the thread-safety marker "fine" as such: only a session-bound store accessed from UI request threads is. |
+| Docs | Javadoc of `InMemoryTokenCredentialStore`, `TokenCredentialStore`, `ThreadSafeTokenCredentialStore`, `PropagationBootstrap.credentialStore`, `PropagationDiagnosticContributor`; `docs/dx/5-minute-setup-propagation.md` (section 5). |
+| Tests | `StandaloneProcessWideStoreBootstrapTest` (4, new; real standalone bootstrap): STRICT refuses the in-memory store, the finding being the only ERROR, and leaves it uninstalled; PRODUCTION warns, DEVELOPMENT informs; STRICT with `ThreadLocalTokenCredentialStore` starts without the finding. `PropagationDiagnosticContributorTest` (+2): the in-memory store is reported as process-wide and never as fine; a session-bound store is not process-wide and gets the reworded hint. `InMemoryTokenCredentialStoreTest` (+1): two threads share the slot. `PropagationAmbiguousStoreTest` uses a non-process-wide store for its explicit case. |
+
+### The shipped KDF floors follow OWASP, and the calibrator honours them (SC043, CWE-916, CWE-1188, decision SC043-D1)
+
+| Area | Change |
+|---|---|
+| `Argon2idDefaults.MIN_ITERATIONS` | 1 → 2: with `MIN_MEMORY_KIB = 19456` the floor is the OWASP row `m=19456, t=2, p=1`. Until now `t=1` with 19 MiB, below every OWASP row, passed. The OWASP row `t=1, m=47104` is refused by the shipped minimum as well; lower the minimum deliberately to use it (decision SC043-D1, option a). |
+| `ScryptDefaults.MIN_R` | 4 → 8, the block size of every OWASP row. |
+| `Pbkdf2Defaults.MIN_ITERATIONS` | 210 000 → 600 000, the OWASP value for PBKDF2-HMAC-SHA256 (210 000 is the value for HMAC-SHA512); minimum and default are now equal. |
+| `Pbkdf2ParameterCalibrator` (SBK105) | The no-argument constructor starts at `DEFAULT_ITERATIONS`; the profile is bounded by `[MIN_ITERATIONS, MAX_ITERATIONS]`, so slow hardware or a short target no longer yields a profile down to 1 000 iterations. |
+| `PasswordHashParameterValidator.baselineAdvisory(Map)`, `PasswordHashValidator.baselineAdvisory(PasswordHashPolicy)` (new, experimental default methods) | The shipped validators judge a parameter set against the OWASP tables (Argon2id pairs of `t` and `m`, scrypt `r=8` with the `N`/`p` rows, bcrypt cost 10, PBKDF2 600 000); `DefaultPasswordHashingService` logs defaults of the preferred algorithm below them once at construction as the WARN line `credential/kdf-below-owasp-baseline`. Never a reason to refuse the start; possible only when the minimum is lowered as well. |
+| Docs | Comments of `Argon2idDefaults` and `ScryptDefaults`, Javadoc of `Pbkdf2Defaults`, `Pbkdf2ParameterCalibrator`, `Pbkdf2PasswordHasher`; `docs/security/credentials/playbooks/algorithm-compromise.md`, `FEATURES.md`. |
+| Tests | `KdfOwaspFloorTest` (5, new, `jCustos-crypto-bc`): Argon2id `t=1/19456` refused, `t=2/19456` accepted, `t=1/47104` refused (the chosen variant); scrypt `r=4` refused, `r=8` accepted; a policy with Argon2id defaults `t=1/19456` under the shipped bounds is not built; the advisory follows the tables and is silent for the defaults; a deliberately lowered policy builds and is reported. `Pbkdf2OwaspFloorTest` (5, new, `jCustos-core`; real PBKDF2): `i=210000` refused and `i=600000` accepted; a stored `i=300000` hash verifies under `referencePolicy()`, raises `VERIFICATION_SUCCEEDED_BELOW_MINIMUM` and is rehashed; under `rejectBelowMinimumOnVerify(true)` it is refused; the calibrator returns `MIN_ITERATIONS` when the measurement asks for less; lowered defaults are logged at WARN, the reference policy is not. Adjusted: `Pbkdf2ParameterCalibratorTest`, `CalibrationProfileStoreTest`, `StoredHashBelowPolicyMinimumBcTest`. |
+
+### The blocklist file is opened under integrity rules (SC044, CWE-732, CWE-59, CWE-367, decision SC044-D1)
+
+| Area | Change |
+|---|---|
+| `LocalBlocklistCompromisedPasswordChecker.fromFile` | Opens the list through the new package-private `BlocklistFiles` (decision SC044-D1, option a): a regular file - a FIFO, a device, a socket or a directory is refused before it is opened, so the start cannot hang - owned by the process user or the superuser and writable by neither group nor others (`0644` and `0600` pass, `0664` and `0666` do not); its directory, and every directory that holds a symbolic link on the way, owned by the process user or the superuser and writable by group or others only with the sticky bit; a directory on a read-only mount (a Kubernetes ConfigMap volume) is exempt from the mode check. Links are resolved step by step, at most 40. The file is opened without following a link and bound to the checked one by identity and size. A refusal is an `IllegalArgumentException` starting with `blocklist/file-rejected`, naming path and rule, never a line; a missing file stays an `IOException`. A file with several names is logged as WARN `blocklist/file-has-several-names`, a filesystem without POSIX attributes as WARN `blocklist/file-trust-unchecked`. Until now the list was read through any link and from any file, so an account that could change it emptied or rewrote the check without a trace (together with SL042, which refuses an empty list). |
+| Docs | Javadoc of `fromFile` (the claim about "a device that never ends" is corrected: non-regular files are refused before they are opened), `FEATURES.md`, `README.md`, the `PasswordPreflight` Javadoc of the three hardening demos and of the three hardening skill templates (`docs/skills/claude/jcustos-*-hardening`). |
+| Tests | `LocalBlocklistFileTrustTest` (10, new; real files, explicit modes): a link in a world-writable directory is refused; a ConfigMap-like layout loads; `0666`/`0664` refused, `0644`/`0600` load; a `0777` directory is refused, `01777` loads; a hard link loads with the WARN line; a FIFO without a writer is refused within two seconds; `/dev/zero` is refused as not a regular file; a file of another owner and an undeterminable process user are refused; no message repeats a line. `LocalBlocklistLoaderTest` and `LocalBlocklistHardeningTest` set the list mode explicitly. |
 
 ### The abuse detection counts an IPv6 client for its /64 (SL033)
 
@@ -2640,6 +2688,11 @@ maintainer's confirmation:
 | SC036-D1 (`f6740d1a`) | Are the file rules of the calibration profile moved into a shared helper or repeated in `CalibrationProfileStore`? | (b) Repeated in the store, as for the bootstrap token file and the storage tree; merging the copies is a refactoring of its own (recommended, proposed) |
 | SC038-D1 (`af2dfb5f`) | Which interval applies to the throttled line of lasting system-side verification failures? | (b) One minute per key for the states that hang on a stored hash; a shed and an unavailable pepper source keep one second (recommended, proposed) |
 | SC039-D1 (`c8867aee`) | Is `EmailVerificationService.consume(String)` without an address check deprecated? | (a) Yes, `@Deprecated(since = "00.87.00")`, not for removal; a flow without an account address passes `(subject, address) -> true` (recommended, proposed) |
+| SC040-D1 (`db29e60e`) | How do the step-up service and the recovery codes reach the emergency redemption? | (a) Own methods `withStepUp`, `withRecoveryCodes`, `withoutRecoveryCodes`; an emergency link without them is refused before consumption (recommended, proposed) |
+| SC041-D1 (`6fd11f71`) | Do the directory rule and the identity binding suffice for `FileEmergencyAccessStore`, or is the directory pinned as well? | (a) Directory rule plus binding of reads and writes; a swap at the instant of the rename is detected afterwards and refused (recommended, proposed) |
+| SC042-D1 (`fbaca77d`) | How strictly does the bootstrap report a process-wide token credential store? | (a) `SECURE_DEFAULT_OFF`: ERROR in STRICT (not installed), WARNING in PRODUCTION and without a mode, INFO in DEVELOPMENT (recommended, proposed) |
+| SC043-D1 (`924ac569`) | Argon2id floor: a single limit `t >= 2` or the OWASP table in the validator? | (a) `MIN_ITERATIONS = 2`; the OWASP table only as the advisory `credential/kdf-below-owasp-baseline` (recommended, proposed) |
+| SC044-D1 (`64f5ecbd`) | A reader of its own for the blocklist or a shared trusted-file helper; are hard links refused? | (a) Package-private `BlocklistFiles`, rules repeated; hard links logged as WARN (recommended, proposed) |
 
 ## Upgrading
 
@@ -4419,6 +4472,40 @@ deploying, check:
   `EmailVerificationService.consume(String)` is deprecated; consume through
   `consume(token, (subject, address) -> ...)` with a check of the account's current address and
   call `revokeAll(subject)` on every address change.
+- **Emergency links (SC040), breaking change.** An `EnrolmentLinkRedemption` that redeems
+  emergency links needs `.withStepUp(stepUpService)` and either
+  `.withRecoveryCodes(recoveryCodeService)` or `.withoutRecoveryCodes()` besides
+  `.withEmergencyRevocation(...)` and the change listener; without them an emergency link is
+  refused before it is consumed and the log names the missing piece. A redemption now retires
+  the account's open recovery codes and removes its step-up assurances; the user creates new
+  codes after enrolling the new keys.
+- **Emergency store directory (SC041), behaviour change.** `FileEmergencyAccessStore` refuses a
+  directory that is a symbolic link, belongs to another user (root excepted) or that group or
+  others can write without the sticky bit. Give the data directory to the service account with
+  `0700`, `0750` or `0755` and configure its real path; restore backups with owner and mode.
+- **Process-wide token store (SC042), behaviour change.** `InMemoryTokenCredentialStore` given to
+  `.propagation(p -> p.credentialStore(...))` refuses a `STRICT` start
+  (`propagation/store-process-wide`) and is a WARNING in `PRODUCTION`. Use
+  `VaadinSessionTokenCredentialStore` for UI-originated calls or `ThreadLocalTokenCredentialStore`
+  for REST and standalone; keep the in-memory store to tests in `DEVELOPMENT`.
+- **KDF floors (SC043), breaking change.** The shipped minimum maps are raised to OWASP: Argon2id
+  `t >= 2` (was 1), scrypt `r >= 8` (was 4), PBKDF2-HMAC-SHA256 `i >= 600000` (was 210 000).
+  Own policies that use these maps and set defaults in between fail when they are built
+  (`DefaultPasswordHashPolicy`, `DefaultPasswordHashingService`): raise the defaults, or lower the
+  minimum deliberately - then `credential/kdf-below-owasp-baseline` is logged at WARN. The rehash
+  on sign-in is unchanged; stored hashes between the old and the new floor now raise
+  `VERIFICATION_SUCCEEDED_BELOW_MINIMUM` (expect more `credential/verified-below-policy-minimum`
+  lines). **Under `rejectBelowMinimumOnVerify(true)` such hashes are refused as wrong passwords
+  after the update; those accounts need a password reset** - switch the option off until they
+  have signed in once, or reset them. `Pbkdf2ParameterCalibrator` no longer returns fewer than
+  600 000 iterations.
+- **Blocklist files (SC044), behaviour change.** `LocalBlocklistCompromisedPasswordChecker.fromFile`
+  refuses a list writable by group or others, one of another owner, one in a directory group or
+  others can write without the sticky bit, and anything that is not a regular file
+  (`blocklist/file-rejected`). Restrict the list to `0644` or `0600`, owned by the service user or
+  root, in a directory only its owner can write; a read-only mount (Kubernetes ConfigMap) is
+  accepted. Whoever loads a file deliberately without these rules reads it in the application and
+  passes the lines to `fromLines(...)`.
 - **Restored sessions (SC097).** With session persistence or replication, configure
   `.sessions(s -> s.storeBacked(...))`; without a store a restored session of a logged-out subject
   ends only at its next checked request on the node that holds it. For 24 hours after a logout

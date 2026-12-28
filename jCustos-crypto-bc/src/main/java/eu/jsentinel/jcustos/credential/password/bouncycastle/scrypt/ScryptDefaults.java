@@ -63,7 +63,10 @@ public final class ScryptDefaults {
   // 00.84.20 the verify path rejected it as a wrong password instead.
   public static final int MIN_N = 131_072;             // 2^17 (OWASP minimum)
   public static final int MAX_N = 1_048_576;           // 2^20
-  public static final int MIN_R = 4;
+  // SC043 (00.87.00, CWE-916): every OWASP row uses r=8; until 00.87.00 the
+  // floor was r=4, which halves memory and work at N=2^17. With MIN_N = 2^17 the
+  // single limit r >= 8 matches the OWASP minimum; no p-dependent rule is needed.
+  public static final int MIN_R = 8;
   public static final int MAX_R = 16;
   public static final int MIN_P = 1;
   public static final int MAX_P = 8;

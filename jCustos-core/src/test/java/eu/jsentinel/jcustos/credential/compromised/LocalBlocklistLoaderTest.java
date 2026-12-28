@@ -34,6 +34,8 @@ import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -57,6 +59,18 @@ class LocalBlocklistLoaderTest {
   @TempDir
   Path dir;
 
+  /**
+   * SC044: the list mode set explicitly ({@code 0644}), so that the umask of the host does not
+   * decide whether the trust rules of {@code fromFile} accept the file.
+   */
+  private static Path listMode(Path file) throws IOException {
+    if (Files.exists(file)
+        && Files.getFileAttributeView(file, PosixFileAttributeView.class) != null) {
+      Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-r--r--"));
+    }
+    return file;
+  }
+
   private static boolean listed(LocalBlocklistCompromisedPasswordChecker checker, String candidate) {
     return checker.check(SecretValue.ofString(candidate))
         instanceof CompromisedPasswordResult.Pwned;
@@ -75,7 +89,7 @@ class LocalBlocklistLoaderTest {
         + "trustno1", StandardCharsets.UTF_8);
 
     LocalBlocklistCompromisedPasswordChecker checker =
-        LocalBlocklistCompromisedPasswordChecker.fromFile(file);
+        LocalBlocklistCompromisedPasswordChecker.fromFile(listMode(file));
 
     assertEquals(4, checker.size(), "four entries: comments and blank lines are skipped");
     assertEquals(true, listed(checker, "password"), "first entry after the byte order mark");
@@ -115,7 +129,7 @@ class LocalBlocklistLoaderTest {
     }
 
     IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
-        () -> LocalBlocklistCompromisedPasswordChecker.fromFile(file));
+        () -> LocalBlocklistCompromisedPasswordChecker.fromFile(listMode(file)));
 
     assertEquals("blocklist/file-too-large: the blocklist file is larger than 67108864 bytes"
         + " (MAX_FILE_BYTES)", refused.getMessage());
@@ -162,7 +176,7 @@ class LocalBlocklistLoaderTest {
         StandardCharsets.UTF_8);
 
     IllegalArgumentException fromFile = assertThrows(IllegalArgumentException.class,
-        () -> LocalBlocklistCompromisedPasswordChecker.fromFile(file));
+        () -> LocalBlocklistCompromisedPasswordChecker.fromFile(listMode(file)));
     assertEquals("blocklist/line-too-long: line 3 of the blocklist is longer than 256 characters"
         + " (MAX_LINE_LENGTH)", fromFile.getMessage());
     assertFalse(fromFile.getMessage().contains("s3cret"), "the line itself is never repeated");
@@ -198,7 +212,7 @@ class LocalBlocklistLoaderTest {
     Files.write(file, new byte[] {'p', 'a', 's', 's', 'w', (byte) 0xF6, 'r', 't', '\n'});
 
     IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
-        () -> LocalBlocklistCompromisedPasswordChecker.fromFile(file));
+        () -> LocalBlocklistCompromisedPasswordChecker.fromFile(listMode(file)));
 
     assertEquals("blocklist/not-utf-8: the blocklist file is not well-formed UTF-8",
         refused.getMessage());
@@ -231,7 +245,7 @@ class LocalBlocklistLoaderTest {
 
     for (Path file : List.of(commentsOnly, empty)) {
       IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
-          () -> LocalBlocklistCompromisedPasswordChecker.fromFile(file));
+          () -> LocalBlocklistCompromisedPasswordChecker.fromFile(listMode(file)));
       assertTrue(refused.getMessage().startsWith(LocalBlocklistCompromisedPasswordChecker.ERROR_EMPTY),
           refused.getMessage());
     }
@@ -246,7 +260,7 @@ class LocalBlocklistLoaderTest {
     Path file = dir.resolve("empty.txt");
     Files.writeString(file, "# nothing yet\n\n", StandardCharsets.UTF_8);
     LocalBlocklistCompromisedPasswordChecker checker =
-        LocalBlocklistCompromisedPasswordChecker.fromFile(file,
+        LocalBlocklistCompromisedPasswordChecker.fromFile(listMode(file),
             BlocklistLoadOptions.defaults().allowEmpty());
     assertEquals(0, checker.size());
     assertSame(CompromisedPasswordResult.Clean.INSTANCE,

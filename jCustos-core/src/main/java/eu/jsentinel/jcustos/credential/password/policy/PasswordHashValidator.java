@@ -66,4 +66,21 @@ public interface PasswordHashValidator {
       PasswordHashPolicy policy) {
     return true;
   }
+
+  /**
+   * Whether the defaults of the policy's preferred algorithm lie below the OWASP baseline of
+   * that primitive (SC043, since 00.87.00) - see
+   * {@link PasswordHashParameterValidator#baselineAdvisory(java.util.Map)}. The pipeline logs a
+   * present answer as {@code credential/kdf-below-owasp-baseline} when it is built.
+   *
+   * <p>The default answers empty: a validator written before 00.87.00 reports nothing.</p>
+   *
+   * @param policy the active policy
+   * @return the advisory, or empty
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default java.util.Optional<String> baselineAdvisory(PasswordHashPolicy policy) {
+    return java.util.Optional.empty();
+  }
 }

@@ -189,6 +189,15 @@ Adapter-specific stores ship with each adapter:
 `VaadinSessionTokenCredentialStore` for Vaadin,
 `ThreadLocalTokenCredentialStore` for REST and standalone.
 
+`InMemoryTokenCredentialStore` from `jCustos-core` is for unit tests
+only: it keeps **one** slot for the whole JVM, so in a multi-user
+application every user would send the token of the last sign-in, and
+every sign-out would clear it for all. Since 00.87.00 (SC042) it carries
+the `ProcessWideTokenCredentialStore` marker, and the bootstrap reports
+it as `propagation/store-process-wide` — ERROR in `STRICT`, where the
+store is not installed and the start is refused, WARNING in `PRODUCTION`
+and without `.mode(...)`, INFO in `DEVELOPMENT`.
+
 ## 6. Bind the token at login — or per request in REST
 
 With a session-bound store (`VaadinSessionTokenCredentialStore`) or in a

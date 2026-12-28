@@ -101,6 +101,23 @@ a wrong password, so the migration R044 promised for scrypt hashes with
 the pre-00.75.20 default `N = 2^15` and for Argon2id hashes under 19 MiB
 never happened; accounts locked out by those failures must be unlocked.
 
+**The shipped minimums follow OWASP (SC043, since 00.87.00).** The
+minimum maps of the reference policies are the OWASP Password Storage
+Cheat Sheet values: Argon2id `t >= 2` with `m >= 19456` KiB (until
+00.87.00 `t >= 1`, which let `t=1` with 19 MiB through, below every OWASP
+row), scrypt `r >= 8` with `N >= 2^17` (until 00.87.00 `r >= 4`), PBKDF2-
+HMAC-SHA256 `i >= 600000` (until 00.87.00 `210000`, the value for
+HMAC-SHA512), bcrypt cost `>= 10` (unchanged). Stored hashes between the
+old and the new minimum keep verifying and are now reported as
+`VERIFICATION_SUCCEEDED_BELOW_MINIMUM`; under a policy with
+`rejectBelowMinimumOnVerify(true)` they are **refused**, and those accounts
+need a password reset. `Pbkdf2ParameterCalibrator` no longer returns a
+profile below `Pbkdf2Defaults.MIN_ITERATIONS`. A policy whose defaults of
+the preferred algorithm lie below the OWASP table - possible only when its
+minimum is lowered as well - is logged once at construction as the WARN
+line `credential/kdf-below-owasp-baseline`
+(`PasswordHashParameterValidator.baselineAdvisory`); it is not refused.
+
 ### 3. Re-encode
 
 The framework rehashes transparently on every successful

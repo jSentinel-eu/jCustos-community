@@ -83,6 +83,8 @@ class FindingCodeGateTableTest {
     row(FindingCode.BOOTSTRAP_MODE_DEFAULTED, "bootstrap/mode-defaulted", "WWWW");
     row(FindingCode.PROPAGATION_CREDENTIAL_STORE_AMBIGUOUS,
         "propagation/credential-store-ambiguous", "WWWE");
+    // SC042 (00.87.00): a store with one slot for the whole process
+    row(FindingCode.PROPAGATION_STORE_PROCESS_WIDE, "propagation/store-process-wide", "WIWE");
     row(FindingCode.JWT_EXPECTATIONS_IGNORED_WITH_VALIDATOR,
         "jwt/expectations-ignored-with-validator", "EEEE");
     row(FindingCode.JWT_MISSING_JWKS_URI_OR_VALIDATOR, "jwt/missing-jwks-uri-or-validator",

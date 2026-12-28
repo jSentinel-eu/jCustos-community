@@ -204,6 +204,8 @@ class StoredHashBelowPolicyMinimumBcTest {
     defaults.put(Argon2idParameterNames.MEMORY_KIB, "16384");
     Map<String, String> minimum = new LinkedHashMap<>(Argon2idDefaults.minimumParameters());
     minimum.put(Argon2idParameterNames.MEMORY_KIB, "8192");
+    // SC043: the shipped minimum is t=2 since 00.87.00; the legacy policy lowered both
+    minimum.put(Argon2idParameterNames.ITERATIONS, "1");
     String legacy = service(singleAlgorithm(Argon2idParameterNames.ALGORITHM,
         Argon2idParameterNames.PROVIDER_ID, defaults, minimum,
         Argon2idDefaults.maximumParameters(), false)).hash(PASSWORD).encodedHash();

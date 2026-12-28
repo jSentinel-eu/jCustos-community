@@ -328,6 +328,12 @@ public final class DefaultPasswordHashingService
   /** Key of the WARN line for a system-side verification failure (SB19). */
   static final String SYSTEM_FAILURE_LOG_KEY = "credential/verification-system-failure";
 
+  /**
+   * SC043: key of the WARN line for defaults of the preferred algorithm below the OWASP baseline
+   * of the primitive, logged once when the pipeline is built.
+   */
+  static final String BELOW_OWASP_BASELINE_LOG_KEY = "credential/kdf-below-owasp-baseline";
+
   /** Key of the INFO line for a verified hash below the policy minimum (SB24). */
   static final String BELOW_MINIMUM_LOG_KEY = "credential/verified-below-policy-minimum";
 
@@ -460,6 +466,11 @@ public final class DefaultPasswordHashingService
     PasswordHashPolicyConsistency.check(policy).peekFailure(reason -> {
       throw new IllegalStateException(reason);
     });
+    // SC043 (CWE-916): defaults and minimum lowered together pass the consistency check; the
+    // OWASP baseline of the primitive is reported, never a reason to refuse the start
+    validator.baselineAdvisory(policy).ifPresent(advisory -> logger().warn(
+        "{}: algorithm={} {}; new hashes are written with these defaults",
+        BELOW_OWASP_BASELINE_LOG_KEY, policy.preferredAlgorithm(), advisory));
     // SL051: the same for the pepper - a policy that requires one, or accepts only some keys,
     // would refuse every hash this pipeline writes without a usable active key
     requireUsablePepperKey(policy, pepperService);

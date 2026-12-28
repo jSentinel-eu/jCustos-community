@@ -246,7 +246,11 @@ The application ships the command with its distribution and registers exactly on
 opens the same configuration and the same stores the application uses. The PUK and the attempt
 counters live in an `EmergencyAccessStore`, in practice a `FileEmergencyAccessStore` in the
 application's data directory (owner-only file, atomic replacement, refused when it belongs to
-another user or grants anything to group or others).
+another user or grants anything to group or others). Since 00.87.00 (SC041) the directory is
+judged as well: it must be a real directory, not a symbolic link, owned by the process user or
+root, and writable by group or others only with the sticky bit (`0700`, `0750` or `0755`); the
+temporary file of a write gets a random name and is created exclusively, and a file swapped while
+it is read or written is refused.
 
 **Several tenants** (SC011, since 00.87.00). The command acts in one tenant per run, the one
 given with `--tenant` or else `EmergencyAccessBackend.defaultTenant()`, and audits every record in
@@ -331,8 +335,13 @@ jcustos-admin emergency-enrolment --account NAME [--tenant ID] [--puk-input term
      changes nothing either. Restore the old pepper key or algorithm read-only, run the command
      again, and retire the key only after the PUK has been replaced; or follow "PUK lost" below.
 5. Start the application again if it was stopped, and open the link within 30 minutes. Redeeming
-   it revokes all keys and ends all sessions of the account; the administrator registers two new
-   hardware keys before the role takes effect again.
+   it retires the open recovery codes, revokes all keys, ends all sessions and tokens and removes
+   the step-up assurances of the account (SC040, since 00.87.00), as the administrative reset
+   does; the administrator registers two new hardware keys before the role takes effect again.
+   The application's `EnrolmentLinkRedemption` needs `withEmergencyRevocation(...)`,
+   `withChangeListener(...)`, `withStepUp(...)` and `withRecoveryCodes(...)` (or
+   `withoutRecoveryCodes()`); without them every emergency link is refused as unavailable before
+   it is consumed. Check `redeemsEmergencyLinks()` at start-up.
 
 **Limits.** At most 3 attempts per hour and host; 5 wrong PUKs in a row lock the command for 24
 hours (`EmergencyAttemptLimit.DEFAULT`). A wrong PUK costs one KDF run, like a password.

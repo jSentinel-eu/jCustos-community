@@ -106,9 +106,11 @@ import java.util.function.Function;
  * application that binds its audit path per tenant therefore uses {@link #withTenantAudit}, so
  * that the emergency access of one tenant never lands in the audit trail of another.</p>
  *
- * <p>Redeeming the link - which revokes every key, session and token of the account and
- * demands new keys before the role takes effect - is the task of the application's
- * {@code EnrolmentLinkRedemption} with {@code withEmergencyRevocation}.</p>
+ * <p>Redeeming the link - which retires the open recovery codes, revokes every key, session,
+ * token and step-up assurance of the account and demands new keys before the role takes
+ * effect - is the task of the application's {@code EnrolmentLinkRedemption} with
+ * {@code withEmergencyRevocation}, {@code withChangeListener}, {@code withStepUp} and
+ * {@code withRecoveryCodes} or {@code withoutRecoveryCodes} (SC040, since 00.87.00).</p>
  *
  * <p>Immutable and thread-safe as far as the stores are; the {@code with…} methods return a
  * configured copy.</p>

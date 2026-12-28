@@ -94,6 +94,15 @@ public enum FindingCode {
   /** ER50: several {@code TokenCredentialStore} registrations and none passed explicitly. */
   PROPAGATION_CREDENTIAL_STORE_AMBIGUOUS("propagation/credential-store-ambiguous",
       GateClass.UNSAFE),
+  /**
+   * SC042: the token credential store holds one credential for the whole process
+   * ({@code ProcessWideTokenCredentialStore}), so every user sends the last bound token. A
+   * secure default - the adapter's session- or thread-bound store - is replaced: ERROR in
+   * STRICT, where the store is not installed, WARNING in PRODUCTION and without
+   * {@code .mode(...)}, INFO in DEVELOPMENT.
+   */
+  PROPAGATION_STORE_PROCESS_WIDE("propagation/store-process-wide",
+      GateClass.SECURE_DEFAULT_OFF),
 
   // ---- JWT -----------------------------------------------------------------------------------
 

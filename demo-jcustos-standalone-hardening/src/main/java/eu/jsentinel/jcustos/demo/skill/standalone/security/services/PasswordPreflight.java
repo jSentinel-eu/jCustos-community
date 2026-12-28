@@ -82,7 +82,8 @@ import java.util.stream.Stream;
  * passwords of twelve and more characters (SL095, CWE-521). jCustos ships no
  * list: a deployment loads a real one with
  * {@link LocalBlocklistCompromisedPasswordChecker#fromFile(java.nio.file.Path)}
- * (UTF-8, one password per line, {@code #} comments, bounded size).
+ * (UTF-8, one password per line, {@code #} comments, bounded size, writable only by
+ * its owner - since 00.87.00 a list group or others can change is refused).
  * {@code PasswordChangeService} and {@code PasswordResetService} take the
  * same composite through {@code withCompromisedPasswordCheck(...)}.
  */

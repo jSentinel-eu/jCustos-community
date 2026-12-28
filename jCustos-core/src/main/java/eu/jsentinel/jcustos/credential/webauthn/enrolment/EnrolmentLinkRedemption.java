@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.audit.EnrolmentLinkRejected;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
+import eu.jsentinel.jcustos.authentication.assurance.StepUpService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -46,6 +47,7 @@ import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.token.single.RedeemRefusal;
 import eu.jsentinel.jcustos.credential.webauthn.EnrolmentLinkPurpose;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeService;
 import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountState;
@@ -96,19 +98,25 @@ import java.util.function.Function;
  * {@link #redeem} alike: a blocked attempt touches neither the store nor the audit trail.</p>
  *
  * <p><strong>Emergency links</strong> (purpose {@link EnrolmentLinkPurpose#EMERGENCY}, issued by
- * the host command of {@code jCustos-admin-cli}, S12): after the link is consumed every key of
- * the account is revoked through the {@link EmergencyKeyRevocation} of
+ * the host command of {@code jCustos-admin-cli}, S12): after the link is consumed the open
+ * recovery codes of the account are retired ({@link #withRecoveryCodes}), every key of the
+ * account is revoked through the {@link EmergencyKeyRevocation} of
  * {@link #withEmergencyRevocation}, the change listener ends the account's sessions and tokens,
- * and {@link EmergencyAccessRedeemed} is audited (level Alarm) beside
+ * the step-up assurances of all the account's sessions are removed ({@link #withStepUp}) - the
+ * same result as the administrative reset of RF01 (SC040, since 00.87.00) - and
+ * {@link EmergencyAccessRedeemed} is audited (level Alarm) beside
  * {@link EnrolmentLinkRedeemed}. Every refusal of an emergency link - an invalid, expired, used
  * or replaced link, a wrong or missing password, a throttled or refused account, an unavailable
  * store - is audited as {@link EmergencyAccessRejected} (level Alarm) as well, beside the
  * {@link EnrolmentLinkRejected} the refusal may carry. An emergency link is refused with
- * {@link EnrolmentRedemptionError.Unavailable} before it is consumed (fail closed) unless both a
- * revocation ({@link #withEmergencyRevocation}) and a change listener
- * ({@link #withChangeListener}) are configured, so that a redemption never leaves the old keys
- * or sessions in place. When the revocation or the listener fails after the link was consumed,
- * the redemption fails closed too and admits no registration.</p>
+ * {@link EnrolmentRedemptionError.Unavailable} before it is consumed (fail closed) unless a
+ * revocation ({@link #withEmergencyRevocation}), a change listener
+ * ({@link #withChangeListener}), the step-up service ({@link #withStepUp}) and a decision on
+ * recovery codes ({@link #withRecoveryCodes} or {@link #withoutRecoveryCodes}) are configured
+ * ({@link #redeemsEmergencyLinks()}), so that a redemption never leaves old keys, codes,
+ * sessions or key proofs in place. When retiring the codes, the revocation, the listener or
+ * removing the assurances fails after the link was consumed, the redemption fails closed too
+ * and admits no registration; the operator issues a new link.</p>
  *
  * <p>The precise reason of a refusal is only in the audit trail and the log; the client sees
  * {@link EnrolmentRedemptionError.Rejected}, {@link EnrolmentRedemptionError.PasswordRequired},
@@ -161,6 +169,18 @@ public final class EnrolmentLinkRedemption implements HasLogger {
   private final EmergencyKeyRevocation emergencyRevocation;
   /** Whether {@link #withChangeListener} replaced the default listener that does nothing. */
   private final boolean changeListenerConfigured;
+  /**
+   * Removes the step-up assurances of an emergency link's account (SC040); {@code null} when
+   * none is configured.
+   */
+  private final StepUpService stepUp;
+  /**
+   * Retires the recovery codes of an emergency link's account (SC040); {@code null} when none is
+   * configured or after {@link #withoutRecoveryCodes}.
+   */
+  private final RecoveryCodeService recoveryCodes;
+  /** Whether {@link #withRecoveryCodes} or {@link #withoutRecoveryCodes} was called (SC040). */
+  private final boolean recoveryCodesDecided;
 
   /**
    * A redemption with no change listener, the subject id as user name, the UTC system clock and
@@ -177,7 +197,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
                                  EnrolmentPasswordCheck passwords, String rpId) {
     this(links, paths, accountStates, passwords, rpId, Clock.systemUTC(),
         tenant -> JCustosServiceResolver.securityAuditService(), CredentialChangeListener.noop(),
-        (tenant, subject) -> subject.value(), null, null, null, false);
+        (tenant, subject) -> subject.value(), null, null, null, false, null, null, false);
   }
 
   private EnrolmentLinkRedemption(EnrolmentLinkStore links, SignInPathPolicies paths,
@@ -189,7 +209,9 @@ public final class EnrolmentLinkRedemption implements HasLogger {
                                   AbuseDetectionService abuseDetection,
                                   AbuseAttemptType abuseAttemptType,
                                   EmergencyKeyRevocation emergencyRevocation,
-                                  boolean changeListenerConfigured) {
+                                  boolean changeListenerConfigured, StepUpService stepUp,
+                                  RecoveryCodeService recoveryCodes,
+                                  boolean recoveryCodesDecided) {
     this.links = Objects.requireNonNull(links, "links must not be null");
     this.paths = Objects.requireNonNull(paths, "paths must not be null");
     this.accountStates = Objects.requireNonNull(accountStates, "accountStates must not be null");
@@ -209,6 +231,9 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     this.abuseAttemptType = abuseAttemptType;
     this.emergencyRevocation = emergencyRevocation;
     this.changeListenerConfigured = changeListenerConfigured;
+    this.stepUp = stepUp;
+    this.recoveryCodes = recoveryCodes;
+    this.recoveryCodesDecided = recoveryCodesDecided;
   }
 
   /**
@@ -218,7 +243,8 @@ public final class EnrolmentLinkRedemption implements HasLogger {
   public EnrolmentLinkRedemption withClock(Clock newClock) {
     return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, newClock,
         audit, changeListener, usernameResolver, abuseDetection, abuseAttemptType,
-        emergencyRevocation, changeListenerConfigured);
+        emergencyRevocation, changeListenerConfigured, stepUp, recoveryCodes,
+        recoveryCodesDecided);
   }
 
   /**
@@ -233,7 +259,8 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     Objects.requireNonNull(auditService, "auditService must not be null");
     return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
         tenant -> auditService, changeListener, usernameResolver, abuseDetection,
-        abuseAttemptType, emergencyRevocation, changeListenerConfigured);
+        abuseAttemptType, emergencyRevocation, changeListenerConfigured, stepUp, recoveryCodes,
+        recoveryCodesDecided);
   }
 
   /**
@@ -254,7 +281,8 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     Objects.requireNonNull(perTenant, "perTenant must not be null");
     return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
         perTenant, changeListener, usernameResolver, abuseDetection, abuseAttemptType,
-        emergencyRevocation, changeListenerConfigured);
+        emergencyRevocation, changeListenerConfigured, stepUp, recoveryCodes,
+        recoveryCodesDecided);
   }
 
   /**
@@ -267,7 +295,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
   public EnrolmentLinkRedemption withChangeListener(CredentialChangeListener listener) {
     return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
         audit, listener, usernameResolver, abuseDetection, abuseAttemptType, emergencyRevocation,
-        true);
+        true, stepUp, recoveryCodes, recoveryCodesDecided);
   }
 
   /**
@@ -290,7 +318,8 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       BiFunction<TenantId, SubjectId, String> resolver) {
     return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
         audit, changeListener, Objects.requireNonNull(resolver, "resolver must not be null"),
-        abuseDetection, abuseAttemptType, emergencyRevocation, changeListenerConfigured);
+        abuseDetection, abuseAttemptType, emergencyRevocation, changeListenerConfigured, stepUp, recoveryCodes,
+        recoveryCodesDecided);
   }
 
   /**
@@ -315,7 +344,8 @@ public final class EnrolmentLinkRedemption implements HasLogger {
         audit, changeListener, usernameResolver,
         Objects.requireNonNull(abuseDetection, "abuseDetection must not be null"),
         Objects.requireNonNull(attemptType, "attemptType must not be null"),
-        emergencyRevocation, changeListenerConfigured);
+        emergencyRevocation, changeListenerConfigured, stepUp, recoveryCodes,
+        recoveryCodesDecided);
   }
 
   /**
@@ -325,8 +355,12 @@ public final class EnrolmentLinkRedemption implements HasLogger {
    * {@link EmergencyAccessRedeemed} is audited. Emergency links are redeemed only when a change
    * listener is configured as well ({@link #withChangeListener}, usually a
    * {@code RevokingCredentialChangeListener}), because the redemption has to end the account's
-   * sessions and tokens (Architecture-WebAuthn 8.2); without revocation or listener an emergency
-   * link is refused as unavailable. Links of an administrative reset are not affected.
+   * sessions and tokens (Architecture-WebAuthn 8.2). Since 00.87.00 (SC040) the redemption also
+   * needs the step-up service ({@link #withStepUp}) and a decision on recovery codes
+   * ({@link #withRecoveryCodes} or {@link #withoutRecoveryCodes}), so that it ends with the
+   * same result as the administrative reset (RF01): no key, no open recovery code, no step-up
+   * assurance of the account. Without any of these an emergency link is refused as unavailable.
+   * Links of an administrative reset are not affected.
    *
    * @param revocation the revocation, usually {@link EmergencyKeyRevocation#over}; non-null
    * @return the configured copy
@@ -336,16 +370,70 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
         audit, changeListener, usernameResolver, abuseDetection, abuseAttemptType,
         Objects.requireNonNull(revocation, "revocation must not be null"),
-        changeListenerConfigured);
+        changeListenerConfigured, stepUp, recoveryCodes,
+        recoveryCodesDecided);
   }
 
   /**
-   * @return whether emergency links are redeemed: {@link #withEmergencyRevocation} and
-   *     {@link #withChangeListener} are both configured
+   * The step-up service whose assurances an emergency redemption removes (SC040,
+   * {@link StepUpService#removeAllFor}), as the last step after the keys are revoked and the
+   * change listener was told: no proof that a revoked key gave - in any session of the account,
+   * also one that survives the raised security version - still meets a step-up requirement or
+   * counts as the fresh proof of a registration. Required for emergency links.
+   *
+   * @param stepUpService the step-up service of the application; non-null
+   * @return the configured copy
+   * @since 00.87.00
+   */
+  public EnrolmentLinkRedemption withStepUp(StepUpService stepUpService) {
+    return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
+        audit, changeListener, usernameResolver, abuseDetection, abuseAttemptType,
+        emergencyRevocation, changeListenerConfigured,
+        Objects.requireNonNull(stepUpService, "stepUpService must not be null"), recoveryCodes,
+        recoveryCodesDecided);
+  }
+
+  /**
+   * The recovery codes an emergency redemption retires (SC040, Architecture-WebAuthn 5.8 step 2),
+   * before the keys are revoked: a failure in between never leaves an account without keys but
+   * with open codes. Either this or {@link #withoutRecoveryCodes} is required for emergency
+   * links; there is deliberately no default, as for {@code DefaultSecurityKeyAdministration}.
+   *
+   * @param codes the recovery-code service of the application; non-null
+   * @return the configured copy
+   * @since 00.87.00
+   */
+  public EnrolmentLinkRedemption withRecoveryCodes(RecoveryCodeService codes) {
+    return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
+        audit, changeListener, usernameResolver, abuseDetection, abuseAttemptType,
+        emergencyRevocation, changeListenerConfigured, stepUp,
+        Objects.requireNonNull(codes, "codes must not be null"), true);
+  }
+
+  /**
+   * States that the application issues no recovery codes, so an emergency redemption has none
+   * to retire (SC040) - the explicit counterpart of {@link #withRecoveryCodes}.
+   *
+   * @return the configured copy
+   * @since 00.87.00
+   */
+  public EnrolmentLinkRedemption withoutRecoveryCodes() {
+    return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
+        audit, changeListener, usernameResolver, abuseDetection, abuseAttemptType,
+        emergencyRevocation, changeListenerConfigured, stepUp, null, true);
+  }
+
+  /**
+   * @return whether emergency links are redeemed: {@link #withEmergencyRevocation},
+   *     {@link #withChangeListener}, {@link #withStepUp} and either {@link #withRecoveryCodes} or
+   *     {@link #withoutRecoveryCodes} are configured (the last two since 00.87.00, SC040). An
+   *     application that redeems emergency links checks this at start-up, so that a missing
+   *     piece does not surface first during an incident.
    * @since 00.86.00
    */
   public boolean redeemsEmergencyLinks() {
-    return emergencyRevocation != null && changeListenerConfigured;
+    return emergencyRevocation != null && changeListenerConfigured && stepUp != null
+        && recoveryCodesDecided;
   }
 
   /** @return the RP ID the links are redeemed for */
@@ -415,6 +503,11 @@ public final class EnrolmentLinkRedemption implements HasLogger {
 
   /**
    * Redeems a presented link; see the type description for the order of the checks.
+   *
+   * <p>The {@code ENROLMENT_LINK} proof of the redeeming session is only returned
+   * ({@link RedeemedEnrolment#proof()}); an emergency redemption removes the assurances of the
+   * account before it returns (SC040), so the adapter records that proof <em>after</em> this
+   * call - never before it, or the removal would take it away as well.</p>
    *
    * @param tenant        the tenant the link is presented in; non-null
    * @param presented     the link token as presented; not destroyed here; non-null
@@ -527,8 +620,20 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     }
     boolean emergency = consumed.reason() == EnrolmentLinkPurpose.EMERGENCY;
     int revokedKeys = 0;
+    int retiredCodes = 0;
+    int removedAssurances = 0;
     Instant at = clock.instant();
     if (emergency) {
+      // SC040, mirrored on RF01: codes before keys - a failure in between never leaves an
+      // account without keys but with open codes
+      Result<Integer, String> retired = retireEmergencyCodes(tenant, subject);
+      if (retired instanceof Result.Failure<Integer, String> notRetired) {
+        logger().warn("webauthn/enrolment-unavailable: the recovery codes of emergency link {} "
+            + "could not be retired: {}", consumed.lookupKey(), notRetired.error());
+        emergencyRejected(tenant, consumed, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
+        return Result.failure(new EnrolmentRedemptionError.Unavailable());
+      }
+      retiredCodes = retired.getOrThrow();
       Result<Integer, String> revoked = revokeEmergencyKeys(tenant, subject);
       if (revoked instanceof Result.Failure<Integer, String> notRevoked) {
         // the link is consumed, the old keys are still there: admit no registration
@@ -545,6 +650,16 @@ public final class EnrolmentLinkRedemption implements HasLogger {
         emergencyRejected(tenant, consumed, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
         return Result.failure(new EnrolmentRedemptionError.Unavailable());
       }
+      // the assurances last (SC040, as RF01): a key proof completed while a key still existed
+      // is removed here as well
+      Result<Integer, String> removed = removeEmergencyAssurances(tenant, subject);
+      if (removed instanceof Result.Failure<Integer, String> notRemoved) {
+        logger().warn("webauthn/enrolment-unavailable: the step-up assurances of emergency link "
+            + "{} could not be removed: {}", consumed.lookupKey(), notRemoved.error());
+        emergencyRejected(tenant, consumed, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
+        return Result.failure(new EnrolmentRedemptionError.Unavailable());
+      }
+      removedAssurances = removed.getOrThrow();
     }
     publish(tenant, new EnrolmentLinkRedeemed(at, subject.value(), consumed.reason(),
         consumed.lookupKey(), sessionId));
@@ -552,8 +667,9 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       publish(tenant, new EmergencyAccessRedeemed(at, subject.value(), consumed.lookupKey(),
           revokedKeys, sessionId, tenant.value()));
       logger().warn("emergency/access-redeemed: emergency link {} of subject '{}' redeemed, "
-          + "{} key(s) revoked", consumed.lookupKey(), LogFieldScrubber.scrub(subject.value()),
-          revokedKeys);
+              + "{} key(s) revoked, {} recovery code(s) retired, {} step-up assurance(s) removed",
+          consumed.lookupKey(), LogFieldScrubber.scrub(subject.value()), revokedKeys,
+          retiredCodes, removedAssurances);
     }
     logger().info("webauthn/enrolment-link-redeemed: link {} of subject '{}' ({})",
         consumed.lookupKey(), LogFieldScrubber.scrub(subject.value()), consumed.reason());
@@ -622,11 +738,44 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       return false;
     }
     logger().warn("webauthn/enrolment-unavailable: emergency link {} is refused because {} is "
-        + "not configured", record.lookupKey(), emergencyRevocation == null
-        ? "no EmergencyKeyRevocation (withEmergencyRevocation)"
-        : "no change listener (withChangeListener)");
+        + "not configured", record.lookupKey(), missingEmergencyPiece());
     emergencyRejected(tenant, record, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
     return true;
+  }
+
+  /** The first piece an emergency redemption lacks, for the log line of the refusal. */
+  private String missingEmergencyPiece() {
+    if (emergencyRevocation == null) {
+      return "no EmergencyKeyRevocation (withEmergencyRevocation)";
+    }
+    if (!changeListenerConfigured) {
+      return "no change listener (withChangeListener)";
+    }
+    if (stepUp == null) {
+      return "no step-up service (withStepUp)";
+    }
+    return "no decision on recovery codes (withRecoveryCodes or withoutRecoveryCodes)";
+  }
+
+  /** Retires the recovery codes of an emergency link's account; a throwing service is a failure. */
+  private Result<Integer, String> retireEmergencyCodes(TenantId tenant, SubjectId subject) {
+    if (recoveryCodes == null) {
+      return Result.success(0);
+    }
+    try {
+      return Result.success(recoveryCodes.retireAll(tenant, subject));
+    } catch (RuntimeException storeFailure) {
+      return Result.failure(storeFailure.getClass().getName());
+    }
+  }
+
+  /** Removes the step-up assurances of an emergency link's account; a throwing store is a failure. */
+  private Result<Integer, String> removeEmergencyAssurances(TenantId tenant, SubjectId subject) {
+    try {
+      return Result.success(stepUp.removeAllFor(tenant, subject));
+    } catch (RuntimeException storeFailure) {
+      return Result.failure(storeFailure.getClass().getName());
+    }
   }
 
   /**

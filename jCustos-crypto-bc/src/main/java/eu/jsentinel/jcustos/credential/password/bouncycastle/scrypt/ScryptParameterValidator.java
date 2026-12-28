@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.credential.password.policy.PasswordHashValidationExc
 
 import java.util.Base64;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Bounds the scrypt envelope parameters before any BouncyCastle KDF call.
@@ -52,6 +53,13 @@ import java.util.Map;
  */
 public final class ScryptParameterValidator implements PasswordHashParameterValidator {
 
+  /** SC043: the block size of every OWASP row. */
+  private static final int OWASP_R = 8;
+
+  /** SC043: the OWASP Password Storage Cheat Sheet rows with {@code r=8}, as {@code {N, p}}. */
+  private static final int[][] OWASP_ROWS = {
+      {131_072, 1}, {65_536, 2}, {32_768, 3}, {16_384, 5}, {8_192, 10}};
+
   @Override
   public String algorithm() {
     return ScryptParameterNames.ALGORITHM;
@@ -76,6 +84,46 @@ public final class ScryptParameterValidator implements PasswordHashParameterVali
       Map<String, String> minimum,
       Map<String, String> maximum) {
     check(parameters, minimum, maximum, true);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The baseline is the OWASP table, every row with {@code r=8}: {@code N=2^17, p=1},
+   * {@code N=2^16, p=2}, {@code N=2^15, p=3}, {@code N=2^14, p=5}, {@code N=2^13, p=10}. A set
+   * is reported when {@code r < 8} or when no row with {@code N' <= N} has {@code p' <= p}.</p>
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public Optional<String> baselineAdvisory(Map<String, String> parameters) {
+    Integer n = parseOrNull(parameters.get(ScryptParameterNames.N));
+    Integer r = parseOrNull(parameters.get(ScryptParameterNames.R));
+    Integer p = parseOrNull(parameters.get(ScryptParameterNames.P));
+    if (n == null || r == null || p == null) {
+      return Optional.empty();
+    }
+    if (r < OWASP_R) {
+      return Optional.of("scrypt r=" + r + " is below the OWASP baseline r=" + OWASP_R);
+    }
+    for (int[] row : OWASP_ROWS) {
+      if (n >= row[0] && p >= row[1]) {
+        return Optional.empty();
+      }
+    }
+    return Optional.of("scrypt N=" + n + ", p=" + p + " is below the OWASP baseline "
+        + "(N=2^17 with p=1, down to N=2^13 with p=10)");
+  }
+
+  private static Integer parseOrNull(String raw) {
+    if (raw == null) {
+      return null;
+    }
+    try {
+      return Integer.parseInt(raw);
+    } catch (NumberFormatException notAnInteger) {
+      return null;
+    }
   }
 
   private static void check(

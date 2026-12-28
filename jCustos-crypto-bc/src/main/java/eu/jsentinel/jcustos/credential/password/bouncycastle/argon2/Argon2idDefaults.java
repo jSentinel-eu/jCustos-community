@@ -53,7 +53,14 @@ public final class Argon2idDefaults {
   public static final int DEFAULT_HASH_LENGTH = 32;
   public static final int DEFAULT_SALT_LENGTH = 16;
 
-  public static final int MIN_ITERATIONS = 1;
+  // SC043 (00.87.00, CWE-916): MIN_ITERATIONS and MIN_MEMORY_KIB together form
+  // the OWASP Password Storage Cheat Sheet row m=19456 KiB (19 MiB), t=2, p=1.
+  // Until 00.87.00 the floor was t=1, so t=1 with 19 MiB - below every OWASP
+  // row - passed; the row t=1 needs m=47104 KiB. Single limits cannot express
+  // the trade-off table, so the floor is the 19 MiB row and the t=1 row is
+  // refused by the shipped minimum as well (SC043-D1); lower the minimum map
+  // deliberately to use it.
+  public static final int MIN_ITERATIONS = 2;
   public static final int MAX_ITERATIONS = 10;
   // R044: OWASP Password Storage Cheat Sheet minimum for Argon2id interactive
   // logins is m=19456 KiB (19 MiB) with t=2, p=1. The previous 8 MiB floor was

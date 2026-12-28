@@ -40,7 +40,15 @@ import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
  */
 public interface PropagationBootstrap {
 
-  /** Override the SPI-discovered adapter default store. */
+  /**
+   * Override the SPI-discovered adapter default store. A store marked
+   * {@link eu.jsentinel.jcustos.credential.propagation.ProcessWideTokenCredentialStore} - such
+   * as {@code InMemoryTokenCredentialStore}, one slot for the whole process - is reported as
+   * {@code propagation/store-process-wide} (ERROR in STRICT, where it is not installed; SC042).
+   *
+   * @param store the store; non-null
+   * @return this builder
+   */
   PropagationBootstrap credentialStore(TokenCredentialStore store);
 
   /** Register the strategy under the {@code default} alias. */

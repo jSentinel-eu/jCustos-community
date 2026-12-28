@@ -22,7 +22,9 @@ package eu.jsentinel.jcustos.credential.propagation;
  * <p>{@code PropagationDiagnosticContributor} (V00.74 Prompt 018)
  * surfaces a {@code propagation/store-not-thread-safe} INFO code when a
  * consumer-supplied store on a REST / Standalone bootstrap lacks this
- * marker.
+ * marker. Thread safety is no isolation between users: a store that keeps
+ * one slot for the whole process is marked {@link ProcessWideTokenCredentialStore}
+ * and reported as {@code propagation/store-process-wide} instead (SC042).
  *
  * @since 00.74.00
  */

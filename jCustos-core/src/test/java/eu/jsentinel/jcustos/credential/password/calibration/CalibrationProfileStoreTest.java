@@ -336,7 +336,7 @@ class CalibrationProfileStoreTest {
       assertTrue(checked.isFailure());
       String reason = checked.fold(ok -> "", why -> why);
       assertTrue(reason.contains("i=1"), reason);
-      assertTrue(reason.contains("210000"), reason);
+      assertTrue(reason.contains(Integer.toString(Pbkdf2Defaults.MIN_ITERATIONS)), reason);
 
       assertTrue(sampleProfile().requireWithin(
           Pbkdf2Defaults.minimumParameters(), Pbkdf2Defaults.maximumParameters()).isSuccess());
@@ -353,7 +353,7 @@ class CalibrationProfileStoreTest {
               .maximumParameters(Pbkdf2ParameterNames.ALGORITHM,
                   Pbkdf2Defaults.maximumParameters())
               .build());
-      assertTrue(refused.getMessage().contains("is below its own minimum 210000"),
+      assertTrue(refused.getMessage().contains("is below its own minimum " + Pbkdf2Defaults.MIN_ITERATIONS),
           refused.getMessage());
     }
   }

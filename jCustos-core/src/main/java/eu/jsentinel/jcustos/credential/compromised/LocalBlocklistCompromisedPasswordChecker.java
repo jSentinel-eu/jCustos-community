@@ -33,11 +33,11 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.nio.CharBuffer;
+import java.nio.channels.Channels;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collection;
@@ -148,6 +148,8 @@ public final class LocalBlocklistCompromisedPasswordChecker
   static final String ERROR_MALFORMED_LINE = "blocklist/malformed-line";
   /** Error code of a loaded list without entries (SL042). */
   static final String ERROR_EMPTY = "blocklist/empty";
+  /** SC044: error code of a list file the trust rules refuse; starts the exception message. */
+  static final String ERROR_FILE_REJECTED = BlocklistFiles.ERROR_FILE_REJECTED;
   /** Key of the INFO line that reports a loaded list (SL042). */
   static final String LOADED = "blocklist/loaded";
 
@@ -208,8 +210,26 @@ public final class LocalBlocklistCompromisedPasswordChecker
    * refuses the file. It must not be larger than {@link #MAX_FILE_BYTES}, hold
    * more than {@link #MAX_ENTRIES} entries or a line longer than
    * {@link #MAX_LINE_LENGTH} characters. The bounds are checked while the file
-   * is read, so a file that grows while it is loaded, or a device that never
-   * ends, is refused as well.</p>
+   * is read, so a file that grows while it is loaded is refused as well.</p>
+   *
+   * <p><strong>File trust (SC044, CWE-732, CWE-59, CWE-367, since 00.87.00).</strong>
+   * A list that anyone else can change empties or rewrites the check without a trace,
+   * so the file is opened under integrity rules; it is not secret, and group and
+   * others may read it. It must be a regular file - a FIFO, a device, a socket or a
+   * directory is refused before it is opened, so the start cannot hang on it -
+   * owned by the user the process runs as or by the superuser, and writable by
+   * neither group nor others ({@code 0644} and {@code 0600} pass, {@code 0664} and
+   * {@code 0666} do not). Its directory, and every directory that holds a symbolic
+   * link on the way to it, must be owned by the process user or the superuser and
+   * may be writable by group or others only with the sticky bit; a directory on a
+   * read-only mount, such as a Kubernetes ConfigMap volume, is exempt from that
+   * mode check. Symbolic links are resolved step by step (at most 40). A file with
+   * several names (hard links) is logged as {@code blocklist/file-has-several-names},
+   * not refused. On a filesystem without POSIX attributes owner and mode cannot be
+   * read; that is logged as {@code blocklist/file-trust-unchecked}, and the other
+   * rules still apply. Up to 00.86.00 the file was read through whatever path and
+   * link it was given. Whoever deliberately loads a file without these rules reads it
+   * in the application and passes the lines to {@link #fromLines(Stream)}.</p>
    *
    * @param file the list; non-null
    * @return a checker over the folded entries
@@ -219,9 +239,11 @@ public final class LocalBlocklistCompromisedPasswordChecker
    *                                  {@code blocklist/file-too-large},
    *                                  {@code blocklist/too-many-entries},
    *                                  {@code blocklist/line-too-long},
-   *                                  {@code blocklist/not-utf-8} or
-   *                                  {@code blocklist/empty} and never
-   *                                  contains a line of the list
+   *                                  {@code blocklist/not-utf-8},
+   *                                  {@code blocklist/empty} or - when the file
+   *                                  trust rules refuse it (since 00.87.00,
+   *                                  SC044) - {@code blocklist/file-rejected},
+   *                                  and never contains a line of the list
    * @since 00.84.00
    */
   @ExperimentalJCustosApi
@@ -245,12 +267,32 @@ public final class LocalBlocklistCompromisedPasswordChecker
   @ExperimentalJCustosApi
   public static LocalBlocklistCompromisedPasswordChecker fromFile(
       Path file, BlocklistLoadOptions options) throws IOException {
+    return fromFile(file, options, BlocklistFiles::openTrusted);
+  }
+
+  /** Opens a list file under the trust rules; the seam for tests that name the owner. */
+  @FunctionalInterface
+  interface TrustedOpener {
+    BlocklistFiles.TrustedFile open(Path file) throws IOException;
+  }
+
+  /**
+   * {@link #fromFile(Path, BlocklistLoadOptions)} through {@code opener} (SC044): the file is
+   * checked and opened by {@link BlocklistFiles}, the size bound runs on the checked size and,
+   * while reading, on the bytes read.
+   */
+  static LocalBlocklistCompromisedPasswordChecker fromFile(
+      Path file, BlocklistLoadOptions options, TrustedOpener opener) throws IOException {
     Objects.requireNonNull(file, "file");
     Objects.requireNonNull(options, "options");
-    if (Files.size(file) > MAX_FILE_BYTES) {
+    Objects.requireNonNull(opener, "opener");
+    BlocklistFiles.TrustedFile trusted = opener.open(file);
+    if (trusted.size() > MAX_FILE_BYTES) {
+      trusted.channel().close();
       throw fileTooLarge();
     }
-    return fromStream(Files.newInputStream(file), options);
+    trusted.warnings().forEach(warning -> HasLogger.staticLogger().warn("{}", warning));
+    return fromStream(Channels.newInputStream(trusted.channel()), options);
   }
 
   /** {@link #fromStream(InputStream, BlocklistLoadOptions)} with the default options. */

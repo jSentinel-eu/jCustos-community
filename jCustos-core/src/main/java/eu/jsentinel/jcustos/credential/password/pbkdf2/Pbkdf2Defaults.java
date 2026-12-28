@@ -50,11 +50,14 @@ public final class Pbkdf2Defaults {
   public static final int DEFAULT_KEY_LENGTH = 32;
 
   /**
-   * Minimum iteration count of the reference policy. New hashes never fall
-   * below it; a stored hash below it still verifies, down to
-   * {@link #ABSOLUTE_MIN_ITERATIONS}, and is reported for a rehash (SB24).
+   * Minimum iteration count of the reference policy: 600 000, the OWASP
+   * Password Storage Cheat Sheet value for PBKDF2-HMAC-SHA256, equal to
+   * {@link #DEFAULT_ITERATIONS}. New hashes never fall below it; a stored hash
+   * below it still verifies, down to {@link #ABSOLUTE_MIN_ITERATIONS}, and is
+   * reported for a rehash (SB24). Until 00.87.00 it was 210 000, the OWASP value
+   * for HMAC-SHA512 (SC043, CWE-916).
    */
-  public static final int MIN_ITERATIONS = 210_000;
+  public static final int MIN_ITERATIONS = 600_000;
 
   /**
    * Absolute floor of the iteration count for a stored hash, whatever the
