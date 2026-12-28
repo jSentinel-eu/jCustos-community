@@ -1659,8 +1659,18 @@ deploy.
 |---|---|
 | `SecuredAnnotationProcessor` (`jCustos-processor`), CWE-862, CWE-697 | Before the wrapper source is created, the methods actually generated are compared with every public, overridable method of the type closure (erased signatures). An overload the base processor drops - its duplicate detection compares printed parameter types, so `<T extends Number> T pick(T)` and `<T extends CharSequence> T pick(T)` look alike - is `processing/method-not-wrapped`, and no `<Type>Secured` is written at all; since SC021 the error came after the wrapper had been written. Covers a colliding overload in a superclass and an unannotated overload, which deny-by-default cannot reach when it is not overridden. |
 | Javadoc of `notWrappedBecause` | No longer claims to mirror the whole base filter: the duplicate detection is not mirrored, the coverage check compares the generated methods. |
-| Not changed (SL125-D1, option b) | The wrapper index keeps method names; a signature-based index is planned with the DX reader of SC021-D1. The root cause lies in proxybuilder 00.11.01 (`MethodIdentifier`); the `proxyBuilderVersion` of `@GeneratedByProxyBuilder` is set by the base processor and stays `00.11.00` there, the index already carries the real version. |
+| Not changed (SL125-D1, option b) | The wrapper index keeps method names; a signature-based index is planned with the DX reader of SC021-D1. The root cause lies in proxybuilder 00.11.01 (`MethodIdentifier`); the `proxyBuilderVersion` of `@GeneratedByProxyBuilder`, set by the base processor, was `00.11.00` up to SL122 and now names the real version, as the index already did (see SL122 below). |
 | Tests | `SecuredLateMemberProcessorTest`: the sibling overloads fail with one `processing/method-not-wrapped` and leave no `PickerSecured.java`; an overload in a superclass and an unannotated overload fail alike; overloads with distinct parameter types (`pick(Integer)`, `pick(String)`) compile, both are overridden by the wrapper and both refuse an anonymous caller with `AccessDeniedException`. |
+
+### Generated wrappers are reproducible: no time stamp, the real proxybuilder version (SL122, decision SL122-D1)
+
+| Area | Change |
+|---|---|
+| `SecuredAnnotationProcessor` (`jCustos-processor`), CWE-1104, behaviour change | The run-time retained `@GeneratedByProxyBuilder` marker the proxybuilder base processor puts on every wrapper is rewritten before the wrapper is written: `date` is left out (the element's default `""`), and `proxyBuilderVersion` names the version of the base processor read from the Maven metadata of its jar - the value the wrapper index already carried - instead of the literal `00.11.00` of `proxybuilder-annotations` 00.11.01. `processor`, `sourceClass` and `comments` are unchanged. Up to 00.86.00 every compilation wrote its wall-clock time into each wrapper class file, so no two builds of a jar with `@Secured` classes were alike and a rebuild could not confirm the classes that carry the checks. No processor option for a date (SL122-D1). |
+| `scripts/gate.sh` | The optional stage `reproducibility` compares `demo-standalone`, a module whose jar carries generated wrappers, next to the libraries, so a time stamp returning to the wrappers fails the stage. |
+| Documentation | Class Javadoc of `SecuredAnnotationProcessor`; `docs/security/release-verification.md` ("Rebuilding a release"). |
+| Not in this release | The root cause lies in `com.svenruppert:proxybuilder` (`BasicAnnotationProcessor.createAnnotationSpecGenerated`, `ProxyBuilderVersion.VERSION`); the fix there is a separate upstream change, after which the rewrite stays as a safeguard. |
+| Tests | `SecuredWrapperReproducibilityTest` (2, real `javac`): a fixture compiled twice into two output directories more than a second apart gives byte-identical wrapper sources and class files (SHA-256); the marker of the loaded wrapper has an empty `date()` and the `proxyBuilderVersion` of the POM. Both fail without the rewrite. |
 
 ### `.storeBacked(null)` is reported as `sessions/missing-store` (SL126, decision SL126-D1)
 
@@ -2388,11 +2398,17 @@ maintainer's confirmation:
 | SL096-D1 (`4e99b4f9`) | How strictly does `AppStoragePaths` check where the store lives? | (a) A relative base is refused in `PRODUCTION` and `STRICT` and warned about otherwise; a base inside a git work tree is warned about in every mode (recommended, proposed) |
 | SL113-D1 (`2b68d74d`) | How do the REST and standalone directories and `demo-rest` learn the acting administrator? | (a) An explicit `actorId` parameter, as in SL114; the signatures without it remain deprecated for the system path |
 | SL113-D2 (`8f4e54de`) | Which identifier names the account in the four account events? | (a) The contract of `jCustos-core`: the user name in `UserCreated` / `UserDeleted`, the subject id in `RoleAssigned` / `RoleRevoked`, documented in the interface |
+| SL122-D1 (`646eeee7`) | Does the processor take a date for the `@GeneratedByProxyBuilder` marker through an option, or does the field stay empty? | (a) Empty, no option; an option can be added later without a break |
 
 ## Upgrading
 
 Raise the jCustos modules to 00.87.00 and resolve from `repo.jsentinel.eu/releases` first. Before
 deploying, check:
+
+- **The marker of generated wrappers (SL122), behaviour change.** Code that reads
+  `GeneratedByProxyBuilder.date()` from a wrapper at run time now gets `""`;
+  `proxyBuilderVersion()` returns the proxybuilder version actually used (`00.11.01`) instead of
+  `00.11.00`. Rebuild once: wrappers of the same source are then byte-identical between builds.
 
 - **The store contracts restart the store (SL199), breaking for store implementors.** A binding
   of `LoginAttemptStoreContract`, `RateLimitStoreContract`, `RefreshTokenStoreContract`,

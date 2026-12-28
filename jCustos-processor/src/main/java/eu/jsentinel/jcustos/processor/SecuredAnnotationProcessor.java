@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.processor;
 
+import com.squareup.javapoet.AnnotationSpec;
 import com.squareup.javapoet.ArrayTypeName;
 import com.squareup.javapoet.ClassName;
 import com.squareup.javapoet.CodeBlock;
@@ -76,6 +77,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -273,6 +275,18 @@ import java.util.stream.Stream;
  * module; consumers of {@code jCustos-processor} pull that module as
  * a regular compile dependency so the markers resolve in their own
  * compile classpath.
+ *
+ * <p><strong>SL122 (CWE-1104).</strong> The {@code @GeneratedByProxyBuilder} marker is
+ * run-time retained and lands in every wrapper class file. The proxybuilder base processor
+ * fills its {@code date} with the wall-clock time of the compilation and its
+ * {@code proxyBuilderVersion} with a literal of the annotations artefact that went stale
+ * ({@code 00.11.00} in 00.11.01), so no two builds of a {@code @Secured} class produced the
+ * same wrapper, and a rebuild could not confirm the very classes that enforce the checks.
+ * Since 00.87.00 the marker is rewritten before the wrapper is written: it carries no time
+ * stamp ({@code date()} is {@code ""}, the default of the element), and
+ * {@code proxyBuilderVersion} is the version of the base processor read from the Maven
+ * metadata of its jar - the value the wrapper index names. The wrapper source and class
+ * file depend on the source class and the processor path only.
  */
 public final class SecuredAnnotationProcessor
     extends BasicStaticProxyAnnotationProcessor<Secured> {
@@ -313,6 +327,11 @@ public final class SecuredAnnotationProcessor
       "com.svenruppert.proxybuilder.annotations.GeneratedByProxyBuilder";
   private static final String GENERATED_MARKER_PROCESSOR = "processor";
   private static final String GENERATED_MARKER_SOURCE_CLASS = "sourceClass";
+  // SL122 (CWE-1104): the members of the marker that the base processor fills from the clock
+  // and from a stale literal; both are rewritten before the wrapper is written.
+  private static final ClassName GENERATED_MARKER_TYPE = ClassName.bestGuess(GENERATED_MARKER);
+  private static final String GENERATED_MARKER_DATE = "date";
+  private static final String GENERATED_MARKER_VERSION = "proxyBuilderVersion";
   private static final String GUARD_FIELD_PREFIX = "JCUSTOS_GUARD_METHOD_";
   private static final String GUARD_RESOLVER = "jcustosGuardMethod";
 
@@ -543,6 +562,7 @@ public final class SecuredAnnotationProcessor
    */
   @Override
   protected Optional<TypeSpec> writeDefinedClass(String pkgName, TypeSpec.Builder typeSpecBuilder) {
+    normalizeGeneratedMarker(typeSpecBuilder);
     TypeSpec typeSpec = typeSpecBuilder.build();
     JavaFile.Builder javaFileBuilder = JavaFile.builder(pkgName, typeSpec)
         .skipJavaLangImports(true);
@@ -582,6 +602,42 @@ public final class SecuredAnnotationProcessor
           Set.copyOf(currentWrappedSignatures), memberKeys(source)));
     }
     return Optional.of(typeSpec);
+  }
+
+  /**
+   * SL122 (CWE-1104): rewrites the {@code @GeneratedByProxyBuilder} marker the base processor
+   * put on the wrapper - without the {@code date} of the compilation, and with the
+   * proxybuilder version of the processor path instead of the stale literal of the
+   * annotations artefact. The other members keep their values and their order.
+   */
+  private static void normalizeGeneratedMarker(TypeSpec.Builder typeSpecBuilder) {
+    ListIterator<AnnotationSpec> annotations = typeSpecBuilder.annotations.listIterator();
+    while (annotations.hasNext()) {
+      AnnotationSpec marker = annotations.next();
+      if (!GENERATED_MARKER_TYPE.equals(marker.type)) {
+        continue;
+      }
+      AnnotationSpec.Builder normalized = AnnotationSpec.builder(GENERATED_MARKER_TYPE);
+      boolean versionWritten = false;
+      for (Map.Entry<String, List<CodeBlock>> member : marker.members.entrySet()) {
+        String name = member.getKey();
+        if (GENERATED_MARKER_DATE.equals(name)) {
+          continue;
+        }
+        if (GENERATED_MARKER_VERSION.equals(name)) {
+          normalized.addMember(name, "$S", INDEX_PROXYBUILDER_VERSION);
+          versionWritten = true;
+          continue;
+        }
+        for (CodeBlock value : member.getValue()) {
+          normalized.addMember(name, value);
+        }
+      }
+      if (!versionWritten) {
+        normalized.addMember(GENERATED_MARKER_VERSION, "$S", INDEX_PROXYBUILDER_VERSION);
+      }
+      annotations.set(normalized.build());
+    }
   }
 
   /**

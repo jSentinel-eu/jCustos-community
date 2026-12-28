@@ -99,7 +99,8 @@
 #   advisories       every third-party component of those SBOMs against OSV
 #   licence-headers  informative: Java sources without the EUPL header
 #   reproducibility  optional, slow: two builds in two directories give the
-#                    same jars
+#                    same jars - the libraries and demo-standalone, the module
+#                    whose jar carries wrappers generated from @Secured (SL122)
 #
 # Usage:
 #   scripts/gate.sh [--offline] [--with-reproducibility]
@@ -560,6 +561,7 @@ if [ "$REPRODUCIBILITY" != true ]; then
   record reproducibility SKIPPED "not requested (--with-reproducibility)"
 else
   REPRO="$GATE_DIR/reproducibility"
+  REPRODUCIBLE_WRAPPER_MODULE=demo-standalone
   rm -rf "$REPRO"
   status=0
   for copy in first second; do
@@ -574,7 +576,9 @@ for name in sys.stdin.buffer.read().split(b"\0"):
         os.makedirs(os.path.dirname(destination), exist_ok=True)
         shutil.copy2(name, destination)
 ' "$REPRO/$copy"
-    REBUILD=(./mvnw -B -DskipTests -pl "$(jc_demo_exclusions)")
+    # SL122: the libraries contain no generated @Secured wrapper, so one demo that does stays
+    # in the comparison - a time stamp returning to the wrappers would go unnoticed otherwise.
+    REBUILD=(./mvnw -B -DskipTests -pl "$(jc_reactor demos | grep -vxF "$REPRODUCIBLE_WRAPPER_MODULE" | sed 's/^/!/' | paste -sd, -)")
     if [ "$OFFLINE" = true ]; then
       REBUILD+=(-o)
     else

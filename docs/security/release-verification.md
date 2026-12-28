@@ -232,6 +232,14 @@ different class files. The Maven version is fixed by the wrapper, whose
 download is pinned by `distributionSha256Sum` in
 `.mvn/wrapper/maven-wrapper.properties`.
 
+The same holds for your own jars that carry wrappers generated from
+`@Secured`. Up to 00.86.00 the `@GeneratedByProxyBuilder` marker of every
+wrapper carried the time of the compilation and a stale proxybuilder version,
+so no two builds of such a jar were alike. From 00.87.00 on the marker carries
+no time stamp and names the proxybuilder version of the processor path
+(SL122), and `scripts/gate.sh --with-reproducibility` compares `demo-standalone`,
+a module with generated wrappers, next to the libraries.
+
 Release tags from 00.84.00 on are signed with the release key. Tags up to
 `v00.83.00` are annotated, most of them unsigned.
 
