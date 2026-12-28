@@ -29,6 +29,7 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * RFC 6749 §4.4 Client Credentials strategy. Ignores the inbound
@@ -39,6 +40,12 @@ import java.util.Optional;
  * authenticates with {@code client_secret_post}, with an id only as a public
  * client; since 00.84.00 the request goes through the shared
  * {@link OAuth2FormPost} of {@code jCustos-core} (JS-SEC-098).
+ *
+ * <p>Since 00.87.00 (SC077, CWE-20, CWE-522) a {@code token_type} other than {@code Bearer} in
+ * the response - a {@code DPoP} or {@code N_A} token, or a value that is no JSON string such as
+ * {@code null} - ends in a {@link JCustosPropagationException} with a fixed message before
+ * anything is cached; a response without {@code token_type} is accepted, and a WARN line
+ * {@code propagation/token-type-unconfirmed} is logged once per strategy.
  *
  * <p>Since 00.87.00 the client authentication is passed as a {@link ClientAuthentication}, so
  * the secret is a {@link SecretValue} from the start (ER54, CWE-316); the constructors that
@@ -62,6 +69,8 @@ public final class ClientCredentialsStrategy implements OutboundTokenStrategy, H
   private final HttpClient http;
   private final TokenExchangeCache cache;
   private final String name;
+  /** SC077: whether the missing type field of a response has been logged. */
+  private final AtomicBoolean typeWarningLogged = new AtomicBoolean();
 
   /**
    * A strategy with the default HTTP client (connect timeout, no redirects) and an in-memory
@@ -154,6 +163,11 @@ public final class ClientCredentialsStrategy implements OutboundTokenStrategy, H
     this.name = (name == null || name.isEmpty()) ? NAME : name;
   }
 
+  /** SC077: whether this strategy has logged a response without a type field; for tests. */
+  boolean typeUnconfirmedLogged() {
+    return typeWarningLogged.get();
+  }
+
   @Override
   public String name() {
     return name;
@@ -183,7 +197,10 @@ public final class ClientCredentialsStrategy implements OutboundTokenStrategy, H
       throw new JCustosPropagationException(response.status(),
           "Token endpoint returned HTTP " + response.status());
     }
-    BoundedTokenHttp.MintedToken minted = BoundedTokenHttp.mintedToken(response);
+    // SC077: only a Bearer token is cached and sent; client credentials know no issued_token_type
+    BoundedTokenHttp.MintedToken minted = BoundedTokenHttp.mintedToken(response,
+        BoundedTokenHttp.IssuedTypeRule.NOT_APPLICABLE);
+    BoundedTokenHttp.warnOnceIfTypeUnconfirmed(minted, typeWarningLogged, logger(), tokenEndpoint);
     cache.put(key, new TokenExchangeCache.CachedEntry(
         minted.accessToken(), Instant.now().plusSeconds(minted.expiresInSeconds())));
     return Optional.of(new HeaderValue(AUTHORIZATION, "Bearer " + minted.accessToken()));

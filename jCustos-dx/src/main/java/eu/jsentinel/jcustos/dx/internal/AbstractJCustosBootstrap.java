@@ -875,16 +875,30 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
             // F4 (V00.76.10): optional typ-header check via .jwt(j -> j.tokenType(...)).
             java.util.Optional.ofNullable(jwt.tokenType()));
 
-    java.util.Optional<eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory> factory =
-        java.util.ServiceLoader.load(eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory.class)
-            .findFirst();
-    if (factory.isEmpty()) {
+    // SC076 (CWE-427): the factory builds the trust anchor for inbound tokens, so it is never
+    // chosen by class-path order - every visible factory is collected (one per class name) and
+    // more than one is an ERROR, with no validator installed.
+    java.util.Map<String,
+        java.util.ServiceLoader.Provider<eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory>>
+        factories = new java.util.LinkedHashMap<>();
+    java.util.ServiceLoader.load(eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory.class).stream()
+        .forEach(provider -> factories.putIfAbsent(provider.type().getName(), provider));
+    if (factories.isEmpty()) {
       report(warnings, FindingCode.JWT_FACTORY_MISSING,
           "No JwtValidatorFactory on the classpath (the jCustos-jwt module).",
           "Add the jCustos-jwt dependency, or pass a pre-built .validator(...).");
       return;
     }
-    eu.jsentinel.jcustos.jwt.api.JwtValidator validator = factory.get().create(
+    if (factories.size() > 1) {
+      report(warnings, FindingCode.JWT_FACTORY_AMBIGUOUS,
+          factories.size() + " JwtValidatorFactory implementations are on the classpath ("
+              + String.join(", ", factories.keySet()) + "); no validator is installed.",
+          "Register exactly one implementation to avoid classpath-order dependent security "
+              + "behavior, or pass a pre-built .validator(...).");
+      return;
+    }
+    eu.jsentinel.jcustos.jwt.api.JwtValidator validator = factories.values().iterator().next()
+        .get().create(
         new eu.jsentinel.jcustos.jwt.api.JwtValidatorSpec(jwt.jwksUri(), allowList, expectations));
     JCustosServiceResolver.setJwtValidator(validator);
     services.add(new RegisteredJCustosService(

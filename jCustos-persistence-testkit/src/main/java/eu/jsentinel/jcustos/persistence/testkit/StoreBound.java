@@ -24,7 +24,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 /**
  * The capacity hooks of the contract suites (SB89, CWE-307, CWE-613, CWE-770):
  * {@code newBoundedStore(int)} of {@link LoginAttemptStoreContract},
- * {@link SessionStoreContract} and {@link RateLimitStoreContract}.
+ * {@link SessionStoreContract} and {@link RateLimitStoreContract}, and
+ * {@code newBoundedRegistry(int, int)} of {@link SessionRegistryContract} (SC074, since 00.87.00).
  *
  * <p>A binding has to say whether its store is bounded. Until 00.84.x the hook
  * of {@code RateLimitStoreContract} returned an empty {@code Optional} by
@@ -55,6 +56,15 @@ final class StoreBound {
       + " an unlocked counter, not refuse it - only a store full of entries it must not evict may"
       + " refuse";
 
+  /**
+   * SC074: the failure of a capacity test of {@link SessionRegistryContract} whose binding kept
+   * the default of its hook.
+   */
+  static final String UNDECLARED_REGISTRY = "SB89: the binding does not say whether the session"
+      + " registry under test is bounded - override newBoundedRegistry(int, int): return a"
+      + " registry of the kind under test that holds at most the given number of sessions in all"
+      + " and per subject, or Optional.empty() for a registry without a bound";
+
   private StoreBound() {
   }
 
@@ -67,6 +77,16 @@ final class StoreBound {
    */
   static <S> Optional<S> undeclared() {
     return fail(UNDECLARED);
+  }
+
+  /**
+   * SC074: the default body of {@code SessionRegistryContract#newBoundedRegistry(int, int)}.
+   *
+   * @param <S> the registry type
+   * @return never returns
+   */
+  static <S> Optional<S> undeclaredRegistry() {
+    return fail(UNDECLARED_REGISTRY);
   }
 
   /**

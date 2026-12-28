@@ -30,6 +30,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * RFC 8693 OAuth 2.0 Token Exchange strategy. Exchanges the inbound
@@ -44,6 +45,16 @@ import java.util.Optional;
  *
  * <p>Hard-fails on 4xx / 5xx via {@link JCustosPropagationException}
  * — there is no silent fallback to the no-header path.
+ *
+ * <p>Since 00.87.00 (SC077, CWE-20, CWE-522) the request asks for an access token
+ * ({@code requested_token_type}), and the response is checked before it is cached: a
+ * {@code token_type} other than {@code Bearer} or an {@code issued_token_type} other than an
+ * access token or a JWT - a refresh token, an ID token, an {@code N_A} or a {@code DPoP} token -
+ * ends in a {@link JCustosPropagationException} with a fixed message, and nothing is cached. So
+ * does a type field that is present but no JSON string ({@code null}, an array), and an issued
+ * JWT without a {@code token_type} of {@code Bearer}. A response that leaves a field out is
+ * accepted, and a WARN line {@code propagation/token-type-unconfirmed} is logged once per
+ * strategy.
  *
  * <p>Since 00.87.00 (SL193, CWE-613) the expiry of the subject token is honoured: an inbound
  * credential whose {@link TokenCredential#expiresAt()} is known and has passed is not exchanged
@@ -83,6 +94,8 @@ public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLo
   private final HttpClient http;
   private final TokenExchangeCache cache;
   private final Clock clock;
+  /** SC077: whether the missing type field of a response has been logged. */
+  private final AtomicBoolean typeWarningLogged = new AtomicBoolean();
 
   /**
    * Convenience: the default HTTP client (connect timeout, no redirects) and an
@@ -181,6 +194,11 @@ public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLo
     this.clock = Objects.requireNonNull(clock, "clock");
   }
 
+  /** SC077: whether this strategy has logged a response without a type field; for tests. */
+  boolean typeUnconfirmedLogged() {
+    return typeWarningLogged.get();
+  }
+
   @Override
   public String name() {
     return NAME;
@@ -224,7 +242,10 @@ public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLo
       throw new JCustosPropagationException(response.status(),
           "Token endpoint returned HTTP " + response.status());
     }
-    BoundedTokenHttp.MintedToken minted = BoundedTokenHttp.mintedToken(response);
+    // SC077: only a Bearer access token (or JWT) is cached and sent
+    BoundedTokenHttp.MintedToken minted = BoundedTokenHttp.mintedToken(response,
+        BoundedTokenHttp.IssuedTypeRule.ACCESS_TOKEN);
+    BoundedTokenHttp.warnOnceIfTypeUnconfirmed(minted, typeWarningLogged, logger(), tokenEndpoint);
     // SL193: the entry never outlives the subject token; the strategy's clock is the time base.
     Instant entryExpiry = clock.instant().plusSeconds(minted.expiresInSeconds());
     if (subjectExpiry.isPresent() && subjectExpiry.get().isBefore(entryExpiry)) {
@@ -247,7 +268,9 @@ public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLo
     Map<String, String> form = new LinkedHashMap<>();
     form.put("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange");
     form.put("subject_token", subject);
-    form.put("subject_token_type", "urn:ietf:params:oauth:token-type:access_token");
+    form.put("subject_token_type", BoundedTokenHttp.ACCESS_TOKEN_TYPE);
+    // SC077 (RFC 8693 §2.1): without it the server may issue any type it sees fit
+    form.put("requested_token_type", BoundedTokenHttp.ACCESS_TOKEN_TYPE);
     if (!audience.isEmpty()) form.put("audience", audience);
     return form;
   }

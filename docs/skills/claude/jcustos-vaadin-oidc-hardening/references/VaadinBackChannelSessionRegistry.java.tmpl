@@ -1,15 +1,17 @@
 package {{BASE_PACKAGE}}.security.oidc;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.identity.oidc.InMemorySessionRegistry;
+import eu.jsentinel.jcustos.oidc.api.SessionRegistration;
 import eu.jsentinel.jcustos.oidc.api.SessionRegistry;
+import eu.jsentinel.jcustos.oidc.api.SessionRegistryRefusal;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import eu.jsentinel.jcustos.util.CapacityBound;
 import com.vaadin.flow.server.WrappedSession;
 
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -49,11 +51,17 @@ import java.util.Set;
  * {@code VaadinSessionRegistryCleanup} over {@link #instance()} as a session-destroy listener,
  * which calls {@link #unregister(String)} (SL093, CWE-401, CWE-770, since 00.87.00). Both
  * indexes - the live sessions and the bounded {@code InMemorySessionRegistry} - are kept under
- * one lock and share one bound ({@link CapacityBound#DEFAULT_MAX_ENTRIES} sessions): at the
- * bound the session registered first is dropped from both, so no live session is held that the
- * key index has already forgotten. Dropping only lets go of the reference; it ends no session
- * and makes none valid again. Until 00.87.00 the live sessions sat in an unbounded map that no
- * template cleaned, although this skill promised a cleanup on session destroy.
+ * one lock and hold the same entries. Until 00.87.00 the live sessions sat in an unbounded map
+ * that no template cleaned, although this skill promised a cleanup on session destroy.
+ *
+ * <p>Capacity (SC074, CWE-613, since 00.87.00): the key index registers through
+ * {@link InMemorySessionRegistry#tryRegister}, which never forgets another subject's session.
+ * When a subject reaches its own bound, its oldest session is displaced: this registry ends it
+ * (a logout at the IdP could no longer reach it). When the registry is full
+ * ({@link CapacityBound#DEFAULT_MAX_ENTRIES} sessions), the new session is refused: this registry
+ * invalidates it and {@link #register(String, String, Optional, WrappedSession)} reports the
+ * refusal, so the login does not complete (fail-closed). Until 00.87.00 the session registered
+ * first was dropped, whatever its subject, and stayed valid but unreachable for a logout.
  */
 public final class VaadinBackChannelSessionRegistry implements SessionRegistry, HasLogger {
 
@@ -65,15 +73,13 @@ public final class VaadinBackChannelSessionRegistry implements SessionRegistry, 
   /** Reference of the session id -> the live session ({@code null} if registered by id only), oldest first. */
   private final LinkedHashMap<String, WrappedSession> sessions = new LinkedHashMap<>();
   private final InMemorySessionRegistry keys;
-  private final int maxSessions;
 
   /**
    * @param maxSessions the bound of both indexes; the application uses
    *                    {@link CapacityBound#DEFAULT_MAX_ENTRIES} through {@link #instance()}
    */
   VaadinBackChannelSessionRegistry(int maxSessions) {
-    this.maxSessions = CapacityBound.requirePositiveCapacity(maxSessions);
-    this.keys = new InMemorySessionRegistry(this.maxSessions);
+    this.keys = new InMemorySessionRegistry(CapacityBound.requirePositiveCapacity(maxSessions));
   }
 
   public static VaadinBackChannelSessionRegistry instance() {
@@ -83,9 +89,13 @@ public final class VaadinBackChannelSessionRegistry implements SessionRegistry, 
   /**
    * Login hook, called from {@code OidcCallbackView.onSessionRotated(...)}: binds the live Vaadin
    * session under its current id so a later back-channel logout can end it.
+   *
+   * @return the registration; a failure means the registry is full and {@code session} has been
+   *         invalidated - the login does not complete (SC074)
    */
-  public static void register(String issuer, String subject, Optional<String> sid, WrappedSession session) {
-    INSTANCE.track(issuer, subject, sid, session);
+  public static Result<SessionRegistration, SessionRegistryRefusal> register(
+      String issuer, String subject, Optional<String> sid, WrappedSession session) {
+    return INSTANCE.track(issuer, subject, sid, session);
   }
 
   /** Session-destroy hook: drop the reference to a session that ended on its own. */
@@ -94,31 +104,56 @@ public final class VaadinBackChannelSessionRegistry implements SessionRegistry, 
   }
 
   /** Registers the live session under the reference of its current id, within the bound. */
-  void track(String issuer, String subject, Optional<String> sid, WrappedSession session) {
-    add(issuer, subject, sid, SessionRef.of(session.getId()), session);
+  Result<SessionRegistration, SessionRegistryRefusal> track(String issuer, String subject,
+                                                            Optional<String> sid,
+                                                            WrappedSession session) {
+    return add(issuer, subject, sid, SessionRef.of(session.getId()), session);
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * @throws IllegalStateException with {@link SessionRegistryRefusal#CAPACITY_EXCEEDED} when the
+   *                               registry is full (SC074)
+   */
   @Override
   public void register(String issuer, String subject, Optional<String> sid, String sessionId) {
-    add(issuer, subject, sid, SessionRef.of(sessionId), null);
+    SessionRegistryRefusal refusal = add(issuer, subject, sid, SessionRef.of(sessionId), null)
+        .fold(ok -> null, why -> why);
+    if (refusal != null) {
+      throw new IllegalStateException(refusal.errorCode() + ": " + refusal.message());
+    }
   }
 
-  private void add(String issuer, String subject, Optional<String> sid, String key,
-                   WrappedSession session) {
+  private Result<SessionRegistration, SessionRegistryRefusal> add(
+      String issuer, String subject, Optional<String> sid, String key, WrappedSession session) {
     Objects.requireNonNull(issuer, "issuer");
     Objects.requireNonNull(subject, "subject");
     Objects.requireNonNull(sid, "sid");
+    Result<SessionRegistration, SessionRegistryRefusal> outcome;
+    WrappedSession displacedSession = null;
+    String displacedKey = null;
     synchronized (lock) {
-      if (!sessions.containsKey(key) && sessions.size() >= maxSessions) {
-        Iterator<String> oldest = sessions.keySet().iterator();
-        String dropped = oldest.next();
-        oldest.remove();
-        keys.unregister(dropped);
+      outcome = keys.tryRegister(issuer, subject, sid, key);
+      if (outcome.isSuccess()) {
+        displacedKey = outcome.getOrThrow().displacedSessionId().orElse(null);
+        if (displacedKey != null) {
+          displacedSession = sessions.remove(displacedKey);
+        }
+        // re-registering by id alone keeps the live session the entry already had
+        sessions.put(key, session != null ? session : sessions.get(key));
       }
-      keys.register(issuer, subject, sid, key);
-      // re-registering by id alone keeps the live session the entry already had
-      sessions.put(key, session != null ? session : sessions.get(key));
     }
+    // the teardown takes the lock of each session: never while this registry's lock is held
+    if (displacedKey != null) {
+      // SC074: a logout at the IdP can no longer reach the displaced session - end it
+      end(displacedKey, displacedSession);
+    }
+    if (outcome.isFailure() && session != null) {
+      // SC074: the registry is full - a session no logout could reach must not stay valid
+      invalidate(session);
+    }
+    return outcome;
   }
 
   /** Number of sessions the registry holds - live or by id - for tests and diagnostics. */
@@ -147,22 +182,25 @@ public final class VaadinBackChannelSessionRegistry implements SessionRegistry, 
     }
     // the teardown takes the lock of each session: never while this registry's lock is held
     for (String id : ids) {
-      WrappedSession session = ended.get(id);
-      try {
-        // SL094: the library teardown - identity cleared, audited, closed and destroyed
-        if (VaadinSessionRevocation.terminate(SessionId.of(id), null)) {
-          continue;
-        }
-      } catch (RuntimeException terminationFailure) {
-        logger().warn("Back-channel logout: the session could not be ended through "
-            + "VaadinSessionRevocation ({}); its HTTP session is invalidated",
-            terminationFailure.getClass().getName());
-      }
-      if (session != null) {
-        invalidate(session);
-      }
+      end(id, ended.get(id));
     }
     return ids;
+  }
+
+  private void end(String id, WrappedSession session) {
+    try {
+      // SL094: the library teardown - identity cleared, audited, closed and destroyed
+      if (VaadinSessionRevocation.terminate(SessionId.of(id), null)) {
+        return;
+      }
+    } catch (RuntimeException terminationFailure) {
+      logger().warn("Back-channel logout: the session could not be ended through "
+          + "VaadinSessionRevocation ({}); its HTTP session is invalidated",
+          terminationFailure.getClass().getName());
+    }
+    if (session != null) {
+      invalidate(session);
+    }
   }
 
   private void invalidate(WrappedSession session) {

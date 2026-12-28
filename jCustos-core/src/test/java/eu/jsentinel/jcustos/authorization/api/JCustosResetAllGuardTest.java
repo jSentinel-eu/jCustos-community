@@ -164,6 +164,10 @@ class JCustosResetAllGuardTest {
           + "it while stores are in use would let two stores on one file interleave"),
       Map.entry("eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService#ALLOWED",
           CONSTANT),
+      // SC076: the one JwtSigner provider of the class path, remembered only once it was found
+      Map.entry("eu.jsentinel.jcustos.oauth2.http.JwtSigners#RESOLVED", "the single JwtSigner "
+          + "provider of the class path; only a positive result is kept, it holds no per-test "
+          + "state, and a test that needs another provider loads jCustos-core afresh"),
       // SC007: the immutable default causes of the API-key step
       Map.entry("eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener"
           + "#DEFAULT_API_KEY_CAUSES", CONSTANT),
@@ -222,7 +226,9 @@ class JCustosResetAllGuardTest {
   private static final Map<Class<?>, Supplier<Object>> THREAD_LOCAL_SAMPLES = Map.of(
       AuditCorrelation.Scope.class, () -> AuditCorrelation.open(SENTINEL_KEY),
       AuditTenant.Scope.class, () -> AuditTenant.open(TenantId.of(SENTINEL_KEY)),
-      HeaderValue.class, () -> new HeaderValue("X-Er29-Reset-Guard", SENTINEL_KEY));
+      HeaderValue.class, () -> new HeaderValue("X-Er29-Reset-Guard", SENTINEL_KEY),
+      // SC078: the owner of the innermost header scope, any wrapper instance
+      Object.class, () -> new Object());
 
   /** How the guard fills and inspects a slot. */
   private enum Kind {

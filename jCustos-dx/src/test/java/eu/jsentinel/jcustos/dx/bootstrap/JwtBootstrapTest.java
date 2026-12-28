@@ -17,7 +17,13 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.net.URI;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.time.Duration;
 import java.util.List;
@@ -280,6 +286,58 @@ class JwtBootstrapTest {
             .algorithmProfile(AlgorithmProfile.STRICT_MODERN).issuer("https://idp.example/"))
         .applyJwt();
     assertTrue(hasError(warnings, "jwt/factory-missing"));
+  }
+
+  @Test
+  @DisplayName("SC076: two JwtValidatorFactory implementations are jwt/factory-ambiguous; none is chosen")
+  void twoFactoriesAreAmbiguous() throws IOException {
+    CountingJwtValidatorFactory.CREATED.set(0);
+    List<JCustosBootstrapWarning> warnings = withFactories(
+        CountingJwtValidatorFactory.class.getName(),
+        CountingJwtValidatorFactory.Second.class.getName());
+
+    JCustosBootstrapWarning ambiguous = warnings.stream()
+        .filter(w -> w.code().equals("jwt/factory-ambiguous")).findFirst().orElseThrow();
+    assertEquals(Severity.ERROR, ambiguous.severity());
+    assertTrue(ambiguous.message().contains(CountingJwtValidatorFactory.class.getName()),
+        ambiguous.message());
+    assertTrue(ambiguous.message().contains(CountingJwtValidatorFactory.Second.class.getName()),
+        ambiguous.message());
+    assertTrue(JCustosServiceResolver.findJwtValidator().isEmpty(), "no validator installed");
+    assertEquals(0, CountingJwtValidatorFactory.CREATED.get(), "no factory was asked");
+  }
+
+  @Test
+  @DisplayName("SC076: one factory, registered twice, is not ambiguous and builds the validator")
+  void oneFactoryIsUsed() throws IOException {
+    CountingJwtValidatorFactory.CREATED.set(0);
+    List<JCustosBootstrapWarning> warnings = withFactories(
+        CountingJwtValidatorFactory.class.getName(), CountingJwtValidatorFactory.class.getName());
+
+    assertFalse(warnings.stream().anyMatch(w -> w.code().startsWith("jwt/factory-")), warnings.toString());
+    assertTrue(JCustosServiceResolver.findJwtValidator().isPresent());
+    assertEquals(1, CountingJwtValidatorFactory.CREATED.get());
+  }
+
+  /** Applies a jwksUri configuration with {@code providers} visible to the ServiceLoader. */
+  private static List<JCustosBootstrapWarning> withFactories(String... providers)
+      throws IOException {
+    Path dir = Files.createTempDirectory("sc076-factories");
+    Path file = dir.resolve("META-INF/services/eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory");
+    Files.createDirectories(file.getParent());
+    Files.writeString(file, String.join("\n", providers) + "\n", StandardCharsets.UTF_8);
+    Thread thread = Thread.currentThread();
+    ClassLoader previous = thread.getContextClassLoader();
+    try (URLClassLoader loader = new URLClassLoader(new URL[]{dir.toUri().toURL()},
+        JwtBootstrapTest.class.getClassLoader())) {
+      thread.setContextClassLoader(loader);
+      return new TestBootstrap()
+          .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+              .algorithmProfile(AlgorithmProfile.STRICT_MODERN).issuer("https://idp.example/"))
+          .applyJwt();
+    } finally {
+      thread.setContextClassLoader(previous);
+    }
   }
 
   @Test

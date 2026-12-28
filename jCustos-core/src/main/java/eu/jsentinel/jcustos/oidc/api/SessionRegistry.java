@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.oidc.api;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.util.Optional;
@@ -28,13 +29,57 @@ import java.util.Set;
  * modules back this with the Vaadin / REST session registry. Implementations MUST be
  * thread-safe.
  *
+ * <p>Capacity (SC074, CWE-613, since 00.87.00): a registry entry is revocation state, not a
+ * cache entry - without it a logout for the session finds nothing and reports success. A
+ * bounded implementation therefore never silently forgets the live session of another
+ * subject to make room. It may displace an older session of the <em>same</em> subject, and it
+ * reports that through {@link #tryRegister}; when it is full it refuses the new registration.
+ * Login handlers call {@link #tryRegister} and end the displaced or refused session.
+ *
  * @since 00.79.10
  */
 @ExperimentalJCustosApi
 public interface SessionRegistry {
 
-  /** Binds the RP's {@code sessionId} to the OP session ({@code issuer}, {@code subject}, {@code sid}). */
+  /**
+   * Binds the RP's {@code sessionId} to the OP session ({@code issuer}, {@code subject},
+   * {@code sid}).
+   *
+   * <p>A bounded implementation that cannot register the session without forgetting the live
+   * session of another subject throws instead (SC074): an unregistered session would be
+   * unreachable for every IdP-initiated logout. Prefer {@link #tryRegister}, which reports the
+   * refusal and a displaced session of the same subject as values.
+   *
+   * @throws IllegalStateException if a bounded implementation refuses the registration; the
+   *                               message starts with the refusal code, for example
+   *                               {@link SessionRegistryRefusal#CAPACITY_EXCEEDED}
+   */
   void register(String issuer, String subject, Optional<String> sid, String sessionId);
+
+  /**
+   * Binds the RP's {@code sessionId} like {@link #register} and reports the outcome (SC074,
+   * CWE-613). On success the session is reachable for a Back-Channel or Front-Channel Logout;
+   * {@link SessionRegistration#displacedSessionId()} names an older session of the same subject
+   * the registry gave up to make room, which the caller ends. On failure the session is not
+   * registered and the caller aborts the login or ends the session (fail-closed).
+   *
+   * <p>The default calls {@link #register} and reports a registration without a displaced
+   * session, so implementations without a bound need not override it. A bounded
+   * implementation overrides it and never silently forgets the live session of another
+   * subject.
+   *
+   * @param issuer    the OP issuer
+   * @param subject   the OP subject
+   * @param sid       the OP session id, when the ID token carried one
+   * @param sessionId the RP session id
+   * @return the registration, or why it was refused
+   * @since 00.87.00
+   */
+  default Result<SessionRegistration, SessionRegistryRefusal> tryRegister(
+      String issuer, String subject, Optional<String> sid, String sessionId) {
+    register(issuer, subject, sid, sessionId);
+    return Result.success(SessionRegistration.registered());
+  }
 
   /**
    * Terminates and returns the RP session ids matching ({@code issuer}, {@code subject}

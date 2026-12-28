@@ -51,7 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-@DisplayName("InMemorySessionRegistry (JS-SEC-078)")
+@DisplayName("InMemorySessionRegistry (JS-SEC-078, SC074)")
 class InMemorySessionRegistryTest {
 
   private static final String ISSUER = "https://idp.example";
@@ -76,15 +76,21 @@ class InMemorySessionRegistryTest {
   }
 
   @Test
-  @DisplayName("200 000 registrations stay within the bound; the session registered first is forgotten")
+  @DisplayName("SC074: 200 000 registrations stay within the bound; the first sessions stay reachable, later ones are refused")
   void boundedRegistrations() {
     InMemorySessionRegistry registry = new InMemorySessionRegistry(1_000);
+    int refused = 0;
     for (int i = 0; i < 200_000; i++) {
-      registry.register(ISSUER, "user-" + i, Optional.of("sid-" + i), "rp-" + i);
+      if (registry.tryRegister(ISSUER, "user-" + i, Optional.of("sid-" + i), "rp-" + i).isFailure()) {
+        refused++;
+      }
     }
     assertEquals(1_000, registry.trackedSessionCount());
-    assertEquals(Set.of(), registry.terminate(ISSUER, Optional.of("user-0"), Optional.empty()), "oldest forgotten");
-    assertEquals(Set.of("rp-199999"), registry.terminate(ISSUER, Optional.empty(), Optional.of("sid-199999")));
+    assertEquals(199_000, refused, "every registration from 1 001 on is refused");
+    assertEquals(Set.of("rp-0"), registry.terminate(ISSUER, Optional.of("user-0"), Optional.empty()),
+        "the session registered first stays reachable for a logout");
+    assertEquals(Set.of(), registry.terminate(ISSUER, Optional.empty(), Optional.of("sid-199999")),
+        "a refused session was never registered");
     assertEquals(999, registry.trackedSessionCount(), "terminate forgets the session too");
   }
 

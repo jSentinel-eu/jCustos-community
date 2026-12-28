@@ -109,6 +109,9 @@ public final class OAuth2FormPost {
    * @param form     the form fields; the map itself is not changed
    * @param auth     the client authentication
    * @return the exchange, or a {@code network-error} / {@code malformed-response}
+   * @throws IllegalStateException for {@code private_key_jwt} without exactly one loadable
+   *                               {@code JwtSigner} provider, as
+   *                               {@link #post(HttpClient, URI, Map, ClientAuthentication, Supplier)}
    */
   public static Result<Outcome, OAuth2Error> post(HttpClient http, URI endpoint,
       Map<String, String> form, ClientAuthentication auth) {
@@ -125,6 +128,12 @@ public final class OAuth2FormPost {
    * @param auth     the client authentication
    * @param clock    the clock that dates a client assertion
    * @return the exchange, or a {@code network-error} / {@code malformed-response}
+   * @throws IllegalStateException for {@code private_key_jwt} when the {@code JwtSigner}
+   *                               provider cannot be resolved: {@code oauth2/no-jwt-signer}
+   *                               (none visible), {@code oauth2/jwt-signer-ambiguous} (more than
+   *                               one; the key is handed to none of them, SC076) or
+   *                               {@code oauth2/jwt-signer-unloadable} (a broken registration);
+   *                               no request is sent
    */
   public static Result<Outcome, OAuth2Error> post(HttpClient http, URI endpoint,
       Map<String, String> form, ClientAuthentication auth, Supplier<Instant> clock) {

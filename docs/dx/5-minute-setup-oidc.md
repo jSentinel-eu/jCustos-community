@@ -331,6 +331,58 @@ Since 00.87.00 the receiver audits every token (SL183): each session an accepted
 the route `oidc/backchannel-logout` with the validator's code, throttled like the refused
 callbacks (scope `oidc:backchannel-logout-rejected`).
 
+Register each login after the session id has rotated, with `tryRegister`, and end the sessions it
+names (since 00.87.00, SC074):
+
+```java
+sessions.tryRegister(ISSUER, subject, sid, sessionId).fold(
+    registration -> {
+      registration.displacedSessionId().ifPresent(this::endSession);  // the subject's oldest session
+      return null;
+    },
+    refusal -> {
+      endSession(sessionId);  // oidc/session-registry-capacity-exceeded: the login does not complete
+      return null;
+    });
+```
+
+A registry entry is what lets an IdP-initiated logout reach the session, so
+`InMemorySessionRegistry` never forgets another subject's session to make room. It holds at most
+`CapacityBound.DEFAULT_MAX_ENTRIES` (100 000) sessions and at most
+`InMemorySessionRegistry.DEFAULT_MAX_SESSIONS_PER_SUBJECT` (64) of one subject
+(`new InMemorySessionRegistry(maxSessions, maxSessionsPerSubject)` sets both). A subject at its
+own bound gives up its oldest session, which `tryRegister` reports; a full registry refuses the new
+session, `tryRegister` returns the refusal and `register` throws an `IllegalStateException`. Each
+case logs a WARN line at most once a minute, `oidc/session-registry-subject-capacity-exceeded` and
+`oidc/session-registry-capacity-exceeded`, with the bound and a count but no session id or subject.
+Until 00.87.00 the registry silently forgot the session registered first, whatever its subject.
+
+**Unregister every session when it ends.** An entry leaves the registry only through
+`terminate(...)` (an IdP-initiated logout) or `unregister(sessionId)`; the registry has no
+expiry of its own. Call `unregister(sessionId)` wherever a session ends - local logout, idle or
+absolute timeout, invalidation after a displacement - or the registry fills with sessions that
+no longer exist. Once it is full, **every new login is refused** until the application restarts.
+A Vaadin application wires `VaadinSessionRegistryCleanup` (the starter does so); a servlet
+application without Vaadin uses an `HttpSessionListener`; a REST service with its own session
+store calls `unregister` from the code that deletes or expires a session there:
+
+```java
+// servlet container, registered in web.xml or with ServletContext.addListener(...)
+public final class SessionRegistryCleanup implements HttpSessionListener {
+  @Override
+  public void sessionDestroyed(HttpSessionEvent event) {
+    sessions.unregister(event.getSession().getId());   // also runs on timeout
+  }
+}
+```
+
+The bound fails closed by design: a full registry refuses the new session instead of making an
+existing one unreachable for logout, so the cost is availability. With the defaults, about
+1 563 accounts that each hold 64 sessions fill the registry and lock out every further login.
+Size `maxSessions` above the peak of concurrent sessions, lower `maxSessionsPerSubject` when many
+accounts may sign in from many devices, and alert on the WARN line
+`oidc/session-registry-capacity-exceeded`.
+
 Prefer the back channel. `FrontChannelLogoutEndpoint` handles the front-channel variant, but
 that request carries no token and is not authenticated: the `iss` comparison only discards
 requests for another OP, and anybody who knows a `sid` can end the matching session.

@@ -27,6 +27,10 @@ import java.util.Optional;
  * its content. Entries written by a version before 00.87.00 under the old keys are not found
  * again; the strategies fetch new tokens once.
  *
+ * <p>Implementations must be thread-safe (SC075, CWE-367): the strategies call {@link #get} and
+ * {@link #put} concurrently from request threads, and a bound an implementation promises must
+ * hold under concurrent calls, not only for one thread.
+ *
  * <p>{@link #NONE} disables caching — every {@code resolve(...)} call
  * goes to the IDP. Useful for development; surfaces as
  * {@code propagation/cache-explicitly-disabled} INFO in the

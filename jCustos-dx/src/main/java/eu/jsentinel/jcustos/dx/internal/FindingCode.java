@@ -127,6 +127,11 @@ public enum FindingCode {
   CLAIMS_AUDIENCE_EMPTY("claims/audience-empty", GateClass.NOTE),
   /** No {@code JwtValidatorFactory} on the class path. */
   JWT_FACTORY_MISSING("jwt/factory-missing", GateClass.FATAL),
+  /**
+   * SC076 (since 00.87.00): more than one {@code JwtValidatorFactory} on the class path; none
+   * is chosen.
+   */
+  JWT_FACTORY_AMBIGUOUS("jwt/factory-ambiguous", GateClass.FATAL),
 
   // ---- OAuth2 --------------------------------------------------------------------------------
 

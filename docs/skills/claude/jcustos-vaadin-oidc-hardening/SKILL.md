@@ -119,12 +119,23 @@ elsewhere; the RP must terminate that user's sessions. Three pieces:
    (see "Session registration" below), so the entry carries the id that survives the login and is
    the id the session is destroyed with; registered from `onTokens(...)` it would carry the id from
    before the rotation (JS-SEC-146), and the cleanup would never find it. The live sessions and the
-   key index share one lock and one bound (`CapacityBound.DEFAULT_MAX_ENTRIES`): at the bound the
-   oldest entry leaves both, so the registry never holds a session the key index has forgotten.
-   Until 00.87.00 this skill promised a cleanup on session destroy that no template wired, and the
+   key index share one lock and hold the same entries. Until 00.87.00 this skill promised a cleanup on session destroy that no template wired, and the
    live sessions sat in an unbounded map for the lifetime of the JVM. **Migration:** a project
    rendered before 00.87.00 re-renders both templates and moves its `register(...)` call from
    `onTokens(...)` to `onSessionRotated(...)`.
+
+   **Capacity (SC074, CWE-613, since 00.87.00).** The key index registers through
+   `InMemorySessionRegistry.tryRegister(...)`, which never forgets the session of another
+   subject: a registry entry is what lets a logout at the IdP reach the session. When one subject
+   holds `InMemorySessionRegistry.DEFAULT_MAX_SESSIONS_PER_SUBJECT` (64) sessions, its oldest
+   session is displaced and the registry ends it. When the registry is full
+   (`CapacityBound.DEFAULT_MAX_ENTRIES` sessions), the new session is refused: the registry
+   invalidates it and `register(...)` returns the refusal (`oidc/session-registry-capacity-exceeded`),
+   so the login does not complete. Both cases log a throttled WARN line with their code
+   (`oidc/session-registry-capacity-exceeded`, `oidc/session-registry-subject-capacity-exceeded`).
+   Until 00.87.00 the session registered first was dropped, whatever its subject, and stayed valid
+   but unreachable for every IdP-initiated logout. **Migration:** re-render the template; the
+   static `register(...)` now returns `Result<SessionRegistration, SessionRegistryRefusal>`.
 
    **Migration from an earlier rendering (00.87.00, SL094):** a project that rendered this
    template before 00.87.00 replaces the body of `terminate(...)` with the one in
@@ -238,10 +249,14 @@ version-store edit):**
   @Override
   protected void onSessionRotated(String previousSessionId, String currentSessionId) {
     if (loggedIn != null) {
-      VaadinBackChannelSessionRegistry.register(OidcClients.ISSUER,
+      boolean registered = VaadinBackChannelSessionRegistry.register(OidcClients.ISSUER,
           loggedIn.subject().orElse(""), loggedIn.jwt().claim("sid", String.class),
-          VaadinSession.getCurrent().getSession());
+          VaadinSession.getCurrent().getSession()).isSuccess();
       loggedIn = null;
+      if (!registered) {
+        // SC074: the registry is full and has invalidated the session - the login does not complete
+        throw new IllegalStateException("oidc/session-registry-capacity-exceeded");
+      }
     }
   }
   ```

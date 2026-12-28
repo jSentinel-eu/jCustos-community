@@ -44,6 +44,23 @@ import java.util.Optional;
  * client sent the outer call's token to a service the strategy had just
  * refused it to.
  *
+ * <p><strong>Methods without {@code @PropagateToken} (SC078, CWE-441, since
+ * 00.87.00).</strong> A method of a wrapped gateway that carries no annotation -
+ * neither on the method nor on its type - runs without a header too: the
+ * wrappers open an empty scope for it, so a public lookup that is left
+ * unannotated on purpose does not send the token of an enclosing annotated call
+ * of another gateway. The generated {@code <Type>Propagating} wrapper keeps one
+ * exception: called through {@code this} from an annotated method of the same
+ * wrapper instance, an unannotated method belongs to that call and sees its
+ * header ({@link #open(Optional, Object)}, {@link #isInnermostScopeOwnedBy(Object)}).
+ *
+ * <p><strong>The remaining limit of a thread-local slot.</strong> Every request
+ * sent on the thread while an annotated call runs that does not go through a
+ * wrapped gateway method - an inline request to a client that is not wrapped, a
+ * {@code protected} or {@code private} helper the generated wrapper does not
+ * override - carries the header of that call. Calls to other services from
+ * inside an annotated call must go through a wrapped gateway.
+ *
  * <p>The older {@link #bind(HeaderValue) bind} / {@link #clear()} pair
  * stays for existing callers and keeps its contract: a nested
  * {@code bind} raises, {@code clear} empties the slot. New code uses
@@ -54,6 +71,8 @@ import java.util.Optional;
 public final class OutboundHeaderContext {
 
   private static final ThreadLocal<HeaderValue> SLOT = new ThreadLocal<>();
+  /** SC078: the owner of the innermost open scope, {@code null} for none or an anonymous one. */
+  private static final ThreadLocal<Object> OWNER = new ThreadLocal<>();
 
   private OutboundHeaderContext() {
     throw new AssertionError("no instances");
@@ -92,6 +111,7 @@ public final class OutboundHeaderContext {
    */
   public static void clear() {
     SLOT.remove();
+    OWNER.remove();
   }
 
   /**
@@ -118,13 +138,54 @@ public final class OutboundHeaderContext {
    */
   @ExperimentalJCustosApi
   public static Scope open(Optional<HeaderValue> header) {
+    return openOwned(header, null);
+  }
+
+  /**
+   * Opens a scope like {@link #open(Optional)} and records {@code owner} as its owner for
+   * {@link #isInnermostScopeOwnedBy(Object)} (SC078). The generated {@code <Type>Propagating}
+   * wrapper passes itself, so that a method it does not annotate can tell a call through
+   * {@code this} from an annotated method of the same instance - which belongs to that call -
+   * from a call out of another gateway, which must not see that gateway's header. The owner is
+   * compared by identity and released when the scope closes.
+   *
+   * @param header the header resolved for the call, or empty for none; non-null
+   * @param owner  the wrapper instance that opens the scope; non-null
+   * @return the open scope; close it on this thread
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static Scope open(Optional<HeaderValue> header, Object owner) {
+    return openOwned(header, Objects.requireNonNull(owner, "owner"));
+  }
+
+  /**
+   * Whether the innermost open scope on this thread was opened by {@code owner} through
+   * {@link #open(Optional, Object)} (SC078). A scope opened by {@link #open(Optional)}, by
+   * {@code PropagatingProxy} or by another wrapper instance has another owner.
+   *
+   * @param owner the wrapper instance asking; compared by identity
+   * @return {@code true} if the innermost scope belongs to {@code owner}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static boolean isInnermostScopeOwnedBy(Object owner) {
+    return owner != null && OWNER.get() == owner;
+  }
+
+  private static Scope openOwned(Optional<HeaderValue> header, Object owner) {
     Objects.requireNonNull(header, "header");
     HeaderValue installed = header.orElse(null);
-    Scope scope = new Scope(SLOT.get(), installed, Thread.currentThread());
+    Scope scope = new Scope(SLOT.get(), installed, OWNER.get(), Thread.currentThread());
     if (installed == null) {
       SLOT.remove();
     } else {
       SLOT.set(installed);
+    }
+    if (owner == null) {
+      OWNER.remove();
+    } else {
+      OWNER.set(owner);
     }
     return scope;
   }
@@ -146,12 +207,15 @@ public final class OutboundHeaderContext {
 
     private final HeaderValue previous;
     private final HeaderValue installed;
+    private final Object previousOwner;
     private final Thread owner;
     private boolean closed;
 
-    private Scope(HeaderValue previous, HeaderValue installed, Thread owner) {
+    private Scope(HeaderValue previous, HeaderValue installed, Object previousOwner,
+                  Thread owner) {
       this.previous = previous;
       this.installed = installed;
+      this.previousOwner = previousOwner;
       this.owner = owner;
     }
 
@@ -186,6 +250,11 @@ public final class OutboundHeaderContext {
         SLOT.set(previous);
       } else {
         SLOT.remove();
+      }
+      if (previousOwner != null) {
+        OWNER.set(previousOwner);
+      } else {
+        OWNER.remove();
       }
     }
   }

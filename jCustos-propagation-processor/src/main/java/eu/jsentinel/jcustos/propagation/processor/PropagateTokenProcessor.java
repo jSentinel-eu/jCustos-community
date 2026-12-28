@@ -52,7 +52,18 @@ import java.util.stream.Collectors;
  * OutboundHeaderContext scope} with the
  * {@link eu.jsentinel.jcustos.credential.propagation.PropagateTokenAdvisor.Default
  * advisor}-resolved {@code HeaderValue} around the {@code super.method(...)}
- * call; the other overrides call {@code super} unchanged.
+ * call.
+ *
+ * <p>An override of a method without {@code @PropagateToken} (neither on the method nor on the
+ * class) calls {@code super} directly only when an annotated method of the same wrapper instance
+ * called it through {@code this}: it is part of that call and sees its header, so an annotated
+ * method may delegate its HTTP work to a public helper. Called from anywhere else - from inside
+ * the annotated call of another gateway, a {@code PropagatingProxy} or another wrapper instance -
+ * it runs {@code super} in an empty scope and sends no header (SC078, CWE-441, decision
+ * SC078-D1, since 00.87.00). Up to 00.86.00 every such override called {@code super} unchanged,
+ * so the token of the enclosing call reached the service of the unannotated method. A
+ * {@code protected} or {@code private} helper is not overridden and always sees the header of
+ * the running call.
  *
  * <p>A header applies to exactly the call it was resolved for (SB56, since
  * 00.84.30): an annotated method whose strategy resolves no header runs with
@@ -451,19 +462,34 @@ public final class PropagateTokenProcessor extends AbstractProcessor {
       // wrapper method calling this one through `this`, or another gateway); closing
       // it restores that header. A plain try/finally rather than try-with-resources
       // keeps -Xlint:try quiet in consumer builds (the scope is never referenced).
-      sb.append("      OutboundHeaderContext.Scope __s = OutboundHeaderContext.open(__h);\n");
-      sb.append("      try {\n");
-      sb.append("        ").append(voidReturn ? "" : "return ")
-        .append("super.").append(name).append('(').append(argList).append(");\n");
-      sb.append(voidReturn ? "        return;\n" : "");
-      sb.append("      } finally {\n");
-      sb.append("        __s.close();\n");
-      sb.append("      }\n");
+      // SC078: the scope is owned by this wrapper instance, so an unannotated method it calls
+      // through `this` can tell that call from one out of another gateway.
+      sb.append("      OutboundHeaderContext.Scope __s = OutboundHeaderContext.open(__h, this);\n");
+      appendScopedSuperCall(sb, "      ", argList);
       sb.append("    }\n");
-      sb.append("    ").append(voidReturn ? "" : "return ")
+      // SC078 (CWE-441, decision SC078-D1): an unannotated method keeps the header of an
+      // annotated method of this instance that called it through `this`; called from anywhere
+      // else - another gateway's annotated call - it runs in an empty scope.
+      sb.append("    if (OutboundHeaderContext.isInnermostScopeOwnedBy(this)) {\n");
+      sb.append("      ").append(voidReturn ? "" : "return ")
         .append("super.").append(name).append('(').append(argList).append(");\n");
+      sb.append(voidReturn ? "      return;\n" : "");
+      sb.append("    }\n");
+      sb.append("    OutboundHeaderContext.Scope __s = OutboundHeaderContext.open(Optional.empty(), this);\n");
+      appendScopedSuperCall(sb, "    ", argList);
       sb.append("  }\n\n");
       return sb.toString();
+    }
+
+    /** {@code try { [return] super.m(args); } finally { __s.close(); }} at {@code indent}. */
+    private void appendScopedSuperCall(StringBuilder sb, String indent, String argList) {
+      sb.append(indent).append("try {\n");
+      sb.append(indent).append("  ").append(voidReturn ? "" : "return ")
+        .append("super.").append(name).append('(').append(argList).append(");\n");
+      sb.append(voidReturn ? indent + "  return;\n" : "");
+      sb.append(indent).append("} finally {\n");
+      sb.append(indent).append("  __s.close();\n");
+      sb.append(indent).append("}\n");
     }
   }
 

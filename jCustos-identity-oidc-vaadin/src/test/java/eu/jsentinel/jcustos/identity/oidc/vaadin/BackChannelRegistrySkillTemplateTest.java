@@ -16,7 +16,9 @@
  */
 package eu.jsentinel.jcustos.identity.oidc.vaadin;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.identity.oidc.InMemorySessionRegistry;
 import eu.jsentinel.jcustos.oidc.api.SessionRegistry;
 import com.vaadin.browserless.internal.MockVaadin;
 import com.vaadin.flow.server.SessionDestroyEvent;
@@ -42,6 +44,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -93,24 +96,53 @@ class BackChannelRegistrySkillTemplateTest {
   }
 
   @Test
-  @DisplayName("at the bound both indexes drop the oldest entry together")
-  void bound_coversBothIndexes(@TempDir Path work) throws Exception {
+  @DisplayName("SC074: a full registry refuses and invalidates the new session; every registered session stays reachable")
+  void bound_refusesAndInvalidatesTheNewSession(@TempDir Path work) throws Exception {
     try (URLClassLoader loader = compileRegistry(work)) {
       Object registry = newRegistry(loader, 3);
+      Set<String> invalidated = ConcurrentHashMap.newKeySet();
       for (int i = 0; i < 10; i++) {
-        track(registry, "user-" + i, "sid-" + i, fakeSession("session-" + i));
+        Result<?, ?> outcome = track(registry, "user-" + i, "sid-" + i,
+            recordingSession("session-" + i, invalidated));
+        assertEquals(i < 3, outcome.isSuccess(), "registration " + i);
       }
 
       assertEquals(3, count(registry, "trackedSessionCount"), "the live sessions are bounded");
       assertEquals(3, count(registry, "indexedSessionCount"), "and stay paired with the key index");
+      assertEquals(Set.of("session-3", "session-4", "session-5", "session-6", "session-7",
+          "session-8", "session-9"), invalidated, "every refused session is invalidated");
       SessionRegistry spi = (SessionRegistry) registry;
-      assertEquals(Set.of(), spi.terminate(ISSUER, Optional.of("user-0"), Optional.empty()),
-          "the oldest session was dropped from the key index");
-      assertEquals(Set.of(SessionRef.of("session-9")),
-          spi.terminate(ISSUER, Optional.of("user-9"), Optional.empty()),
-          "a retained session is still reachable for a back-channel logout");
+      assertEquals(Set.of(SessionRef.of("session-0")),
+          spi.terminate(ISSUER, Optional.of("user-0"), Optional.empty()),
+          "the session registered first is still reachable for a back-channel logout");
+      assertEquals(Set.of(), spi.terminate(ISSUER, Optional.of("user-9"), Optional.empty()),
+          "a refused session was never registered");
       assertEquals(2, count(registry, "trackedSessionCount"),
           "a terminated session leaves the live sessions as well");
+    }
+  }
+
+  @Test
+  @DisplayName("SC074: a subject at its own bound gives up its oldest session, which the registry ends")
+  void subjectBound_endsTheDisplacedSession(@TempDir Path work) throws Exception {
+    try (URLClassLoader loader = compileRegistry(work)) {
+      Object registry = newRegistry(loader, 1_000);
+      track(registry, "bob", "sid-bob", recordingSession("bob-session", ConcurrentHashMap.newKeySet()));
+      Set<String> invalidated = ConcurrentHashMap.newKeySet();
+      int perSubject = InMemorySessionRegistry.DEFAULT_MAX_SESSIONS_PER_SUBJECT;
+      for (int i = 0; i <= perSubject; i++) {
+        assertTrue(track(registry, "alice", "sid-" + i,
+            recordingSession("alice-" + i, invalidated)).isSuccess());
+      }
+
+      assertEquals(Set.of("alice-0"), invalidated, "the displaced session is ended");
+      assertEquals(perSubject + 1, count(registry, "trackedSessionCount"));
+      assertEquals(perSubject + 1, count(registry, "indexedSessionCount"));
+      SessionRegistry spi = (SessionRegistry) registry;
+      assertEquals(Set.of(SessionRef.of("bob-session")),
+          spi.terminate(ISSUER, Optional.of("bob"), Optional.empty()),
+          "another subject's session is never displaced");
+      assertEquals(perSubject, spi.terminate(ISSUER, Optional.of("alice"), Optional.empty()).size());
     }
   }
 
@@ -164,18 +196,34 @@ class BackChannelRegistrySkillTemplateTest {
     return constructor.newInstance(maxSessions);
   }
 
-  private static void track(Object registry, String subject, String sid, WrappedSession session)
-      throws Exception {
+  private static Result<?, ?> track(Object registry, String subject, String sid,
+                                    WrappedSession session) throws Exception {
     Method track = registry.getClass().getDeclaredMethod("track", String.class, String.class,
         Optional.class, WrappedSession.class);
     track.setAccessible(true);
-    track.invoke(registry, ISSUER, subject, Optional.of(sid), session);
+    return (Result<?, ?>) track.invoke(registry, ISSUER, subject, Optional.of(sid), session);
   }
 
   private static int count(Object registry, String method) throws Exception {
     Method counter = registry.getClass().getDeclaredMethod(method);
     counter.setAccessible(true);
     return (int) counter.invoke(registry);
+  }
+
+  /** SC074: a session that only has an id and records its invalidation by id. */
+  private static WrappedSession recordingSession(String id, Set<String> invalidated) {
+    return (WrappedSession) Proxy.newProxyInstance(WrappedSession.class.getClassLoader(),
+        new Class<?>[]{WrappedSession.class}, (proxy, method, args) -> switch (method.getName()) {
+          case "getId" -> id;
+          case "invalidate" -> {
+            invalidated.add(id);
+            yield null;
+          }
+          case "hashCode" -> System.identityHashCode(proxy);
+          case "equals" -> proxy == args[0];
+          case "toString" -> "session " + id;
+          default -> null;
+        });
   }
 
   /** A session that only has an id; invalidating it does nothing. */

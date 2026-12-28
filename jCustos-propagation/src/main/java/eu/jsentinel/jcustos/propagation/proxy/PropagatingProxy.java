@@ -95,9 +95,16 @@ import java.util.concurrent.ConcurrentHashMap;
  * running. For concrete classes use the generated {@code <Type>Propagating} wrapper, or call the
  * other method through the proxy.
  *
+ * <p><strong>Methods without {@code @PropagateToken}</strong> (SC078, CWE-441, since 00.87.00) -
+ * neither on the method nor on the contract - run in an <em>empty</em> scope: they see no header,
+ * also when another gateway calls them from inside its annotated call on the same thread. A
+ * method left unannotated on purpose (a public lookup) therefore sends nothing, as an annotated
+ * method whose strategy refuses the audience does. Up to 00.86.00 such a method ran without a
+ * scope and its HTTP client sent the enclosing call's token to its own service.
+ *
  * <p>{@code Object.toString()}, {@code equals()}, {@code hashCode()}
  * on the proxy short-circuit to delegate-only — they are never
- * annotated.
+ * annotated and reach no HTTP client.
  *
  * @since 00.74.00
  */
@@ -164,7 +171,9 @@ public final class PropagatingProxy {
   /**
    * Invocation handler — looks up {@code @PropagateToken} per method,
    * runs the advisor and delegates inside an {@link OutboundHeaderContext}
-   * scope that carries exactly the resolved header, or none.
+   * scope that carries exactly the resolved header, or none; an unannotated
+   * method runs in an empty scope (SC078), only {@code Object} methods go
+   * straight through.
    */
   private static final class Handler<T> implements InvocationHandler, HasLogger {
 
@@ -194,7 +203,11 @@ public final class PropagatingProxy {
       }
       PropagateToken annotation = findAnnotation(method);
       if (annotation == null) {
-        return invokeBody(route, proxy, method, args);
+        // SC078 (CWE-441): an unannotated gateway method never sees the header of an enclosing
+        // annotated call - "not annotated" sends nothing, like "annotated, audience refused"
+        try (OutboundHeaderContext.Scope ignored = OutboundHeaderContext.open(Optional.empty())) {
+          return invokeBody(route, proxy, method, args);
+        }
       }
       TokenCredentialStore store = JCustosServiceResolver.tokenCredentialStore();
       OutboundCall call = new OutboundCall(

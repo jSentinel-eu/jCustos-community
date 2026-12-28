@@ -96,6 +96,7 @@ class FindingCodeGateTableTest {
     row(FindingCode.JWT_ISSUER_MISSING, "jwt/issuer-missing", "IIII");
     row(FindingCode.CLAIMS_AUDIENCE_EMPTY, "claims/audience-empty", "IIII");
     row(FindingCode.JWT_FACTORY_MISSING, "jwt/factory-missing", "EEEE");
+    row(FindingCode.JWT_FACTORY_AMBIGUOUS, "jwt/factory-ambiguous", "EEEE");
     row(FindingCode.OAUTH2_RECORDED_NOT_WIRED, "dx/oauth2-recorded-not-wired", "WWWE");
     row(FindingCode.OAUTH2_MISSING_CLIENT_ID, "oauth2/missing-client-id", "EEEE");
     row(FindingCode.OAUTH2_MISSING_TOKEN_ENDPOINT, "oauth2/missing-token-endpoint", "EEEE");

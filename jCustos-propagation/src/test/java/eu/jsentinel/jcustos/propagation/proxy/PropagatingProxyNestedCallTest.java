@@ -61,10 +61,12 @@ class PropagatingProxyNestedCallTest {
   private final TokenCredentialStore store = new InMemoryTokenCredentialStore();
   private final List<Optional<String>> ordersSaw = new CopyOnWriteArrayList<>();
   private final List<Optional<String>> billingSaw = new CopyOnWriteArrayList<>();
+  private final List<Optional<String>> crmSaw = new CopyOnWriteArrayList<>();
   private final List<Optional<String>> headerAfterInnerFailure = new CopyOnWriteArrayList<>();
 
   private HttpServer orders;
   private HttpServer billing;
+  private HttpServer crm;
 
   @BeforeEach
   void start() throws IOException {
@@ -74,12 +76,14 @@ class PropagatingProxyNestedCallTest {
         PassThroughStrategy.NAME, PassThroughStrategy.INSTANCE);
     orders = recordingServer(ordersSaw);
     billing = recordingServer(billingSaw);
+    crm = recordingServer(crmSaw);
   }
 
   @AfterEach
   void stop() {
     orders.stop(0);
     billing.stop(0);
+    crm.stop(0);
     OutboundHeaderContext.clear();
     JCustosServiceResolver.resetAll();
   }
@@ -133,6 +137,60 @@ class PropagatingProxyNestedCallTest {
     store.bind(tokenFor("orders"));
     billingGateway(false).charge("42");
     assertEquals(List.of(NO_HEADER), billingSaw);
+  }
+
+  @Test
+  @DisplayName("SC078: an unannotated method of a nested gateway sends no header, like an annotated one whose audience is refused")
+  void nestedUnannotatedCall_sendsNoHeader() {
+    store.bind(tokenFor("orders"));
+    CrmGateway crmGateway = crmGateway();
+    String ordersUrl = baseOf(orders) + "/orders";
+    OrdersGateway gateway = PropagatingProxy.wrap(OrdersGateway.class, id -> {
+      send(ordersUrl);
+      crmGateway.find(id);
+      crmGateway.regions();
+      try {
+        crmGateway.regionsFailing();
+      } catch (IllegalStateException innerFailure) {
+        headerAfterInnerFailure.add(OutboundHeaderContext.current().map(h -> h.value()));
+      }
+      send(ordersUrl);
+      return "order-" + id;
+    });
+
+    assertEquals("order-42", gateway.load("42"));
+
+    assertEquals(List.of(NO_HEADER, NO_HEADER, NO_HEADER), crmSaw,
+        "find() (audience refused), regions() and regionsFailing() (unannotated) send nothing");
+    assertEquals(List.of(Optional.of(BEARER), Optional.of(BEARER)), ordersSaw,
+        "the orders header is back in place after the nested calls");
+    assertEquals(List.of(Optional.of(BEARER)), headerAfterInnerFailure,
+        "a throwing unannotated call restores the outer header");
+    assertTrue(OutboundHeaderContext.current().isEmpty(), "slot empty after the outer call");
+
+    crmGateway.regions();
+    assertEquals(NO_HEADER, crmSaw.getLast(), "a direct call sends no header either");
+  }
+
+  private CrmGateway crmGateway() {
+    String crmUrl = baseOf(crm) + "/crm";
+    return PropagatingProxy.wrap(CrmGateway.class, new CrmGateway() {
+      @Override
+      public void find(String id) {
+        send(crmUrl);
+      }
+
+      @Override
+      public void regions() {
+        send(crmUrl);
+      }
+
+      @Override
+      public void regionsFailing() {
+        send(crmUrl);
+        throw new IllegalStateException("lookup failed");
+      }
+    });
   }
 
   private static BearerToken tokenFor(String audiences) {
@@ -207,5 +265,15 @@ class PropagatingProxyNestedCallTest {
   @PropagateToken(audience = "billing")
   interface BillingGateway {
     void charge(String id);
+  }
+
+  /** SC078: only {@code find} is annotated; {@code regions} is a public lookup without a token. */
+  interface CrmGateway {
+    @PropagateToken(audience = "crm")
+    void find(String id);
+
+    void regions();
+
+    void regionsFailing();
   }
 }

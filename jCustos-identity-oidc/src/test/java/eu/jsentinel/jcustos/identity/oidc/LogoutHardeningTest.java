@@ -228,6 +228,22 @@ class LogoutHardeningTest {
   }
 
   @Test
+  @DisplayName("SC074: a flood of another subject's logins does not make the victim's session unreachable for a back-channel logout")
+  void subjectFloodKeepsVictimReachable() {
+    InMemorySessionRegistry registry = new InMemorySessionRegistry(4, 2);
+    registry.register(ISSUER, "alice", Optional.of("sess-1"), "victim-rp-session");
+    for (int i = 0; i < 10; i++) {
+      registry.tryRegister(ISSUER, "attacker-sub", Optional.of("a" + i), "attacker-rp-" + i);
+    }
+    BackChannelLogoutReceiver receiver = new BackChannelLogoutReceiver(validator(), registry);
+
+    BackChannelLogoutOutcome outcome = receiver.receive(sign(logoutClaims()));
+    BackChannelLogoutOutcome.Accepted accepted =
+        assertInstanceOf(BackChannelLogoutOutcome.Accepted.class, outcome);
+    assertEquals(Set.of("victim-rp-session"), accepted.terminatedSessionIds());
+  }
+
+  @Test
   @DisplayName("a valid logout token validates and terminates the registered session")
   void validLogoutTerminatesSession() {
     InMemorySessionRegistry registry = new InMemorySessionRegistry();

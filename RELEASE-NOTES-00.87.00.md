@@ -1010,6 +1010,60 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | Docs | Class Javadoc and constants; `FEATURES.md`. |
 | Tests | `HttpIntrospectionClientCacheTest` (8, new, real JDK `HttpServer` on loopback counting the calls per token): 5 000 unknown tokens leave an active entry that is read in between cached (one call; before: two); LRU order with four entries; 16 concurrent look-ups make one call (before: 16) and share a 503; the inactive bound and TTL; inactive entries never take active places; the bounds are checked. `HttpIntrospectionRevocationTest` unchanged. |
 
+### The OIDC session registry keeps other users reachable when it is full (SC074, CWE-770, CWE-613, decision SC074-D1)
+
+| Area | Change |
+|---|---|
+| Cause | `InMemorySessionRegistry` evicted the oldest registration of the whole registry once its bound was reached. A user who signed in often enough - or a script with one account - displaced the sessions of every other subject, whose back-channel and front-channel logout then found nothing to terminate. `terminate` also walked every entry. |
+| `InMemorySessionRegistry` (`jCustos-identity-oidc`), behaviour change | At most `DEFAULT_MAX_SESSIONS_PER_SUBJECT` (64) sessions per subject, at most 100 000 in total. A subject at its own bound displaces only its own oldest session; a full registry refuses the new registration and touches no other entry. New two-argument constructor `(maxSessions, maxSessionsPerSubject)` (`@since 00.87.00`); the one-argument constructor caps the per-subject bound at `min(64, maxSessions)`. Refusals and displacements log one WARN line per code and minute with the bound and the suppressed count, never a session id or subject. `terminate` removes exactly the matched entries. |
+| `SessionRegistry` (`jCustos-core`), new API | `tryRegister(...)` returns `Result<SessionRegistration, SessionRegistryRefusal>` (`@ExperimentalJCustosApi`, `@since 00.87.00`); `SessionRegistration.displacedSessionId()` names a displaced own session, `SessionRegistryRefusal.CAPACITY_EXCEEDED` is `oidc/session-registry-capacity-exceeded`. The default implementation calls `register` and reports success, so existing implementations compile unchanged. `register` throws `IllegalStateException` with that code when the registry refuses (decision SC074-D1). |
+| Testkit | `SessionRegistryContract` (`jCustos-persistence-testkit`): termination by `sid` and subject, unregister, a foreign session survives a flood, a full registry refuses; `newBoundedRegistry(int, int)` must be bound (SB89). |
+| Skill | `jcustos-vaadin-oidc-hardening`: `VaadinBackChannelSessionRegistry` registers through `tryRegister`, ends a displaced session (revocation, then invalidation) and invalidates a refused one; the static `register(..., WrappedSession)` returns the `Result`. |
+| Docs | Javadoc of `SessionRegistry`, `InMemorySessionRegistry`; `docs/dx/5-minute-setup-oidc.md`; skill `SKILL.md`; `FEATURES.md`. |
+| Tests | `InMemorySessionRegistryCapacityTest` (8, new; a known id moved to a subject at its bound displaces that subject's oldest), `InMemorySessionRegistryContractTest` (5, new), `InMemorySessionRegistryTest` (bounded registrations through `tryRegister`), `LogoutHardeningTest.subjectFloodKeepsVictimReachable` (real `BackChannelLogoutReceiver`), `BackChannelRegistrySkillTemplateTest` (refused and displaced sessions are invalidated). |
+
+### The token-exchange cache holds its bound under concurrent writes (SC075, CWE-367)
+
+| Area | Change |
+|---|---|
+| Cause | `InMemoryTokenExchangeCache` checked the size and evicted in separate steps on a concurrent map, so parallel `put` calls overshot the bound without limit, and eviction scanned the whole map. |
+| `InMemoryTokenExchangeCache` (`jCustos-propagation-oidc`), behaviour change | `get`, `put` and `clear` are synchronised; an expiry index orders the entries. At the bound the expired entries are dropped first, then the entry expiring soonest. `put` rejects `null` key, value and expiry. |
+| `TokenExchangeCache` | Javadoc: implementations must be thread-safe. |
+| Docs | Javadoc; `docs/dx/5-minute-setup-propagation.md`; `FEATURES.md`. |
+| Tests | `InMemoryTokenExchangeCacheConcurrencyTest` (new): 16 threads with 2 000 keys each keep exactly the bound (repeated 20 times); default bound; expired first, soonest expiry next; overwrite; concurrent `get`/`put`/`clear`; end to end through `TokenExchangeStrategy`. |
+
+### Propagation strategies check the type of the token they forward (SC077, CWE-20, CWE-522, decision SC077-D1)
+
+| Area | Change |
+|---|---|
+| Cause | `TokenExchangeStrategy` and `ClientCredentialsStrategy` forwarded whatever `access_token` the endpoint returned as a bearer header and cached it, whether `token_type` said `Bearer` or `DPoP` and whether `issued_token_type` named a refresh token or an id token. The exchange did not ask for an access token either. |
+| `TokenExchangeStrategy`, `ClientCredentialsStrategy` (`jCustos-propagation-oidc`), behaviour change | The exchange sends `requested_token_type=urn:ietf:params:oauth:token-type:access_token` (RFC 8693 §2.1) and refuses an `issued_token_type` other than `access_token` or `jwt`. Both strategies refuse a `token_type` other than `Bearer` (case-insensitive, RFC 6749 §7.1). A type field that is present but no JSON string (`null`, a number, an array, an object) is refused like a wrong value, and an issued `jwt` is accepted only with an explicit `token_type` of `Bearer` (RFC 8693 §3: a JWT is not necessarily an access token). A refused token is neither forwarded nor cached; the messages carry no token and no received type. A response that leaves a field out entirely is accepted and logged once per strategy as a WARN (`propagation/token-type-unconfirmed`, host and field only); whether that becomes an error later is decision SC077-D1. |
+| `JsonResponse` (`jCustos-propagation-oidc`), removed | The class was deprecated since 00.84.00 and unused; use `BoundedJson`. |
+| Docs | Class Javadoc; `docs/dx/5-minute-setup-propagation.md` (section 7 uses `ClientAuthentication`); `FEATURES.md`. |
+| Tests | `TokenTypeVerificationTest` (12, new, real JDK `HttpServer` token endpoint): requested type sent; refresh token, id token, DPoP and SAML refused and not cached; `token_type` as `null`, number, array or object and `issued_token_type` as array or `null` refused and not cached, for both strategies; a `jwt` without `token_type` refused; lower-case `bearer` and `jwt` with `Bearer` accepted; missing fields accepted with one warning; a cached token is still served. |
+
+### The private_key_jwt signer is never chosen by class-path order (SC076, CWE-427, decision SC076-D1)
+
+| Area | Change |
+|---|---|
+| Cause | `JwtSigners` took the first `JwtSigner` the service loader found and memoised it in a holder class - including the absence of one. A second provider on the class path received the client's private key without notice; a first call on a thread whose context class loader could not see `jCustos-jwt` disabled `private_key_jwt` until restart; a broken registration surfaced as `ExceptionInInitializerError`, then `NoClassDefFoundError`. |
+| `JwtSigners` / `OAuth2FormPost` (`jCustos-core`), behaviour change | The candidates are collected without instantiation (thread context class loader, then the loader of `JwtSigner`; one per class name). Exactly one is used and remembered; none is `oauth2/no-jwt-signer`, more than one `oauth2/jwt-signer-ambiguous` naming them, a broken registration `oauth2/jwt-signer-unloadable` - each an `IllegalStateException`, no request is sent, nothing negative is remembered. |
+| `AbstractJCustosBootstrap` (`jCustos-dx`), behaviour change | Two or more `JwtValidatorFactory` implementations are the ERROR `jwt/factory-ambiguous` (new `FindingCode`, all modes), and no validator is installed. |
+| `JwtDiagnosticContributor` (`jCustos-jwt`) | Reports `oauth2/jwt-signer-ambiguous` with the class names when more than one signer is visible. |
+| Docs | Javadoc of `JwtSigners`, `OAuth2FormPost.post`, `JwtDiagnosticContributor`, `FindingCode`; `FEATURES.md`. An explicit signer per client (`PrivateKeyJwt.withSigner`) is deferred (decision SC076-D1). |
+| Tests | `JwtSignerResolutionTest` (6, new, `jCustos-core` loaded afresh per case, real `NimbusJwtSigner`, a second real signer, JDK `HttpServer`): two providers refused without a request or a `sign` call; no remembered failure, the second call signs a verifiable RS256 assertion; a broken registration reported on each call; one provider signs; the diagnostic, pinned to the code the core producer throws. `JwtBootstrapTest` (+2): two factories ambiguous, one factory registered twice is used. `OAuth2FormPostTest.privateKeyJwtWithoutSigner` unchanged. |
+
+### Methods without @PropagateToken no longer send an enclosing call's token (SC078, CWE-441, decision SC078-D1)
+
+| Area | Change |
+|---|---|
+| Cause | A gateway method without `@PropagateToken` ran without a scope. Called from inside the annotated call of another gateway on the same thread, its HTTP client sent the enclosing call's token to its own service - although an annotated method with a refused audience sent nothing since SB56. |
+| `PropagatingProxy` (`jCustos-propagation`), behaviour change | An unannotated method runs in an empty `OutboundHeaderContext` scope; the enclosing header is restored afterwards, also after a throw. `Object` methods go straight through. |
+| `PropagateTokenProcessor` (`jCustos-propagation-processor`), behaviour change | The generated `<Type>Propagating` opens its scopes with itself as owner. An unannotated override calls `super` directly only when the innermost scope belongs to the same wrapper instance (a call through `this` from an annotated method); otherwise it runs in an empty scope. Takes effect when the consumer recompiles. |
+| `OutboundHeaderContext` (`jCustos-core`), new API | `open(Optional<HeaderValue>, Object owner)` and `isInnermostScopeOwnedBy(Object)` (`@ExperimentalJCustosApi`, `@since 00.87.00`); a scope restores the enclosing owner when it closes. |
+| Docs | Javadoc of `OutboundHeaderContext`, `PropagatingProxy`, `PropagateTokenProcessor`; `docs/dx/5-minute-setup-propagation.md` section 4; `FEATURES.md`. |
+| Tests | `PropagatingProxyNestedCallTest.nestedUnannotatedCall_sendsNoHeader` (two JDK `HttpServer`s, real store and `PassThroughStrategy`); `PropagateTokenProcessorUnannotatedNestedCallTest` (4, new, wrapper generated in-process): `this` delegation keeps the header, another wrapper instance and a foreign scope send none, the outer header is restored after a throw, a direct call sends none. |
+
 ### The abuse detection counts an IPv6 client for its /64 (SL033)
 
 | Area | Change |
@@ -2991,6 +3045,10 @@ maintainer's confirmation:
 | SC070-D1 (`22a28a71`) | Does the public constructor `Auth0Profile(String)` check its namespace as `forNamespace` does? | (a) Yes, `https` only, `IllegalArgumentException` (recommended, proposed) |
 | SC072-D1 (`9ce7f8b4`) | Does the GitHub mapper compare a present `iss` for `INSTANCE` with github.com as well? | (a) Yes, for `INSTANCE` (`github.com`, `api.github.com`) and `forHost` (recommended, proposed) |
 | SC073-D1 (`60ca691a`) | Does `HttpIntrospectionClient` limit concurrent introspections with a semaphore? | (a) No; single flight and separate caches, throttling belongs in front of the resource server (recommended, proposed) |
+| SC074-D1 (`465131a2`) | What does `register(...)` do when the full `InMemorySessionRegistry` refuses? | (a) Throw `IllegalStateException` with `oidc/session-registry-capacity-exceeded`; `tryRegister` returns the refusal as `Result` (recommended, proposed) |
+| SC076-D1 (`847e682a`) | Is an explicit `JwtSigner` per client (`PrivateKeyJwt.withSigner`) added now? | (b) Deferred; two providers fail closed with `oauth2/jwt-signer-ambiguous` (recommended, proposed) |
+| SC077-D1 (`2ba4bd02`) | Is a response without `token_type` or `issued_token_type` refused in future? | (c) Not in 00.87.00 (an absent field is accepted with one WARN, every explicit foreign or non-string value is refused); strict by default from 00.88.00 with an explicit opt-out (recommended, proposed) |
+| SC078-D1 (`7db5dda0`) | Which header does an unannotated method of a propagation wrapper see? | (c) None, except through `this` from an annotated method of the same generated wrapper instance (scope owner) (recommended, proposed) |
 
 ## Upgrading
 
@@ -4969,3 +5027,39 @@ deploying, check:
 - **Introspection cache (SC073).** Inactive introspection results are cached for at most
   30 seconds instead of 60 and in a map of their own; a waiting caller of a concurrent look-up
   receives the leader's result, including an endpoint error. No code change is needed.
+- **OIDC session registry (SC074).** `InMemorySessionRegistry.register(...)` throws
+  `IllegalStateException` (`oidc/session-registry-capacity-exceeded`) when the registry is full
+  instead of evicting another subject's session, and a subject keeps at most 64 sessions - its
+  65th displaces its own oldest. Register through `tryRegister(...)` and handle the refusal (end
+  the new session); a displaced session id is returned so that its HTTP session can be ended.
+  **Call `unregister(sessionId)` whenever a session ends** (logout, timeout, invalidation):
+  entries leave the registry only through `terminate` and `unregister`, and the old eviction no
+  longer clears dead sessions, so a registry without a session-end hook fills up and then
+  refuses every new login until restart. Vaadin applications wire `VaadinSessionRegistryCleanup`;
+  servlet applications without Vaadin use an `HttpSessionListener` whose `sessionDestroyed`
+  calls `unregister`; REST services call it where their own session store deletes or expires a
+  session. The bound is deliberately fail-closed and trades availability for reachable logout:
+  with the defaults about 1 563 accounts at 64 sessions each fill the registry and block all
+  further logins - size `maxSessions` above the peak of concurrent sessions, lower
+  `maxSessionsPerSubject` where needed and alert on `oidc/session-registry-capacity-exceeded`
+  (see `docs/dx/5-minute-setup-oidc.md`).
+  Projects rendered from the `jcustos-vaadin-oidc-hardening` skill re-render
+  `VaadinBackChannelSessionRegistry`: its static `register(..., WrappedSession)` now returns a
+  `Result`. Own `SessionRegistry` implementations compile unchanged.
+- **Token-exchange cache (SC075).** No code change is needed; an own `TokenExchangeCache` must be
+  thread-safe.
+- **Token type of minted tokens (SC077).** A token server that returns a `token_type` other than
+  `Bearer`, or an `issued_token_type` other than an access token or a JWT, now makes the
+  propagation fail instead of forwarding that token; so does a type field that is `null` or no
+  string, and an issued JWT without `token_type: Bearer`; a server that rejects the added
+  `requested_token_type` parameter must accept it (RFC 8693). `JsonResponse` is removed: use
+  `BoundedJson.parseObject`, `BoundedJson.string` and `BoundedJson.integer`.
+- **JwtSigner and JwtValidatorFactory providers (SC076).** With two `JwtSigner` providers on the
+  class path `private_key_jwt` fails with `oauth2/jwt-signer-ambiguous`, and two
+  `JwtValidatorFactory` implementations end the `.jwt(j -> j.jwksUri(...))` bootstrap with the
+  ERROR `jwt/factory-ambiguous`; remove all but one. A broken registration is reported as
+  `oauth2/jwt-signer-unloadable` instead of a linkage error.
+- **Unannotated gateway methods (SC078).** A method without `@PropagateToken` no longer sees the
+  header of an enclosing annotated call of another gateway. Annotate a method that must send a
+  token; delegation through `this` within a generated `<Type>Propagating` keeps working.
+  Recompile consumers of the annotation processor.

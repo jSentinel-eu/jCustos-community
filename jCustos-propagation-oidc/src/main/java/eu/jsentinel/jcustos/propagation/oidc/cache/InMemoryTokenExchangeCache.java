@@ -14,21 +14,32 @@ package eu.jsentinel.jcustos.propagation.oidc.cache;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
+import java.util.TreeSet;
 
 /**
  * In-process {@link TokenExchangeCache}. Soft-skew TTL — entries are
  * considered expired {@code skewSeconds} before their advertised
  * {@code expiresAt}.
  * <p>
- * Bounded (JS-SEC-015 / CWE-770): the map is capped at {@code maxEntries}; a
- * {@code put} over the bound first sweeps expired entries and then evicts the
- * soonest-to-expire one, so a high-churn / rotating-token workload cannot grow
- * it without limit or keep expired access tokens resident indefinitely. (Access
- * tokens are {@code String}s and cannot be zeroized; eviction drops the
- * reference for GC.)
+ * Bounded (JS-SEC-015 / CWE-770): the map holds at most {@code maxEntries}
+ * entries; a {@code put} of a new key at the bound first drops every expired
+ * entry and then, if still at the bound, the entry that expires soonest, so a
+ * high-churn / rotating-token workload cannot grow it without limit or keep
+ * expired access tokens resident indefinitely. (Access tokens are
+ * {@code String}s and cannot be zeroised; eviction drops the reference for GC.)
+ * <p>
+ * Thread-safe (SC075, CWE-367, since 00.87.00): check, sweep, eviction and
+ * insertion are one critical section, and an expiry index keeps each of them
+ * logarithmic, so {@code size()} never exceeds {@code maxEntries}, also under
+ * concurrent {@code put} calls from request threads. Until 00.87.00 the steps
+ * were separate operations on a concurrent map: simultaneous misses evicted
+ * the same entry or none and all inserted, and the map grew far past the bound.
+ * No call holds the lock during I/O - the token endpoint is called outside the
+ * cache.
  *
  * @since 00.74.00
  */
@@ -40,10 +51,23 @@ public final class InMemoryTokenExchangeCache implements TokenExchangeCache {
   /** Default upper bound on cached entries (JS-SEC-015). */
   public static final int DEFAULT_MAX_ENTRIES = 10_000;
 
-  private final ConcurrentMap<String, CachedEntry> entries = new ConcurrentHashMap<>();
+  /** Orders the expiry index: soonest expiry first, insertion order on a tie. */
+  private static final Comparator<Slot> BY_EXPIRY =
+      Comparator.comparing((Slot slot) -> slot.entry().expiresAt())
+          .thenComparingLong(Slot::sequence);
+
+  /** Guarded by {@code this}. */
+  private final Map<String, Slot> entries = new HashMap<>();
+  /** The slots of {@link #entries}, soonest expiry first; guarded by {@code this}. */
+  private final TreeSet<Slot> byExpiry = new TreeSet<>(BY_EXPIRY);
   private final Clock clock;
   private final long skewSeconds;
   private final int maxEntries;
+  /** Tie-breaker of the expiry index; guarded by {@code this}. */
+  private long nextSequence;
+
+  private record Slot(String key, CachedEntry entry, long sequence) {
+  }
 
   public InMemoryTokenExchangeCache() {
     this(Clock.systemUTC(), DEFAULT_SKEW_SECONDS, DEFAULT_MAX_ENTRIES);
@@ -63,43 +87,60 @@ public final class InMemoryTokenExchangeCache implements TokenExchangeCache {
   }
 
   @Override
-  public Optional<CachedEntry> get(String key) {
-    CachedEntry e = entries.get(key);
-    if (e == null) return Optional.empty();
-    Instant nowSkewed = Instant.now(clock).plusSeconds(skewSeconds);
-    if (!nowSkewed.isBefore(e.expiresAt())) {
-      entries.remove(key, e);
+  public synchronized Optional<CachedEntry> get(String key) {
+    Slot slot = entries.get(key);
+    if (slot == null) return Optional.empty();
+    if (!nowSkewed().isBefore(slot.entry().expiresAt())) {
+      remove(slot);
       return Optional.empty();
     }
-    return Optional.of(e);
+    return Optional.of(slot.entry());
   }
 
   @Override
-  public void put(String key, CachedEntry value) {
-    // JS-SEC-015 (CWE-770): keep the map bounded. Sweep expired entries first,
-    // then evict the soonest-to-expire if still at the cap, before inserting.
-    if (entries.size() >= maxEntries && !entries.containsKey(key)) {
-      sweepExpired();
+  public synchronized void put(String key, CachedEntry value) {
+    Objects.requireNonNull(key, "key");
+    Objects.requireNonNull(value, "value");
+    Objects.requireNonNull(value.expiresAt(), "value.expiresAt");
+    // JS-SEC-015 (CWE-770), SC075 (CWE-367): one critical section keeps the bound hard.
+    Slot previous = entries.get(key);
+    if (previous != null) {
+      // overwriting a key never evicts another entry
+      remove(previous);
+    } else if (entries.size() >= maxEntries) {
+      dropExpired(nowSkewed());
       if (entries.size() >= maxEntries) {
-        evictSoonestToExpire();
+        remove(byExpiry.first());
       }
     }
-    entries.put(key, value);
-  }
-
-  private void sweepExpired() {
-    Instant nowSkewed = Instant.now(clock).plusSeconds(skewSeconds);
-    entries.values().removeIf(e -> !nowSkewed.isBefore(e.expiresAt()));
-  }
-
-  private void evictSoonestToExpire() {
-    entries.entrySet().stream()
-        .min(Comparator.comparing(e -> e.getValue().expiresAt()))
-        .ifPresent(e -> entries.remove(e.getKey(), e.getValue()));
+    Slot slot = new Slot(key, value, nextSequence++);
+    entries.put(key, slot);
+    byExpiry.add(slot);
   }
 
   @Override
-  public void clear() {
+  public synchronized void clear() {
     entries.clear();
+    byExpiry.clear();
+  }
+
+  /** @return the number of cached entries, for tests; never more than {@code maxEntries} */
+  synchronized int size() {
+    return entries.size();
+  }
+
+  private Instant nowSkewed() {
+    return Instant.now(clock).plusSeconds(skewSeconds);
+  }
+
+  private void dropExpired(Instant nowSkewed) {
+    while (!byExpiry.isEmpty() && !nowSkewed.isBefore(byExpiry.first().entry().expiresAt())) {
+      remove(byExpiry.first());
+    }
+  }
+
+  private void remove(Slot slot) {
+    entries.remove(slot.key());
+    byExpiry.remove(slot);
   }
 }

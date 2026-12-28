@@ -2368,6 +2368,59 @@ by the waiting callers and not cached. Expired entries are removed when read. A 
 takes the TTL and both bounds. No limit on concurrent introspections of different tokens
 (decision SC073-D1).
 
+### OIDC session registry: per-subject and global bound (SC074, since 00.87.00)
+
+`InMemorySessionRegistry` (identity-oidc) keeps at most 64 sessions per subject
+(`DEFAULT_MAX_SESSIONS_PER_SUBJECT`) and 100 000 in total. A subject at its own bound displaces
+only its own oldest session; a full registry refuses the new registration instead of evicting
+another subject's session, so a flood under one account no longer makes other users'
+back-channel logout miss (CWE-770, CWE-613). New `SessionRegistry.tryRegister(...)` returns
+`Result<SessionRegistration, SessionRegistryRefusal>` (`@ExperimentalJCustosApi`); the refusal
+carries `oidc/session-registry-capacity-exceeded`. `register(...)` throws `IllegalStateException`
+with that code (decision SC074-D1). Refusals and displacements log one WARN line per minute
+without session ids or subjects. The testkit gains `SessionRegistryContract`; the
+`jcustos-vaadin-oidc-hardening` skill template ends a displaced session and invalidates a
+refused one.
+
+### Token-exchange cache: one lock, a real bound (SC075, since 00.87.00)
+
+`InMemoryTokenExchangeCache` (propagation-oidc) is synchronised and keeps an expiry index, so
+concurrent `put` calls can no longer exceed the bound (CWE-367); at the bound the expired
+entries go first, then the entry expiring soonest. `TokenExchangeCache` implementations must be
+thread-safe.
+
+### Token endpoint: token type checked (SC077, since 00.87.00)
+
+`TokenExchangeStrategy` sends `requested_token_type=urn:ietf:params:oauth:token-type:access_token`
+(RFC 8693) and refuses a response whose `issued_token_type` is neither `access_token` nor `jwt`.
+Both it and `ClientCredentialsStrategy` refuse a `token_type` other than `Bearer`
+(case-insensitive), so a refresh token, an id token or a DPoP-bound token is never forwarded as a
+bearer header and never cached (CWE-20, CWE-522). A type field that is present but no JSON string
+(`null`, a number, an array, an object) is refused as well, and an issued `jwt` needs an explicit
+`token_type` of `Bearer`. A field that is absent is accepted with one WARN line per strategy
+(decision SC077-D1). The deprecated `JsonResponse` (propagation-oidc) is removed; use `BoundedJson`.
+
+### JwtSigner: exactly one provider (SC076, since 00.87.00)
+
+The `private_key_jwt` form-`POST` (core) hands the client key only to the one visible
+`JwtSigner` provider: more than one is `oauth2/jwt-signer-ambiguous` naming them, a broken
+registration `oauth2/jwt-signer-unloadable`, none `oauth2/no-jwt-signer`; no request is sent in
+any of these cases (CWE-427). Only a positive result is remembered, and a thread whose context
+class loader cannot see `jCustos-jwt` falls back to the loader of `JwtSigner`, so one call on the
+wrong thread no longer disables the method until restart. `JwtDiagnosticContributor` (jwt) reports
+`oauth2/jwt-signer-ambiguous`; the bootstrap reports two `JwtValidatorFactory` implementations as
+the ERROR `jwt/factory-ambiguous` and installs no validator. An explicit signer per client is
+deferred (decision SC076-D1).
+
+### Token propagation: unannotated methods send no header (SC078, since 00.87.00)
+
+`PropagatingProxy` (propagation) runs a method without `@PropagateToken` in an empty
+`OutboundHeaderContext` scope, and the generated `<Type>Propagating` wrapper (propagation-processor)
+does so unless the method is called through `this` from an annotated method of the same wrapper
+instance (CWE-441). New `OutboundHeaderContext.open(Optional, Object)` and
+`isInnermostScopeOwnedBy(Object)` (`@ExperimentalJCustosApi`) carry that scope owner (decision
+SC078-D1).
+
 ### Security keys over REST: ceremony endpoints and interim token (S10a)
 
 The REST half of the security-key ceremonies (Architecture-WebAuthn 5.1-5.4, 6.7, 6.10, 7.2).
