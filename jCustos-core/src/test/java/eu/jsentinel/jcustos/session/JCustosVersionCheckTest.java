@@ -71,11 +71,11 @@ class JCustosVersionCheckTest {
   }
 
   @Test
-  @DisplayName("snapshot ahead of current (after reset) is also Drifted")
-  void snapshotAheadAfterResetIsDrifted() {
-    InMemoryJCustosVersionStore store = new InMemoryJCustosVersionStore();
-    JCustosVersion snapshot = store.increment(ALICE_KEY); // current → 1
-    store.reset(ALICE_KEY);                                 // current → 0
+  @DisplayName("snapshot ahead of current (issued by an earlier process) is also Drifted")
+  void snapshotAheadIsDrifted() {
+    InMemoryJCustosVersionStore earlier = new InMemoryJCustosVersionStore();
+    JCustosVersion snapshot = earlier.increment(ALICE_KEY); // 1 in the earlier process
+    InMemoryJCustosVersionStore store = new InMemoryJCustosVersionStore(); // restarted: 0
 
     JCustosVersionCheck check = new JCustosVersionCheck(store);
     JCustosVersionStatus status = check.check(ALICE_KEY, snapshot);
@@ -83,6 +83,19 @@ class JCustosVersionCheckTest {
     assertTrue(status.isDrifted());
     assertEquals(new JCustosVersion(1L), status.snapshot());
     assertEquals(JCustosVersion.INITIAL, status.current());
+  }
+
+  @Test
+  @DisplayName("SL054: after increment and reset neither the refused snapshot nor the bumped one is current")
+  void resetDoesNotReviveRefusedSnapshot() {
+    InMemoryJCustosVersionStore store = new InMemoryJCustosVersionStore();
+    JCustosVersionCheck check = new JCustosVersionCheck(store);
+    JCustosVersion initial = store.current(ALICE_KEY);
+    JCustosVersion bumped = store.increment(ALICE_KEY);
+    store.reset(ALICE_KEY);
+
+    assertTrue(check.check(ALICE_KEY, initial).isDrifted(), "INITIAL is current again");
+    assertTrue(check.check(ALICE_KEY, bumped).isDrifted(), "the reset left the snapshot valid");
   }
 
   @Test

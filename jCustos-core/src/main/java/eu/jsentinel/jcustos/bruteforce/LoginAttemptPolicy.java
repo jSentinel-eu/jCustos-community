@@ -83,7 +83,9 @@ public interface LoginAttemptPolicy {
    * a refusal because the throttle's table is full with the scope
    * {@link #AUDIT_SCOPE_CAPACITY} - at most one event per locked key (or per policy for the
    * capacity) and second, carrying the number of refusals it stands for in
-   * {@code eventsInWindow}. A caller - {@code LoginView}, {@code StandaloneLoginFlow}, the REST
+   * {@code eventsInWindow}. Since 00.87.00 (SL012) the in-memory throttles also refuse an attempt
+   * that would create a new counter key once its client address has used up its budget of new
+   * keys for the window, audited with the scope {@link #AUDIT_SCOPE_NEW_KEY_BUDGET}. A caller - {@code LoginView}, {@code StandaloneLoginFlow}, the REST
    * adapters - publishes no event of its own for such a refusal. Until 00.87.00 a refusal left no
    * audit event, so an attack that went on during a lockout was invisible in the audit trail.
    *
@@ -128,6 +130,32 @@ public interface LoginAttemptPolicy {
    */
   @ExperimentalJCustosApi
   String AUDIT_SCOPE_FAILURE_NOT_RECORDED = "login:failure-not-recorded";
+
+  /**
+   * Audit scope under which {@link InMemoryLoginAttemptPolicy} and
+   * {@link InMemoryLoginAttemptStore} audit the attempts they refuse because the client address
+   * has used up its budget of new counter keys for the window: {@value} (SL012, CWE-307,
+   * CWE-770). The event's {@code subjectId} is the address bucket, its {@code limit} the budget,
+   * its {@code window} the failure window and its {@code eventsInWindow} the refusals it stands
+   * for.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  String AUDIT_SCOPE_NEW_KEY_BUDGET = "login:new-key-budget";
+
+  /**
+   * Audit scope under which {@link InMemoryLoginAttemptPolicy} and
+   * {@link InMemoryLoginAttemptStore} audit counters their bound evicted while they still held
+   * failures or a lockout level: {@value} (SL012). The event names no subject; its
+   * {@code limit} is the table bound, its {@code eventsInWindow} the number of such evictions it
+   * stands for. The WARN line {@code bruteforce/counter-evicted} is logged at most once a minute
+   * alongside.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  String AUDIT_SCOPE_COUNTER_EVICTED = "login:counter-evicted";
 
   /**
    * Reports whether {@code context} is locked out right now, without

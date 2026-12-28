@@ -42,7 +42,10 @@ public interface LogoutListener {
    * listener is invoked once per session id in the registry.
    *
    * @param subjectId subject being logged out
-   * @param sessionId session being logged out; may be {@code null} when
+   * @param sessionId the session reference it was registered under (JS-SEC-117, SL056: a
+   *                  non-secret reference such as {@code SessionRef.of(id)} or a token id; the
+   *                  listener resolves the live session or token through it); may be
+   *                  {@code null} when
    *                  the caller did not supply a current session id
    *                  (e.g. background-thread logout), and for
    *                  {@link LogoutScope#AllSessionsOfSubject AllSessionsOfSubject}

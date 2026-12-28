@@ -26,6 +26,12 @@ import static java.util.Objects.requireNonNull;
  * In-memory {@link JCustosVersionStore} backed by a
  * {@link ConcurrentHashMap}. Atomic increments through
  * {@link ConcurrentHashMap#compute(Object, java.util.function.BiFunction)}.
+ *
+ * <p><strong>Process-scoped (SL054).</strong> The counters live in the heap and start again at
+ * {@link JCustosVersion#INITIAL} after a restart; {@link #isProcessScoped()} is {@code true}.
+ * Use the store only next to sessions and tokens that end with the process; a session or token
+ * kept in a persistent store across a restart would match a fresh counter again. Use a
+ * persistent version store, such as the Eclipse-Store one, next to persistent sessions.
  */
 @ExperimentalJCustosApi
 public final class InMemoryJCustosVersionStore implements JCustosVersionStore {
@@ -51,9 +57,24 @@ public final class InMemoryJCustosVersionStore implements JCustosVersionStore {
         prev == null ? JCustosVersion.INITIAL.next() : prev.next());
   }
 
+  /**
+   * Raises the version like {@link #increment(JCustosVersionKey)} (SL054); it never goes back
+   * to {@link JCustosVersion#INITIAL}.
+   *
+   * @param key tenant + subject; must not be {@code null}
+   */
   @Override
   public void reset(JCustosVersionKey key) {
-    requireNonNull(key, "key must not be null");
-    versions.remove(key);
+    increment(key);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @return always {@code true}
+   */
+  @Override
+  public boolean isProcessScoped() {
+    return true;
   }
 }

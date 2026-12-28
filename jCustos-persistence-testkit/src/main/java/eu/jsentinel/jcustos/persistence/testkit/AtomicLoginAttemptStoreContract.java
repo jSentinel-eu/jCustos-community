@@ -74,6 +74,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * eviction - fails them; until 00.84.x it passed every test of this contract. So does a
  * store that, once full, refuses every new key although it holds unlocked counters it could
  * evict: one failed login per fresh user name would lock every new user out for a window.
+ * Since 00.87.00 (SL012) a counter one failure short of its threshold must survive such a
+ * spray as well: a store that evicts by age alone would let a flood of throwaway names reset
+ * the counter of the account under attack, round after round.
  *
  * <p>A store that passes this contract gives
  * {@code StoreBackedLoginAttemptPolicy} its full guarantees. A store that
@@ -447,6 +450,47 @@ public interface AtomicLoginAttemptStoreContract extends LoginAttemptStoreContra
     Instant afterWindow = t0.plusSeconds(1).plus(limits.window());
     assertFalse(store.tryBeginAttempt(newcomer, afterWindow, limits).blocked(),
         "once the lockouts and their window are over there is room again");
+  }
+
+  @Test
+  @DisplayName("SL012 (CWE-307): at the bound a counter one failure short of its threshold survives a spray of three times as many throwaway names, and the next failure locks it")
+  default void sl012CounterBelowThresholdSurvivesAKeySpray() {
+    int maxKeys = 12;
+    LoginAttemptStore store = StoreBound.requireBounded(newBoundedStore(maxKeys));
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    SharedTime time = new SharedTime(t0);
+    LoginAttemptConfiguration config = new LoginAttemptConfiguration(3, Duration.ofMinutes(10),
+        Duration.ofMinutes(5), Duration.ofMinutes(5));
+    LoginAttemptPolicy policy = new StoreBackedLoginAttemptPolicy(store, config, TenantId.DEFAULT,
+        time.node(Duration.ZERO), SubjectKeyCanonicalizer.defaults(),
+        NoopJCustosAuditService.INSTANCE);
+
+    // two guesses: the victim's tuple and account counters stand one failure short of a lockout
+    for (int i = 0; i < config.failureThreshold() - 1; i++) {
+      LoginAttemptContext guess = new LoginAttemptContext("victim", "10.0.0.1", null, time.now());
+      assertEquals(LoginAttemptDecision.allowed(), policy.beforeAttempt(guess), "guess " + (i + 1));
+      policy.recordFailure(guess);
+    }
+    // fresh names from fresh addresses, one failure each: two new keys per login, the victim's
+    // keys are the oldest. Until 00.87.00 the bound evicted them first and the victim's counter
+    // started afresh after every round of maxKeys / 2 throwaway logins.
+    for (int i = 0; i < 3 * maxKeys; i++) {
+      time.set(time.now().plusMillis(10));
+      LoginAttemptContext junk = new LoginAttemptContext("junk-" + i,
+          "10.9." + (i / 250) + "." + (i % 250), null, time.now());
+      assertEquals(LoginAttemptDecision.allowed(), policy.beforeAttempt(junk),
+          "sprayed login " + (i + 1) + ": " + StoreBound.UNLOCKED_KEYS_MAKE_ROOM);
+      policy.recordFailure(junk);
+    }
+    assertEquals(config.failureThreshold() - 1,
+        store.failureCount(LoginAttemptKey.forAccount(TenantId.DEFAULT, "victim")),
+        "the account key keeps the failures it held before the spray");
+
+    LoginAttemptContext last = new LoginAttemptContext("victim", "10.0.0.1", null, time.now());
+    assertEquals(LoginAttemptDecision.allowed(), policy.beforeAttempt(last), "the last guess");
+    policy.recordFailure(last);
+    assertLockedOut(policy, time, "victim", "10.0.0.1", "the guess that reaches the threshold");
+    assertLockedOut(policy, time, "victim", "10.0.0.9", "the account key from another address");
   }
 
   /** Fails unless {@code policy} refuses {@code user} from {@code address} right now. */

@@ -38,9 +38,9 @@ class InMemorySessionStoreContractTest implements SessionStoreContract {
     return new InMemorySessionStore();
   }
 
-  /** SB89: the in-memory session store has no bound on its records. */
+  /** SL053: since 00.87.00 the in-memory session store is bounded and passes the SB89 cases. */
   @Override
   public Optional<SessionStore> newBoundedStore(int maxRecords) {
-    return Optional.empty();
+    return Optional.of(new InMemorySessionStore(maxRecords));
   }
 }

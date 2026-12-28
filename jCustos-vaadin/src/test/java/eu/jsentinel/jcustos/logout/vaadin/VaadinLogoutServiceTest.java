@@ -148,6 +148,62 @@ class VaadinLogoutServiceTest {
   }
 
   @Test
+  @DisplayName("SL055: logoutAllSessions(admin, beta) clears the application registry for beta only")
+  void allSessions_tenantScopedRegistry() {
+    TenantId acme = TenantId.of("acme");
+    TenantId beta = TenantId.of("beta");
+    SubjectId admin = SubjectId.of("admin");
+    InMemorySubjectSessionRegistry registry = new InMemorySubjectSessionRegistry();
+    registry.register(acme, admin, "acme-1");
+    registry.register(beta, admin, "beta-1");
+    RecordingListener listener = new RecordingListener();
+    VaadinLogoutService<String> service = new VaadinLogoutService<>(
+        new RecordingSubjectStore(), String.class, new RecordingGateway(),
+        "/login", true, true, registry);
+    service.addListener(listener);
+
+    service.logoutAllSessions(admin, beta);
+
+    assertEquals(List.of("acme-1"), List.copyOf(registry.sessionsOf(acme, admin)),
+        "acme's admin keeps the session");
+    assertTrue(registry.sessionsOf(beta, admin).isEmpty());
+    assertEquals(1, listener.invocations.size());
+
+    service.logout(acme, admin, LogoutScope.AllSessionsOfSubject);
+    assertTrue(registry.sessionsOf(acme, admin).isEmpty(), "the tenant overload ends acme's");
+  }
+
+  @Test
+  @DisplayName("SL055: a registry without tenants refuses beta; the store records of beta are revoked all the same")
+  void allSessions_tenantlessRegistryRefusesButStoreIsRevoked() {
+    TenantId beta = TenantId.of("beta");
+    SubjectId admin = SubjectId.of("admin");
+    InMemorySessionStore sessions = new InMemorySessionStore();
+    Instant now = Instant.parse("2026-12-01T10:00:00Z");
+    sessions.save(new SessionRecord(SessionId.of(SessionRef.of("beta-live")), admin, beta, now,
+        now, JCustosVersion.INITIAL, SessionStatus.ACTIVE));
+    VaadinSessionRevocation.useSessionStore(sessions);
+    SubjectSessionRegistry tenantless = new SubjectSessionRegistry() {
+      @Override public void register(SubjectId subjectId, String sessionId) { }
+      @Override public void unregister(SubjectId subjectId, String sessionId) { }
+      @Override public java.util.Collection<String> sessionsOf(SubjectId subjectId) {
+        return List.of();
+      }
+      @Override public java.util.Collection<String> clearAll(SubjectId subjectId) {
+        throw new AssertionError("the tenant-less clearAll must not be used for beta");
+      }
+    };
+    VaadinLogoutService<String> service = new VaadinLogoutService<>(
+        new RecordingSubjectStore(), String.class, new RecordingGateway(),
+        "/login", true, true, tenantless);
+
+    assertThrows(UnsupportedOperationException.class,
+        () -> service.logoutAllSessions(admin, beta));
+    assertEquals(SessionStatus.REVOKED, sessions.findById(SessionId.of(SessionRef.of("beta-live")))
+        .orElseThrow().status(), "the refusal of the registry must not skip the store");
+  }
+
+  @Test
   @DisplayName("CurrentSession notifies SessionPolicy.onLogout")
   void currentSession_notifiesSessionPolicy() {
     RecordingSessionPolicy<String> policy = new RecordingSessionPolicy<>();

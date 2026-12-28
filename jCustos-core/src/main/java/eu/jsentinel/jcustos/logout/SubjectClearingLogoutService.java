@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -88,6 +89,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * SL057). In a Vaadin application use
  * {@code VaadinLogoutService}, which ends the sessions of the subject itself.
  *
+ * <p><strong>Tenants (SL055, since 00.87.00).</strong>
+ * {@link #logout(TenantId, SubjectId, LogoutScope)} and
+ * {@link #logoutWithOutcome(TenantId, SubjectId, LogoutScope)} clear the registry through
+ * {@link SubjectSessionRegistry#clearAll(TenantId, SubjectId)}, so only the sessions of the
+ * subject in that tenant are ended; the methods without a tenant clear the tenant the registry
+ * is bound to. Incomplete sessions are remembered per tenant and subject.
+ *
  * @param <U> subject type (only used when scope is CurrentSession,
  *            for the SubjectStore wipe)
  */
@@ -145,7 +153,11 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
    * SL057: sessions a listener failed for, per subject, in insertion order; guarded by itself.
    * The next logout of all sessions of the subject notifies the listeners for them again.
    */
-  private final Map<SubjectId, Set<String>> incomplete = new LinkedHashMap<>();
+  private final Map<Principal, Set<String>> incomplete = new LinkedHashMap<>();
+
+  /** SL055: a subject in a tenant; {@code tenant == null} is the registry's bound tenant. */
+  private record Principal(TenantId tenant, SubjectId subject) {
+  }
   private final RateLimitedWarning forgottenWarnings =
       new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
 
@@ -193,6 +205,40 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
   }
 
   /**
+   * Performs the logout of {@code subjectId} of {@code tenant} (SL055): as
+   * {@link #logout(SubjectId, LogoutScope)}, with the registry cleared through
+   * {@link SubjectSessionRegistry#clearAll(TenantId, SubjectId)}.
+   *
+   * @param tenant    the tenant of the subject; non-{@code null}
+   * @param subjectId subject to log out; non-{@code null}
+   * @param scope     scope of the logout; non-{@code null}
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public void logout(TenantId tenant, SubjectId subjectId, LogoutScope scope) {
+    logoutWithOutcome(tenant, subjectId, scope);
+  }
+
+  /**
+   * Performs the logout of {@code subjectId} of {@code tenant} like
+   * {@link #logoutWithOutcome(SubjectId, LogoutScope)}, with the registry cleared through
+   * {@link SubjectSessionRegistry#clearAll(TenantId, SubjectId)} (SL055).
+   *
+   * @param tenant    the tenant of the subject; non-{@code null}
+   * @param subjectId subject to log out; non-{@code null}
+   * @param scope     scope of the logout; non-{@code null}
+   * @return the outcome; never {@code null}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public LogoutOutcome logoutWithOutcome(TenantId tenant, SubjectId subjectId,
+                                         LogoutScope scope) {
+    Objects.requireNonNull(tenant, "tenant");
+    return outcome(tenant, subjectId, scope);
+  }
+
+  /**
    * Performs the logout like {@link #logout(SubjectId, LogoutScope)} and reports which
    * sessions every listener handled and which are incomplete (SL057).
    *
@@ -210,14 +256,22 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
    */
   @ExperimentalJCustosApi
   public LogoutOutcome logoutWithOutcome(SubjectId subjectId, LogoutScope scope) {
+    return outcome(null, subjectId, scope);
+  }
+
+  /** {@code tenant == null}: the tenant the registry is bound to. */
+  private LogoutOutcome outcome(TenantId tenant, SubjectId subjectId, LogoutScope scope) {
     Objects.requireNonNull(subjectId, "subjectId");
     Objects.requireNonNull(scope, "scope");
+    Principal principal = new Principal(tenant, subjectId);
 
     // SL057: the registry is cleared first, so a store-backed registry revokes the framework
     // session at once; the sessions a listener failed for earlier are targeted again.
     Collection<String> targetedSessions = switch (scope) {
       case CurrentSession -> currentSession();
-      case AllSessionsOfSubject -> withIncomplete(subjectId, registry.clearAll(subjectId));
+      case AllSessionsOfSubject -> withIncomplete(principal, tenant == null
+          ? registry.clearAll(subjectId)
+          : registry.clearAll(tenant, subjectId));
     };
 
     // Clear the subject from the local SubjectStore — only meaningful
@@ -246,7 +300,7 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
           ended.add(sessionId);
         } else {
           failed.add(sessionId);
-          rememberIncomplete(subjectId, sessionId);
+          rememberIncomplete(principal, sessionId);
         }
       }
     }
@@ -262,10 +316,10 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
   }
 
   /** The cleared sessions, then those an earlier logout left incomplete, each once. */
-  private Collection<String> withIncomplete(SubjectId subjectId, Collection<String> cleared) {
+  private Collection<String> withIncomplete(Principal principal, Collection<String> cleared) {
     Set<String> earlier;
     synchronized (incomplete) {
-      earlier = incomplete.remove(subjectId);
+      earlier = incomplete.remove(principal);
     }
     if (earlier == null) {
       return cleared;
@@ -276,16 +330,16 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
   }
 
   /** SL057 (CWE-770): bounded by subjects; the oldest is forgotten, with a rate-limited WARN. */
-  private void rememberIncomplete(SubjectId subjectId, String sessionId) {
+  private void rememberIncomplete(Principal principal, String sessionId) {
     boolean forgotten = false;
     synchronized (incomplete) {
-      if (!incomplete.containsKey(subjectId) && incomplete.size() >= MAX_INCOMPLETE_SUBJECTS) {
-        Iterator<SubjectId> oldest = incomplete.keySet().iterator();
+      if (!incomplete.containsKey(principal) && incomplete.size() >= MAX_INCOMPLETE_SUBJECTS) {
+        Iterator<Principal> oldest = incomplete.keySet().iterator();
         oldest.next();
         oldest.remove();
         forgotten = true;
       }
-      incomplete.computeIfAbsent(subjectId, key -> new LinkedHashSet<>()).add(sessionId);
+      incomplete.computeIfAbsent(principal, key -> new LinkedHashSet<>()).add(sessionId);
     }
     if (forgotten) {
       // no subject id and no session id - both are personal data, the latter a credential

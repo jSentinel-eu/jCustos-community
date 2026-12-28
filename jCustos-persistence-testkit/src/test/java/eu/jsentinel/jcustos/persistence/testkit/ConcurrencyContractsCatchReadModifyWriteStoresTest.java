@@ -81,7 +81,7 @@ class ConcurrencyContractsCatchReadModifyWriteStoresTest {
 
     assertDoesNotThrow(contract::firstIncrementFromInitial);
     assertDoesNotThrow(contract::incrementsMonotonic);
-    assertDoesNotThrow(contract::resetThenIncrement);
+    assertDoesNotThrow(contract::sl054ResetRaisesTheVersion);
     assertDoesNotThrow(contract::tenantPartOfKey);
 
     AssertionError race = assertThrows(AssertionError.class,
@@ -189,7 +189,7 @@ class ConcurrencyContractsCatchReadModifyWriteStoresTest {
     @Override
     public void reset(JCustosVersionKey key) {
       requireNonNull(key, "key must not be null");
-      versions.remove(key);
+      increment(key);
     }
   }
 

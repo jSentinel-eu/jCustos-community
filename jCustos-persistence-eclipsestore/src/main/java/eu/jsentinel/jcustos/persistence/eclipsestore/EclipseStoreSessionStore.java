@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.SessionEvictionOrder;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
@@ -58,6 +59,9 @@ import static java.util.Objects.requireNonNull;
  *       instead of forgetting a revocation.</li>
  * </ol>
  *
+ * <p>The order is {@link SessionEvictionOrder}, shared with {@code InMemorySessionStore} since
+ * 00.87.00 (SL053).</p>
+ *
  * <p>Records carry no expiry of their own — wrap the store in a
  * {@code SweepingSessionStore} to retire stale and terminal records by
  * policy.</p>
@@ -69,7 +73,7 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
    * {@link SessionRecord#lastActivityAt()}: 30 days, the default terminal retention of
    * {@link SweepingSessionStore}. Within it the record is never evicted for a new session.
    */
-  static final Duration REVOKED_RETENTION = SweepingSessionStore.DEFAULT_TERMINAL_RETENTION;
+  static final Duration REVOKED_RETENTION = SessionEvictionOrder.REVOKED_RETENTION;
 
   /** Capacity namespace of the refusal code {@code persistence/session-store-capacity-exceeded}. */
   static final String CAPACITY_NAMESPACE = "persistence/session-store";
@@ -153,11 +157,8 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
    *     revoked longer than {@link #REVOKED_RETENTION} ago
    */
   static boolean isRetired(SessionRecord record, Instant now) {
-    return switch (record.status()) {
-      case EXPIRED -> true;
-      case REVOKED -> !now.isBefore(record.lastActivityAt().plus(REVOKED_RETENTION));
-      case ACTIVE -> false;
-    };
+    // SL053: the rule lives in jCustos-core and is shared with InMemorySessionStore
+    return SessionEvictionOrder.isRetired(record, now);
   }
 
   @Override

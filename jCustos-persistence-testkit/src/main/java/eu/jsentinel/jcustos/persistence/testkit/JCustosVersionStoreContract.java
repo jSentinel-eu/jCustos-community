@@ -19,7 +19,9 @@ package eu.jsentinel.jcustos.persistence.testkit;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.JCustosVersionCheck;
 import eu.jsentinel.jcustos.session.JCustosVersionKey;
+import eu.jsentinel.jcustos.session.JCustosVersionStatus;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -30,7 +32,9 @@ import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Contract every {@link JCustosVersionStore} implementation must
@@ -49,6 +53,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * the restart, and the next increment continues from it. A durable store overrides
  * {@code reopen}, a store that lives as long as its process {@link #processScoped()}; a binding
  * that does neither fails it (see {@link StoreRestart}).</p>
+ *
+ * <p>Monotonic reset (SL054, since 00.87.00): {@code reset} raises the version like
+ * {@code increment} and never sets it back to {@link JCustosVersion#INITIAL}. The cases
+ * {@code resetReturnsToInitial} and {@code resetThenIncrement} of earlier versions asserted the
+ * opposite and are replaced: a store that still drops the counter fails
+ * {@code sl054ResetNeverRevivesARefusedSnapshot} and its ABA twin.</p>
  */
 @DisplayName("JCustosVersionStore — contract")
 public interface JCustosVersionStoreContract {
@@ -100,31 +110,48 @@ public interface JCustosVersionStoreContract {
   }
 
   @Test
-  @DisplayName("reset drops the counter; current returns INITIAL")
-  default void resetReturnsToInitial() {
+  @DisplayName("SL054: reset raises the version above every value issued before")
+  default void sl054ResetRaisesTheVersion() {
     JCustosVersionStore store = newStore();
     store.increment(key(ALICE));
-    store.increment(key(ALICE));
+    JCustosVersion before = store.increment(key(ALICE));
     store.reset(key(ALICE));
-    assertEquals(JCustosVersion.INITIAL, store.current(key(ALICE)));
+    assertTrue(store.current(key(ALICE)).value() > before.value(),
+        "reset set the version back: " + store.current(key(ALICE)));
+    assertEquals(new JCustosVersion(before.value() + 2), store.increment(key(ALICE)));
   }
 
   @Test
-  @DisplayName("reset followed by increment restarts at 1")
-  default void resetThenIncrement() {
+  @DisplayName("SL054: reset of an unknown key invalidates the INITIAL snapshot")
+  default void sl054ResetOfUnknownKeyInvalidatesInitial() {
     JCustosVersionStore store = newStore();
-    store.increment(key(ALICE));
-    store.increment(key(ALICE));
     store.reset(key(ALICE));
-    assertEquals(new JCustosVersion(1), store.increment(key(ALICE)));
+    assertEquals(new JCustosVersion(1), store.current(key(ALICE)));
   }
 
   @Test
-  @DisplayName("reset on an unknown key is a no-op")
-  default void resetUnknownIsNoOp() {
+  @DisplayName("SL054: a snapshot refused after an increment stays refused after a reset")
+  default void sl054ResetNeverRevivesARefusedSnapshot() {
     JCustosVersionStore store = newStore();
+    JCustosVersionCheck check = new JCustosVersionCheck(store);
+    JCustosVersion snapshot = store.current(key(ALICE));
+    store.increment(key(ALICE));
+    assertInstanceOf(JCustosVersionStatus.Drifted.class, check.check(key(ALICE), snapshot));
     store.reset(key(ALICE));
-    assertEquals(JCustosVersion.INITIAL, store.current(key(ALICE)));
+    assertInstanceOf(JCustosVersionStatus.Drifted.class, check.check(key(ALICE), snapshot),
+        "a reset made a refused snapshot current again");
+  }
+
+  @Test
+  @DisplayName("SL054: no ABA - increment, increment, reset, increment never revives snapshot 1")
+  default void sl054ResetHasNoAba() {
+    JCustosVersionStore store = newStore();
+    JCustosVersionCheck check = new JCustosVersionCheck(store);
+    JCustosVersion first = store.increment(key(ALICE));
+    store.increment(key(ALICE));
+    store.reset(key(ALICE));
+    store.increment(key(ALICE));
+    assertInstanceOf(JCustosVersionStatus.Drifted.class, check.check(key(ALICE), first));
   }
 
   @Test
@@ -224,6 +251,22 @@ public interface JCustosVersionStoreContract {
     assertEquals(new JCustosVersion(3), restarted.current(key(ALICE)),
         "the version fell back in the restart");
     assertEquals(new JCustosVersion(4), restarted.increment(key(ALICE)));
-    assertEquals(JCustosVersion.INITIAL, restarted.current(key(BOB)), "a reset came undone");
+    assertEquals(new JCustosVersion(2), restarted.current(key(BOB)), "a reset came undone");
+  }
+
+  @Test
+  @DisplayName("SL054: a snapshot refused before a reset stays refused across a restart")
+  default void sl054RefusedSnapshotStaysRefusedAcrossRestart() {
+    JCustosVersionStore store = newStore();
+    JCustosVersion snapshot = store.current(key(ALICE));
+    store.increment(key(ALICE));
+    store.reset(key(ALICE));
+
+    JCustosVersionStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    assertInstanceOf(JCustosVersionStatus.Drifted.class,
+        new JCustosVersionCheck(restarted).check(key(ALICE), snapshot),
+        "the refused snapshot is current again after reset and restart");
+    assertEquals(new JCustosVersion(2), restarted.current(key(ALICE)));
   }
 }

@@ -406,6 +406,28 @@ public final class VaadinLogoutService<U> implements LogoutService {
   }
 
   /**
+   * Performs the logout of {@code subjectId} of {@code tenant} (SL055):
+   * {@link LogoutScope#AllSessionsOfSubject} is {@link #logoutAllSessions(SubjectId, TenantId)},
+   * {@link LogoutScope#CurrentSession} is {@link #logout(SubjectId, LogoutScope)}.
+   *
+   * @param tenant    the tenant of the subject; non-null
+   * @param subjectId the subject to log out; non-null
+   * @param scope     the scope; non-null
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public void logout(TenantId tenant, SubjectId subjectId, LogoutScope scope) {
+    Objects.requireNonNull(tenant, "tenant");
+    Objects.requireNonNull(scope, "scope");
+    if (scope == LogoutScope.AllSessionsOfSubject) {
+      logoutAllSessions(subjectId, tenant);
+    } else {
+      logout(subjectId, scope);
+    }
+  }
+
+  /**
    * Logs the subject of one tenant out of all its sessions (RF01, CWE-613): as
    * {@link #logout(SubjectId, LogoutScope) logout(subjectId, AllSessionsOfSubject)}, described
    * in the class comment, with the tenant given per call instead of the one of
@@ -417,6 +439,18 @@ public final class VaadinLogoutService<U> implements LogoutService {
    *
    * <p>The tenant travels with the call, so one shared instance serves every tenant of a
    * multi-tenant application, from any thread.
+   *
+   * <p><strong>The application's registry is cleared for this tenant only (SL055, since
+   * 00.87.00).</strong> Until 00.87.00 the core half cleared the application's
+   * {@link SubjectSessionRegistry} through {@code clearAll(subjectId)} - with an
+   * {@code InMemorySubjectSessionRegistry} shared by several tenants that ended the sessions of
+   * the subject id in every tenant (CWE-668), with a {@code StoreBackedSubjectSessionRegistry}
+   * those of the tenant it was built for, whatever {@code tenant} said. Now it calls
+   * {@link SubjectSessionRegistry#clearAll(TenantId, SubjectId)}. Sessions registered without a
+   * tenant are kept under the tenant the registry is bound to and are not reached for another
+   * one; the registry logs a warning when it meets them. A registry that does not know tenants
+   * refuses a tenant other than {@link TenantId#DEFAULT}: the store records are revoked and the
+   * live sessions ended all the same, and the refusal is rethrown at the end.
    *
    * @param subjectId the subject to log out; non-null
    * @param tenant    the subject's tenant; non-null
@@ -470,7 +504,18 @@ public final class VaadinLogoutService<U> implements LogoutService {
     }
     // RF01: the sessions ended (or about to be), not the ones looked at
     int endedHere = resolver ? VaadinSessionRevocation.terminateAllOf(subjectId.value(), liveTenant) : 0;
-    Set<String> auditedByCore = consultCore ? coreLogoutAll(subjectId) : Set.of();
+    Set<String> auditedByCore = Set.of();
+    if (consultCore) {
+      try {
+        auditedByCore = coreLogoutAll(subjectId, liveTenant);
+      } catch (RuntimeException coreFailure) {
+        // SL055: a registry that cannot serve the tenant refuses; the records are revoked all
+        // the same and the refusal is rethrown below
+        if (failure == null) {
+          failure = coreFailure;
+        }
+      }
+    }
     RuntimeException revokeFailure = revokeRecords(records, subjectId, auditedByCore);
     if (failure == null) {
       failure = revokeFailure;
@@ -515,13 +560,19 @@ public final class VaadinLogoutService<U> implements LogoutService {
   /**
    * SB26: the core half - the application's registry is cleared and its sessions passed to
    * the listeners. Returns the references of the sessions the core audited a
-   * {@code LogoutPerformed} for, so they are not audited twice.
+   * {@code LogoutPerformed} for, so they are not audited twice. SL055: with a tenant, the
+   * registry is cleared for that tenant only; {@code tenant == null} clears the tenant the
+   * registry is bound to.
    */
-  private Set<String> coreLogoutAll(SubjectId subjectId) {
+  private Set<String> coreLogoutAll(SubjectId subjectId, TenantId tenant) {
     Set<String> audited = new HashSet<>();
     coreAudit.audited.set(audited);
     try {
-      coreService.logout(subjectId, LogoutScope.AllSessionsOfSubject);
+      if (tenant == null) {
+        coreService.logout(subjectId, LogoutScope.AllSessionsOfSubject);
+      } else {
+        coreService.logout(tenant, subjectId, LogoutScope.AllSessionsOfSubject);
+      }
     } finally {
       coreAudit.audited.remove();
     }

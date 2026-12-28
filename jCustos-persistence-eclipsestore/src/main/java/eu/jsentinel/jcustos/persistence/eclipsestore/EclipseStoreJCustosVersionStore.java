@@ -57,9 +57,15 @@ final class EclipseStoreJCustosVersionStore implements JCustosVersionStore {
     });
   }
 
+  /**
+   * Raises the version like {@link #increment(JCustosVersionKey)} (SL054); until 00.87.00 the
+   * counter was removed and started again at {@link JCustosVersion#INITIAL}, so snapshots the
+   * drift check had refused became current again.
+   *
+   * @param key tenant + subject; must not be {@code null}
+   */
   @Override
   public void reset(JCustosVersionKey key) {
-    requireNonNull(key, "key must not be null");
-    storage.update(() -> storage.tables().securityVersions.remove(key));
+    increment(key);
   }
 }

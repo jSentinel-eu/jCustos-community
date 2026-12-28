@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /**
@@ -63,6 +64,15 @@ import java.util.function.Supplier;
  *       {@link #save(SessionRecord)} does the same for a record that turns
  *       terminal now (SL059).</li>
  * </ul>
+ *
+ * <p><strong>Writes sweep too (SL053, CWE-770, since 00.87.00).</strong> Until 00.87.00 only
+ * the read paths swept, and a record nobody read again - the session of a browser that went
+ * away, in a wiring whose administration views read another reference of the store - stayed
+ * for good. Now {@link #save(SessionRecord)} also sweeps every record of the store, at most
+ * once per {@link #SAVE_SWEEP_INTERVAL} by the clock of the store, and {@link #sweepAll()}
+ * offers the same sweep as a maintenance hook for a scheduler of the application. A failing
+ * sweep on a write is logged as the warning {@value #SAVE_SWEEP_FAILED} and does not fail the
+ * write.
  *
  * <p><strong>The idle timeout is not swept by default (SB71, CWE-684).</strong>
  * The sweep judges a record only by what the record can prove. Its
@@ -113,6 +123,24 @@ public final class SweepingSessionStore implements SessionStore {
   @ExperimentalJCustosApi
   public static final String RETENTION_BELOW_LIFETIME = "sessions/terminal-retention-below-lifetime";
 
+  /**
+   * The shortest interval between two sweeps of the whole store on a write (SL053).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final Duration SAVE_SWEEP_INTERVAL = Duration.ofMinutes(1);
+
+  /**
+   * Key of the warning logged when the sweep on a write fails (SL053).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String SAVE_SWEEP_FAILED = "sessions/save-sweep-failed";
+
+  /** SL053: the instant from which the next write sweeps the store; {@code null} before the first. */
+  private final AtomicReference<Instant> nextSaveSweep = new AtomicReference<>();
   private final SessionStore delegate;
   private final SessionPolicy<?> policy;
   private final Duration terminalRetention;
@@ -237,6 +265,52 @@ public final class SweepingSessionStore implements SessionStore {
   @Override
   public void save(SessionRecord session) {
     delegate.save(anchored(Objects.requireNonNull(session, "session")));
+    sweepOnSave();
+  }
+
+  /**
+   * Sweeps every record of the store, as the read paths sweep the records they return: an
+   * {@code ACTIVE} record past its absolute lifetime is persisted as {@code EXPIRED} and
+   * audited, a terminal record past the retention is deleted (SL053). A maintenance hook for an
+   * application scheduler; {@link #save(SessionRecord)} calls it itself at most once per
+   * {@link #SAVE_SWEEP_INTERVAL}.
+   *
+   * @return the number of records this sweep expired or deleted
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public int sweepAll() {
+    int changed = 0;
+    for (SessionRecord record : delegate.findAll()) {
+      Optional<SessionRecord> swept = sweep(record);
+      if (swept.isEmpty() || swept.get().status() != record.status()) {
+        changed++;
+      }
+    }
+    return changed;
+  }
+
+  /** SL053: at most once per interval by the store clock; never fails the write. */
+  private void sweepOnSave() {
+    Instant now = Instant.now(clock);
+    Instant due = nextSaveSweep.get();
+    if (due != null && now.isBefore(due)) {
+      return;
+    }
+    // SL058: no overflow for a clock at the end of the time line
+    Instant next = now.isAfter(Instant.MAX.minus(SAVE_SWEEP_INTERVAL))
+        ? Instant.MAX
+        : now.plus(SAVE_SWEEP_INTERVAL);
+    if (!nextSaveSweep.compareAndSet(due, next)) {
+      return;
+    }
+    try {
+      sweepAll();
+    } catch (RuntimeException sweepFailure) {
+      HasLogger.staticLogger().warn("{}: the sweep of the session store on a write failed; the"
+              + " write itself succeeded, the next write sweeps again after {}: {}",
+          SAVE_SWEEP_FAILED, SAVE_SWEEP_INTERVAL, sweepFailure.getClass().getName());
+    }
   }
 
   private SessionRecord anchored(SessionRecord record) {
@@ -277,7 +351,7 @@ public final class SweepingSessionStore implements SessionStore {
 
   @Override
   public List<SessionRecord> findBySubject(TenantId tenant, SubjectId subjectId) {
-    return sweepAll(delegate.findBySubject(tenant, subjectId));
+    return sweepEach(delegate.findBySubject(tenant, subjectId));
   }
 
   @Override
@@ -287,15 +361,15 @@ public final class SweepingSessionStore implements SessionStore {
 
   @Override
   public List<SessionRecord> findAll() {
-    return sweepAll(delegate.findAll());
+    return sweepEach(delegate.findAll());
   }
 
   @Override
   public List<SessionRecord> findByTenant(TenantId tenant) {
-    return sweepAll(delegate.findByTenant(tenant));
+    return sweepEach(delegate.findByTenant(tenant));
   }
 
-  private List<SessionRecord> sweepAll(List<SessionRecord> records) {
+  private List<SessionRecord> sweepEach(List<SessionRecord> records) {
     List<SessionRecord> live = new ArrayList<>(records.size());
     for (SessionRecord record : records) {
       sweep(record).ifPresent(live::add);

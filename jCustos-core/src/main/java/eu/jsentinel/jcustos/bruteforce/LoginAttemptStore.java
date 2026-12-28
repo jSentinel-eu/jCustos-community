@@ -403,15 +403,22 @@ public interface LoginAttemptStore {
   /**
    * What a key looks like after an atomic attempt operation.
    *
-   * @param failures     failures currently held against the key
-   * @param blockedUntil present when the key refuses attempts: the end of
-   *                     its lockout, the moment an attempt in flight frees
-   *                     a slot, or — for a store that is full of live
-   *                     lockouts — the moment the first of them ends
+   * @param failures       failures currently held against the key
+   * @param blockedUntil   present when the key refuses attempts: the end of
+   *                       its lockout, the moment an attempt in flight frees
+   *                       a slot, or — for a store that is full of live
+   *                       lockouts — the moment the first of them ends
+   * @param refusalAudited {@code true} when the store has already audited this
+   *                       refusal itself - as {@link InMemoryLoginAttemptStore}
+   *                       does for a new key refused by the budget of its client
+   *                       address (SL012, scope
+   *                       {@link LoginAttemptPolicy#AUDIT_SCOPE_NEW_KEY_BUDGET}) -
+   *                       so that the policy does not audit it a second time,
+   *                       and wrongly as a lockout of the account; since 00.87.00
    * @since 00.84.00
    */
   @ExperimentalJCustosApi
-  record AttemptStatus(int failures, Optional<Instant> blockedUntil) {
+  record AttemptStatus(int failures, Optional<Instant> blockedUntil, boolean refusalAudited) {
 
     /** Validates the components. */
     public AttemptStatus {
@@ -419,6 +426,19 @@ public interface LoginAttemptStore {
         throw new IllegalArgumentException("failures must be >= 0");
       }
       Objects.requireNonNull(blockedUntil, "blockedUntil");
+      if (refusalAudited && blockedUntil.isEmpty()) {
+        throw new IllegalArgumentException("only a refusal can have been audited");
+      }
+    }
+
+    /**
+     * The status as before 00.87.00: a refusal, if any, has not been audited by the store.
+     *
+     * @param failures     failures currently held against the key
+     * @param blockedUntil present when the key refuses attempts
+     */
+    public AttemptStatus(int failures, Optional<Instant> blockedUntil) {
+      this(failures, blockedUntil, false);
     }
 
     /**
@@ -433,7 +453,7 @@ public interface LoginAttemptStore {
      * @return a status that admits attempts
      */
     public static AttemptStatus open(int failures) {
-      return new AttemptStatus(failures, Optional.empty());
+      return new AttemptStatus(failures, Optional.empty(), false);
     }
 
     /**
@@ -442,7 +462,21 @@ public interface LoginAttemptStore {
      * @return a status that refuses attempts
      */
     public static AttemptStatus blocked(int failures, Instant blockedUntil) {
-      return new AttemptStatus(failures, Optional.of(blockedUntil));
+      return new AttemptStatus(failures, Optional.of(blockedUntil), false);
+    }
+
+    /**
+     * A refusal the store has audited itself (SL012); the policy publishes no event of its own
+     * for it.
+     *
+     * @param failures     failures currently held against the key
+     * @param blockedUntil when the key admits attempts again
+     * @return a status that refuses attempts and carries {@link #refusalAudited()}
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public static AttemptStatus blockedAndAudited(int failures, Instant blockedUntil) {
+      return new AttemptStatus(failures, Optional.of(blockedUntil), true);
     }
   }
 

@@ -118,11 +118,22 @@ public final class ObservableJCustosVersionStore implements JCustosVersionStore,
     return next;
   }
 
+  /**
+   * Passes the reset on and reports the version the delegate holds afterwards (SL054); until
+   * 00.87.00 the listeners were told {@link JCustosVersion#INITIAL} whatever the delegate kept.
+   *
+   * @param key tenant + subject; must not be {@code null}
+   */
   @Override
   public void reset(JCustosVersionKey key) {
     requireNonNull(key, "key must not be null");
     delegate.reset(key);
-    notifyListeners(key, JCustosVersion.INITIAL);
+    notifyListeners(key, delegate.current(key));
+  }
+
+  @Override
+  public boolean isProcessScoped() {
+    return delegate.isProcessScoped();
   }
 
   private void notifyListeners(JCustosVersionKey key, JCustosVersion version) {

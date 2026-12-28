@@ -57,6 +57,20 @@ import static java.util.Objects.requireNonNull;
  *       lockout ends, instead of growing the map.</li>
  * </ul>
  *
+ * <p>SL012 (CWE-307, CWE-770): among the entries that may be evicted, a counter one failure short
+ * of its threshold ({@code failures >= failureThreshold - 1}) goes only when no plain entry is
+ * left; until 00.87.00 a flood of throwaway names - with {@link StoreBackedLoginAttemptPolicy}
+ * half as many, because every attempt writes a tuple and an account key into this one table -
+ * pushed it out and reset the victim's counter. Under enough pressure such a counter can still be
+ * evicted; every eviction of a counter that held failures is counted, logged as
+ * {@code bruteforce/counter-evicted} at most once a minute and audited with the scope
+ * {@link LoginAttemptPolicy#AUDIT_SCOPE_COUNTER_EVICTED}. One client address may create at most a
+ * quarter of {@code maxEntries} new {@code (tenant, user, address)} keys per window, and at least
+ * 16 (an IPv6 address counted on its /64 prefix); a further new key is refused until the window
+ * of the address ends with {@link AttemptStatus#blockedAndAudited}, audited here with the scope
+ * {@link LoginAttemptPolicy#AUDIT_SCOPE_NEW_KEY_BUDGET}. Account and address keys are not charged:
+ * the policy reserves them only after the tuple key was admitted.
+ *
  * <p>A lockout is not stored as a field of its own. It follows from the
  * counter, the last failure and the limits the entry was last written
  * with: locked while {@code failures >= failureThreshold} and
@@ -120,6 +134,10 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
   private AttemptLimits knownLimits;
   /** The same for address keys (JS-SEC-062), which a policy counts with limits of their own. */
   private AttemptLimits knownAddressLimits;
+  /** SL012 (CWE-307, CWE-770): new tuple keys per client address and window; guarded by the monitor. */
+  private final NewKeyBudget newKeyBudget;
+  /** SL012: evictions of counters that still held failures. */
+  private final CounterEvictionSignal evictionSignal;
 
   /** Creates an empty store bounded at {@link CapacityBound#DEFAULT_MAX_ENTRIES}. */
   public InMemoryLoginAttemptStore() {
@@ -163,10 +181,40 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
    */
   public InMemoryLoginAttemptStore(int maxEntries, Consumer<LoginAttemptKey> removalListener,
                                    JCustosAuditService auditService) {
-    this.table = new BoundedAttemptTable<>(maxEntries, removalListener);
-    this.maxEntries = maxEntries;
     this.refusalAudit = new LoginRefusalAudit(auditService, CapacityBound.requirePositiveCapacity(
         maxEntries), RefusalAuditThrottle.INTERVAL);
+    this.evictionSignal = new CounterEvictionSignal(maxEntries, refusalAudit);
+    this.table = new BoundedAttemptTable<>(maxEntries, removalListener, (key, ledger) -> {
+      if (ledger.count > 0) {
+        evictionSignal.evicted();
+      }
+    });
+    this.maxEntries = maxEntries;
+    this.newKeyBudget = new NewKeyBudget(maxEntries, LoginAttemptLimits.DEFAULT_IPV6_PREFIX_LENGTH);
+  }
+
+  /**
+   * Publishes every audit count this store still holds back - the bundled
+   * {@link LoginAttemptPolicy#AUDIT_SCOPE_FAILURE_NOT_RECORDED},
+   * {@link LoginAttemptPolicy#AUDIT_SCOPE_NEW_KEY_BUDGET} and
+   * {@link LoginAttemptPolicy#AUDIT_SCOPE_COUNTER_EVICTED} events -, due or not; call it when the
+   * store is shut down, since the counts live in memory. They are otherwise published by the next
+   * event of their key or by the sweep of a later operation.
+   *
+   * @param now the instant the events are published at; non-null
+   * @return the number of audit events published
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public int flushRefusalAudit(Instant now) {
+    return refusalAudit.flushAll(requireNonNull(now, "now must not be null"));
+  }
+
+  /**
+   * Package-visible for tests: evictions of counters that still held failures (SL012).
+   */
+  long counterEvictionCount() {
+    return evictionSignal.count();
   }
 
   /** Package-visible for tests: number of tracked ledger keys (JS-SEC-048 / JS-SEC-122 bound). */
@@ -206,6 +254,7 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
       ledger.lastFailureAt = lastFailureAt;
       store(key, ledger, lastFailureAt);
     }
+    evictionSignal.report(lastFailureAt);
   }
 
   /**
@@ -230,35 +279,85 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
     requireNonNull(key, "key must not be null");
     requireNonNull(now, "now must not be null");
     requireNonNull(limits, "limits must not be null");
+    AttemptStatus status;
+    String budgetRefusal = null;
     synchronized (monitor) {
-      adopt(key, limits, now);
-      Ledger ledger = table.get(key, now);
-      if (ledger != null) {
-        Instant lockedUntil = lockedUntil(ledger, limits);
-        if (lockedUntil != null && now.isBefore(lockedUntil)) {
-          return AttemptStatus.blocked(ledger.count, lockedUntil);
-        }
-        forgetOutdatedCounter(ledger, limits, now);
-        ledger.pruneReservations(now);
-      } else {
-        ledger = new Ledger();
+      status = tryBegin(key, now, limits);
+      if (status == null) {
+        budgetRefusal = budgetBucketOf(key);
+        status = AttemptStatus.blockedAndAudited(0,
+            newKeyBudget.refusedUntil(budgetRefusal, now).orElse(now));
       }
-      // After a lockout has run out the counter still stands while the window lasts. One attempt
-      // at a time is admitted then, and a single further failure locks the key again.
-      int held = Math.min(ledger.count, limits.failureThreshold() - 1);
-      if (held + ledger.inFlight() >= limits.failureThreshold()) {
-        return AttemptStatus.blocked(ledger.count, ledger.earliestReservationEnd());
-      }
-      Instant reservedUntil = plus(now, limits.reservationTtl());
-      ledger.reserve(reservedUntil);
-      ledger.limits = limits;
-      if (!store(key, ledger, now)) {
-        // JS-SEC-122 (CWE-770): full of live lockouts and attempts in flight - refuse the new
-        // key instead of growing or evicting one of them.
-        return AttemptStatus.blocked(0, table.earliestProtectionEnd().orElse(reservedUntil));
-      }
-      return AttemptStatus.open(ledger.count);
     }
+    if (budgetRefusal != null) {
+      // SL012 (decision 0c72eccf): audited here, once; the policy sees refusalAudited()
+      refusalAudit.refused(new LoginRefusalAudit.Key(LoginAttemptPolicy.AUDIT_SCOPE_NEW_KEY_BUDGET,
+          "", budgetRefusal, newKeyBudget.budget(), limits.window()), now);
+    }
+    evictionSignal.report(now);
+    if (budgetRefusal != null) {
+      refusalAudit.sweepIfDue(now);
+    }
+    return status;
+  }
+
+  /**
+   * Caller holds the monitor. The body of {@link #tryBeginAttempt}.
+   *
+   * @return the status, or {@code null} when the key is new and the budget of its client address
+   *         is used up (SL012)
+   */
+  private AttemptStatus tryBegin(LoginAttemptKey key, Instant now, AttemptLimits limits) {
+    adopt(key, limits, now);
+    Ledger ledger = table.get(key, now);
+    boolean newKey = ledger == null;
+    String budgetBucket = newKey ? budgetBucketOf(key) : null;
+    if (ledger != null) {
+      Instant lockedUntil = lockedUntil(ledger, limits);
+      if (lockedUntil != null && now.isBefore(lockedUntil)) {
+        return AttemptStatus.blocked(ledger.count, lockedUntil);
+      }
+      forgetOutdatedCounter(ledger, limits, now);
+      ledger.pruneReservations(now);
+    } else {
+      if (newKeyBudget.refusedUntil(budgetBucket, now).isPresent()) {
+        return null;
+      }
+      ledger = new Ledger();
+    }
+    // After a lockout has run out the counter still stands while the window lasts. One attempt
+    // at a time is admitted then, and a single further failure locks the key again.
+    int held = Math.min(ledger.count, limits.failureThreshold() - 1);
+    if (held + ledger.inFlight() >= limits.failureThreshold()) {
+      return AttemptStatus.blocked(ledger.count, ledger.earliestReservationEnd());
+    }
+    Instant reservedUntil = plus(now, limits.reservationTtl());
+    ledger.reserve(reservedUntil);
+    ledger.limits = limits;
+    if (!store(key, ledger, now)) {
+      // JS-SEC-122 (CWE-770): full of live lockouts and attempts in flight - refuse the new
+      // key instead of growing or evicting one of them.
+      return AttemptStatus.blocked(0, table.earliestProtectionEnd().orElse(reservedUntil));
+    }
+    if (newKey) {
+      newKeyBudget.charge(budgetBucket, now, limits.window());
+    }
+    return AttemptStatus.open(ledger.count);
+  }
+
+  /**
+   * SL012: the address bucket a new {@code key} is charged to - the client address of a
+   * {@code (tenant, user, address)} tuple key -, or {@code null} for account and address keys and
+   * for a tuple without a known address. The account key of an attempt is reserved only after its
+   * tuple key was admitted, so the budget of the tuple keys bounds both.
+   */
+  private String budgetBucketOf(LoginAttemptKey key) {
+    if (key.addressScoped() || key.accountScoped()
+        || StoreBackedLoginAttemptPolicy.NO_VALUE.equals(key.ip())
+        || LoginAttemptKey.ANY_ADDRESS.equals(key.ip())) {
+      return null;
+    }
+    return newKeyBudget.bucketOf(key.ip());
   }
 
   @Override
@@ -295,6 +394,7 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
     if (unrecorded) {
       auditUnrecorded(now);
     }
+    evictionSignal.report(now);
     return status;
   }
 
@@ -360,6 +460,7 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
     if (unrecorded) {
       auditUnrecorded(at);
     }
+    evictionSignal.report(at);
   }
 
   @Override
@@ -512,7 +613,12 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
       table.remove(key);
       return true;
     }
-    return table.put(key, ledger, expiresAt, latest(lockedUntil, reservedUntil), now);
+    // SL012 (CWE-307): a counter one failure short of its lockout - or one whose limits are not
+    // known yet - goes only after the plain entries
+    boolean retainLonger = ledger.count > 0
+        && (effective == null || ledger.count >= Math.max(1, effective.failureThreshold() - 1));
+    return table.put(key, ledger, expiresAt, latest(lockedUntil, reservedUntil), retainLonger,
+        now);
   }
 
   /**

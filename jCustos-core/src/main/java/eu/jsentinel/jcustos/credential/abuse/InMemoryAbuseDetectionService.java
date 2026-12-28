@@ -111,7 +111,12 @@ import java.util.concurrent.locks.ReentrantLock;
  * fallen below {@code blockAt} and, since 00.87.00 (SL026), at least
  * {@code blockLen} has passed since the threshold was reached - and while an
  * attempt is in flight; protection ends by the clock. When room is needed the
- * unprotected counter written longest ago is evicted. When every counter is
+ * unprotected counter written longest ago is evicted - since 00.87.00 (SL012)
+ * first among the counters that are more than one event short of their block
+ * threshold, and a counter one event short of it only when none of those is
+ * left. The service has no new-key budget per address and no eviction signal
+ * of the login throttles; its {@code CLIENT_ADDRESS} dimension counts a flood
+ * from one address on one counter. When every counter is
  * protected, a key the table does not track is blocked
  * ({@link AbuseDecision.Block} with the block length of its dimension) instead
  * of going uncounted, until the first protection ends - at most the longer of
@@ -913,8 +918,9 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
    * content (SB03): it expires once its latest event has left the window, its latest reservation
    * has lapsed and its minimum block (SL026) has run out, and it is protected from eviction while
    * it blocks - until its count falls below the block threshold and its minimum block has run
-   * out - and while an attempt is in flight. A counter that holds nothing any more is removed.
-   * Called under {@link #lock}.
+   * out - and while an attempt is in flight. Since 00.87.00 (SL012) a counter one event short of
+   * its block threshold is marked to be evicted only after the counters that hold less. A counter
+   * that holds nothing any more is removed. Called under {@link #lock}.
    *
    * @return {@code false} when {@code composite} is new and the full table refused it
    */
@@ -926,7 +932,11 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
       return true;
     }
     boolean added = counters.peek(composite) == null;
-    if (!counters.put(composite, counter, expiresAt, counter.protectedUntil(limit, at), at)) {
+    // SL012 (CWE-307, CWE-770): a counter one event short of its block goes only after the
+    // counters that hold less, so a flood of throwaway keys does not reset it first
+    boolean retainLonger = counter.size() >= Math.max(1, limit.blockAt() - 1);
+    if (!counters.put(composite, counter, expiresAt, counter.protectedUntil(limit, at),
+        retainLonger, at)) {
       return false;
     }
     if (added) {

@@ -72,15 +72,27 @@ class ObservableJCustosVersionStoreTest {
   }
 
   @Test
-  @DisplayName("reset notifies with INITIAL, after it is stored")
-  void reset_notifiesInitial() {
+  @DisplayName("SL054: reset notifies with the version the store holds afterwards, after it is stored")
+  void reset_notifiesStoredVersion() {
     store.increment(ALICE);
     Recorder recorder = new Recorder();
     store.addListener(recorder);
 
     store.reset(ALICE);
 
-    assertEquals(List.of(new Seen(ALICE, JCustosVersion.INITIAL, JCustosVersion.INITIAL)), recorder.seen);
+    JCustosVersion raised = new JCustosVersion(2);
+    assertEquals(List.of(new Seen(ALICE, raised, raised)), recorder.seen);
+  }
+
+  @Test
+  @DisplayName("SL054: the decorator reports the process scope of the store it wraps")
+  void processScopeFollowsDelegate() {
+    assertTrue(store.isProcessScoped());
+    assertFalse(new ObservableJCustosVersionStore(new JCustosVersionStore() {
+      @Override public JCustosVersion current(JCustosVersionKey key) { return JCustosVersion.INITIAL; }
+      @Override public JCustosVersion increment(JCustosVersionKey key) { return JCustosVersion.INITIAL.next(); }
+      @Override public void reset(JCustosVersionKey key) { }
+    }).isProcessScoped());
   }
 
   @Test
@@ -122,7 +134,7 @@ class ObservableJCustosVersionStoreTest {
 
     capturingStdErr(() -> store.reset(ALICE));
 
-    assertEquals(JCustosVersion.INITIAL, backing.current(ALICE));
+    assertEquals(new JCustosVersion(2), backing.current(ALICE));
   }
 
   @Test

@@ -134,6 +134,26 @@ import java.util.function.Predicate;
  * is denied with {@link LoginAttemptDecision.LockedOut} until the first
  * lockout ends, and {@code bruteforce/capacity-exhausted} is logged.
  *
+ * <p>SL012 (CWE-307, CWE-770): the unprotected entries are not evicted by age alone. A counter
+ * one failure short of its threshold ({@code failures >= failureThreshold - 1}) and the lockout
+ * level a key keeps for one {@code maxLockout} after its lockout ended - what lets a repeat
+ * offender escalate - are evicted only when no other unprotected entry is left; until 00.87.00 a
+ * flood of {@code maxEntries} throwaway names pushed them out, reset the victim's counter and
+ * kept the progressive lockout on its first level. Under enough pressure such entries can still
+ * be evicted, the one written longest ago first; each eviction of an entry that held failures or
+ * a lockout level is counted, logged as {@code bruteforce/counter-evicted} at most once a minute
+ * and audited with the scope {@link LoginAttemptPolicy#AUDIT_SCOPE_COUNTER_EVICTED}.
+ *
+ * <p>SL012: one client address may create at most a quarter of {@code maxEntries} new
+ * (user, address) keys per failure window, and at least 16 - an IPv6 address counted on its
+ * prefix, the one of {@link LoginAttemptLimits#perAddress()} or 64 bits. An attempt that would
+ * create a further key is refused with {@link LoginAttemptDecision.LockedOut} until the window of
+ * the address ends, and audited with the scope
+ * {@link LoginAttemptPolicy#AUDIT_SCOPE_NEW_KEY_BUDGET}; attempts on keys that exist, and attempts
+ * from other addresses, are not affected. An attempt without a client address is not charged. The
+ * budget applies whether or not the address counter is on; it is charged in
+ * {@link #beforeAttempt} only.
+ *
  * <p>SB06 (CWE-770, CWE-400): the size of every key is bounded as well. The
  * user name is the canonicaliser's output passed through
  * {@link SubjectKeyCanonicalizer#boundedKey(String)} - at most
@@ -272,6 +292,12 @@ public final class InMemoryLoginAttemptPolicy
   private final LoginRefusalAudit refusalAudit;
   /** Whether the last {@link #reserve} refused for capacity; guarded by {@link #monitor}. */
   private boolean lastRefusalWasCapacity;
+  /** SL012: the address bucket the last refusal of {@link #reserve} was charged to, or null. */
+  private String lastBudgetRefusal;
+  /** SL012 (CWE-307, CWE-770): new keys per client address and window; guarded by the monitor. */
+  private final NewKeyBudget newKeyBudget;
+  /** SL012: evictions of counters that still held failures or a lockout level. */
+  private final CounterEvictionSignal evictionSignal;
 
   /**
    * The sign-in path {@link SignInPathPolicies} bound this policy to (00.86.00, WebAuthn-6), or
@@ -384,12 +410,18 @@ public final class InMemoryLoginAttemptPolicy
     this.auditService = auditService;
     this.canonicalizer = Objects.requireNonNull(canonicalizer, "canonicalizer");
     this.maxEntries = CapacityBound.requirePositiveCapacity(maxEntries);
-    this.byCombinedKey = new BoundedAttemptTable<>(maxEntries, null);
-    this.byUsername = new BoundedAttemptTable<>(maxEntries, null);
-    this.byAddress = addressConfig == null ? null : new BoundedAttemptTable<>(maxEntries, null);
-    this.gate = CredentialCheckGate.of(limits, clock, auditService);
     this.refusalAudit = new LoginRefusalAudit(auditService, config.failureThreshold(),
         config.window());
+    this.evictionSignal = new CounterEvictionSignal(maxEntries, refusalAudit);
+    this.byCombinedKey = new BoundedAttemptTable<>(maxEntries, null, this::onEviction);
+    this.byUsername = new BoundedAttemptTable<>(maxEntries, null, this::onEviction);
+    this.byAddress = addressConfig == null
+        ? null
+        : new BoundedAttemptTable<>(maxEntries, null, this::onEviction);
+    this.newKeyBudget = new NewKeyBudget(maxEntries, addressLimit == null
+        ? LoginAttemptLimits.DEFAULT_IPV6_PREFIX_LENGTH
+        : addressLimit.ipv6PrefixLength());
+    this.gate = CredentialCheckGate.of(limits, clock, auditService);
   }
 
   /**
@@ -487,10 +519,15 @@ public final class InMemoryLoginAttemptPolicy
             ? accountRefusal(combinedKey)
             : addressRefusal(addressKey);
       } else {
-        decision = reserve(combinedKey, usernameKey, addressKey, combined, user, address, now);
+        decision = reserve(combinedKey, usernameKey, addressKey,
+            newKeyBudget.bucketOf(context.clientAddress()), combined, user, address, now);
         if (decision instanceof LoginAttemptDecision.LockedOut) {
           capacityExhausted = lastRefusalWasCapacity;
-          refusal = capacityExhausted ? capacityRefusalKey() : accountRefusal(combinedKey);
+          if (lastBudgetRefusal != null) {
+            refusal = budgetRefusalKey(lastBudgetRefusal);
+          } else {
+            refusal = capacityExhausted ? capacityRefusalKey() : accountRefusal(combinedKey);
+          }
         }
       }
       if (capacityExhausted) {
@@ -506,18 +543,27 @@ public final class InMemoryLoginAttemptPolicy
     if (refusal != null) {
       refusalAudit.refused(refusal, now);
     }
+    evictionSignal.report(now);
     refusalAudit.sweepIfDue(now);
     return decision;
   }
 
   /**
    * Caller holds the monitor. The saturation check and the reservation of an attempt that no
-   * lockout refused; sets {@link #lastRefusalWasCapacity} when the answer is a capacity refusal.
+   * lockout refused; sets {@link #lastRefusalWasCapacity} when the answer is a capacity refusal
+   * and {@link #lastBudgetRefusal} when it is a refusal of the new-key budget (SL012).
+   *
+   * @param budgetBucket the address bucket a new key is charged to, or {@code null} for an
+   *                     attempt without a client address
    */
   private LoginAttemptDecision reserve(CombinedKey combinedKey, AccountKey usernameKey,
-                                       String addressKey, State combined, State user,
-                                       State address, Instant now) {
+                                       String addressKey, String budgetBucket, State combined,
+                                       State user, State address, Instant now) {
     lastRefusalWasCapacity = false;
+    lastBudgetRefusal = null;
+    // SL012 (CWE-307, CWE-770): an attempt that creates a (user, address) key is charged to the
+    // budget of its address; a key that exists costs nothing
+    boolean newKey = combined == null;
     // JS-SEC-123 (CWE-367): the check and the reservation are one step. Requests that arrive
     // together see each other's attempts in flight instead of all reading "below threshold".
     combined = prepare(combined, now, config);
@@ -530,6 +576,13 @@ public final class InMemoryLoginAttemptPolicy
       return saturated.get();
     }
 
+    if (newKey) {
+      Optional<Instant> budgetEnds = newKeyBudget.refusedUntil(budgetBucket, now);
+      if (budgetEnds.isPresent()) {
+        lastBudgetRefusal = budgetBucket;
+        return LoginAttemptDecision.lockedOut(nonNegative(now, budgetEnds.get()), 0);
+      }
+    }
     Instant reservedUntil = plus(now, ATTEMPT_RESERVATION_TTL);
     if (address == null && addressKey != null && !byAddress.hasRoomFor(addressKey, now)) {
       // JS-SEC-122 (CWE-770): the address map is full of live address lockouts; a new address
@@ -541,6 +594,9 @@ public final class InMemoryLoginAttemptPolicy
     if (!store(byCombinedKey, combinedKey, combined, now, config)) {
       lastRefusalWasCapacity = true;
       return capacityRefusal(byCombinedKey, now);
+    }
+    if (newKey) {
+      newKeyBudget.charge(budgetBucket, now, config.window());
     }
     if (user == null) {
       return LoginAttemptDecision.allowed();
@@ -579,6 +635,33 @@ public final class InMemoryLoginAttemptPolicy
   private LoginRefusalAudit.Key addressRefusal(String addressKey) {
     return new LoginRefusalAudit.Key(LoginAttemptPolicy.AUDIT_SCOPE_LOCKOUT, DEFAULT_TENANT_KEY,
         addressKey, addressConfig.failureThreshold(), addressConfig.window());
+  }
+
+  /**
+   * SL012: the key a refusal of the new-key budget is audited under - the address bucket, with
+   * the budget as limit and the failure window as window.
+   */
+  private LoginRefusalAudit.Key budgetRefusalKey(String bucket) {
+    return new LoginRefusalAudit.Key(LoginAttemptPolicy.AUDIT_SCOPE_NEW_KEY_BUDGET, "", bucket,
+        newKeyBudget.budget(), config.window());
+  }
+
+  /**
+   * SL012: told by the tables about every entry their bound evicts, under the monitor; counts the
+   * ones that still held failures or a lockout level.
+   */
+  private void onEviction(Object key, State state) {
+    if (state.failures > 0 || state.lockoutLevel > 0) {
+      evictionSignal.evicted();
+    }
+  }
+
+  /**
+   * Package-visible for tests: evictions of counters that still held failures or a lockout level
+   * (SL012).
+   */
+  long counterEvictionCount() {
+    return evictionSignal.count();
   }
 
   /** SL018: the one key the capacity refusals of this policy are audited under. */
@@ -751,6 +834,7 @@ public final class InMemoryLoginAttemptPolicy
       // SL018 (CWE-778): the audit trail learns of it too, bundled once a second
       refusalAudit.refused(unrecordedFailureKey(), now);
     }
+    evictionSignal.report(now);
 
     LoginFailureAudit.publish(auditService, Instant.now(clock), context, reason);
     if (justLocked != null) {
@@ -1160,7 +1244,11 @@ public final class InMemoryLoginAttemptPolicy
       table.remove(key);
       return true;
     }
-    return table.put(key, state, expiresAt, latest(lockEnds, reservedUntil), now);
+    // SL012 (CWE-307): a counter one failure short of its lockout and a remembered lockout level
+    // are what a flood of throwaway keys would wipe out - they go only after the plain entries
+    boolean retainLonger = state.failures >= Math.max(1, thresholds.failureThreshold() - 1)
+        || (levelEnds != null && levelEnds.isAfter(now));
+    return table.put(key, state, expiresAt, latest(lockEnds, reservedUntil), retainLonger, now);
   }
 
   private static <K extends Comparable<? super K>> void restore(

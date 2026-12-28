@@ -16,6 +16,9 @@
  */
 package eu.jsentinel.jcustos.logout;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+
 /**
  * Default {@link LogoutService} — discards every call. Returned by
  * {@link eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver#logoutService()}
@@ -37,6 +40,17 @@ public final class NoopLogoutService implements LogoutService {
 
   @Override
   public void logout(SubjectId subjectId, LogoutScope scope) {
+    // intentionally empty
+  }
+
+  /**
+   * Discards the call, in every tenant.
+   *
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public void logout(TenantId tenant, SubjectId subjectId, LogoutScope scope) {
     // intentionally empty
   }
 

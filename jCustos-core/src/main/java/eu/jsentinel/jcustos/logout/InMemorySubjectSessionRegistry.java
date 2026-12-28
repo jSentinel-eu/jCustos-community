@@ -16,35 +16,205 @@
  */
 package eu.jsentinel.jcustos.logout;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.util.CapacityBound;
+
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 
 /**
  * In-memory {@link SubjectSessionRegistry} suitable for single-node
  * deployments and demos.
  * <p>
- * Thread-safe via a {@link ConcurrentMap} keyed by {@link SubjectId}.
- * Each value is a synchronized {@code LinkedHashSet} so registrations
- * preserve insertion order — useful for diagnostics.
+ * Thread-safe: every method runs under the monitor of the instance. Registrations of a
+ * principal keep their insertion order, which is useful for diagnostics.
+ *
+ * <p><strong>Tenants (SL055, since 00.87.00).</strong> Registrations are kept per principal,
+ * the pair of {@link TenantId} and {@link SubjectId}. The methods without a tenant address the
+ * tenant the registry is bound to - {@link TenantId#DEFAULT} for
+ * {@link #InMemorySubjectSessionRegistry()}, the given one for
+ * {@link #InMemorySubjectSessionRegistry(TenantId)}. A registry that serves several tenants
+ * registers and ends sessions through the overloads with a {@link TenantId}: until 00.87.00
+ * the map was keyed by subject id alone, and a logout of all sessions of {@code admin} ended
+ * those of {@code admin} in every tenant (CWE-668). A tenant-scoped
+ * {@link #clearAll(TenantId, SubjectId) clearAll} or
+ * {@link #sessionsOf(TenantId, SubjectId) sessionsOf} never reaches registrations under
+ * another tenant. When it meets registrations of the same subject id under the bound tenant -
+ * typically made without a tenant on behalf of the requested one - it logs the warning
+ * {@value #REGISTERED_UNDER_BOUND_TENANT}, at most once per
+ * {@link SafeAuditPublisher#WARNING_INTERVAL} and registry, with both tenants and without the
+ * subject id; whether they are a mistake or another principal of the same name, the registry
+ * cannot tell.
+ *
+ * <p><strong>Bounded (SL053, CWE-770, since 00.87.00).</strong> Until 00.87.00 the
+ * registrations grew without limit. Now a principal keeps at most
+ * {@code maxSessionsPerSubject} registrations ({@value #DEFAULT_MAX_SESSIONS_PER_SUBJECT} by
+ * default) and the registry at most {@code maxEntries} in all
+ * ({@link CapacityBound#DEFAULT_MAX_ENTRIES} by default). A registration beyond the bound of
+ * its principal forgets the oldest registration of that principal; one beyond the total bound
+ * forgets the oldest registration of the registry. Every such eviction is counted
+ * ({@link #evictionCount()}) and logged as the warning {@value #EVICTED} at most once per
+ * {@link SafeAuditPublisher#WARNING_INTERVAL}, without subject or session id. A forgotten
+ * registration is no longer reached by a logout of all sessions; the session itself is not
+ * ended by the eviction.
  */
 public final class InMemorySubjectSessionRegistry implements SubjectSessionRegistry {
 
-  private final ConcurrentMap<SubjectId, Set<String>> bySubject = new ConcurrentHashMap<>();
+  /**
+   * Default bound of registrations per principal (SL053).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final int DEFAULT_MAX_SESSIONS_PER_SUBJECT = 1_000;
+
+  /**
+   * Key of the warning logged when a registration is forgotten because a bound was reached
+   * (SL053).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String EVICTED = "session-registry/evicted";
+
+  /**
+   * Key of the warning logged when a tenant-scoped query meets registrations of the same
+   * subject id under the tenant the registry is bound to (SL055).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REGISTERED_UNDER_BOUND_TENANT =
+      "session-registry/registered-under-bound-tenant";
+
+  /** A subject id within its tenant. */
+  private record Principal(TenantId tenant, SubjectId subject) {
+  }
+
+  /** One registration, for the registry-wide age order. */
+  private record Registration(Principal principal, String sessionId) {
+  }
+
+  private final TenantId boundTenant;
+  private final int maxSessionsPerSubject;
+  private final int maxEntries;
+  /** Registrations per principal, oldest first; guarded by {@code this}. */
+  private final Map<Principal, LinkedHashSet<String>> byPrincipal = new HashMap<>();
+  /** Every registration, oldest first; guarded by {@code this}. */
+  private final LinkedHashSet<Registration> byAge = new LinkedHashSet<>();
+  private long evictions;
+  private final RateLimitedWarning evictionWarnings =
+      new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
+  private final BoundTenantMissWarning boundTenantWarning = new BoundTenantMissWarning();
+
+  /**
+   * A registry bound to {@link TenantId#DEFAULT} with the default bounds.
+   */
+  public InMemorySubjectSessionRegistry() {
+    this(TenantId.DEFAULT);
+  }
+
+  /**
+   * A registry bound to {@code tenant} with the default bounds (SL055).
+   *
+   * @param tenant the tenant the methods without a tenant address; {@code null} becomes
+   *               {@link TenantId#DEFAULT}
+   * @since 00.87.00
+   */
+  public InMemorySubjectSessionRegistry(TenantId tenant) {
+    this(tenant, DEFAULT_MAX_SESSIONS_PER_SUBJECT, CapacityBound.DEFAULT_MAX_ENTRIES);
+  }
+
+  /**
+   * A registry bound to {@code tenant} with explicit bounds (SL053, SL055).
+   *
+   * @param tenant                the tenant the methods without a tenant address;
+   *                              {@code null} becomes {@link TenantId#DEFAULT}
+   * @param maxSessionsPerSubject registrations kept per principal; positive
+   * @param maxEntries            registrations kept in all; positive
+   * @throws IllegalArgumentException when a bound is not positive
+   * @since 00.87.00
+   */
+  public InMemorySubjectSessionRegistry(TenantId tenant, int maxSessionsPerSubject,
+                                        int maxEntries) {
+    this.boundTenant = tenant == null ? TenantId.DEFAULT : tenant;
+    this.maxSessionsPerSubject = CapacityBound.requirePositiveCapacity(maxSessionsPerSubject);
+    this.maxEntries = CapacityBound.requirePositiveCapacity(maxEntries);
+  }
+
+  /**
+   * The tenant the methods without a tenant address.
+   *
+   * @return the bound tenant
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public TenantId tenant() {
+    return boundTenant;
+  }
+
+  /**
+   * The number of registrations forgotten so far because a bound was reached (SL053).
+   *
+   * @return the eviction count of this instance
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public synchronized long evictionCount() {
+    return evictions;
+  }
 
   @Override
   public void register(SubjectId subjectId, String sessionId) {
+    register(boundTenant, subjectId, sessionId);
+  }
+
+  /** {@inheritDoc} */
+  @Override
+  @ExperimentalJCustosApi
+  public void register(TenantId tenant, SubjectId subjectId, String sessionId) {
+    Objects.requireNonNull(tenant, "tenant");
     Objects.requireNonNull(subjectId, "subjectId");
     Objects.requireNonNull(sessionId, "sessionId");
-    bySubject.compute(subjectId, (key, current) -> {
-      Set<String> updated = current == null ? newSessionSet() : current;
-      updated.add(sessionId);
-      return updated;
-    });
+    Principal principal = new Principal(tenant, subjectId);
+    int evicted = 0;
+    synchronized (this) {
+      LinkedHashSet<String> current = byPrincipal.get(principal);
+      if (current != null && current.contains(sessionId)) {
+        return;
+      }
+      if (current != null && current.size() >= maxSessionsPerSubject) {
+        String oldest = current.iterator().next();
+        forget(principal, oldest);
+        evicted++;
+      }
+      if (byAge.size() >= maxEntries) {
+        Registration oldest = byAge.iterator().next();
+        forget(oldest.principal(), oldest.sessionId());
+        evicted++;
+      }
+      // SL053: an eviction above may have emptied and dropped the set of this principal, so it
+      // is looked up again - never written into a set the map no longer holds
+      byPrincipal.computeIfAbsent(principal, key -> new LinkedHashSet<>()).add(sessionId);
+      byAge.add(new Registration(principal, sessionId));
+      evictions += evicted;
+    }
+    if (evicted > 0) {
+      // no subject id and no session id - personal data, and possibly a credential
+      evictionWarnings.occurred(count -> HasLogger.staticLogger().warn("{}: the session registry"
+              + " is full ({} sessions per subject, {} in all); the oldest registration was"
+              + " forgotten and a logout of all sessions no longer reaches it ({} eviction(s)"
+              + " so far)", EVICTED, maxSessionsPerSubject, maxEntries, count));
+    }
   }
 
   @Override
@@ -52,10 +222,20 @@ public final class InMemorySubjectSessionRegistry implements SubjectSessionRegis
     if (subjectId == null || sessionId == null) {
       return;
     }
-    bySubject.computeIfPresent(subjectId, (key, current) -> {
-      current.remove(sessionId);
-      return current.isEmpty() ? null : current;
-    });
+    unregister(boundTenant, subjectId, sessionId);
+  }
+
+  /** {@inheritDoc} */
+  @Override
+  @ExperimentalJCustosApi
+  public void unregister(TenantId tenant, SubjectId subjectId, String sessionId) {
+    Objects.requireNonNull(tenant, "tenant");
+    if (subjectId == null || sessionId == null) {
+      return;
+    }
+    synchronized (this) {
+      forget(new Principal(tenant, subjectId), sessionId);
+    }
   }
 
   @Override
@@ -63,13 +243,26 @@ public final class InMemorySubjectSessionRegistry implements SubjectSessionRegis
     if (subjectId == null) {
       return List.of();
     }
-    Set<String> snapshot = bySubject.get(subjectId);
-    if (snapshot == null) {
+    return sessionsOf(boundTenant, subjectId);
+  }
+
+  /** {@inheritDoc} */
+  @Override
+  @ExperimentalJCustosApi
+  public Collection<String> sessionsOf(TenantId tenant, SubjectId subjectId) {
+    Objects.requireNonNull(tenant, "tenant");
+    if (subjectId == null) {
       return List.of();
     }
-    synchronized (snapshot) {
-      return List.copyOf(snapshot);
+    List<String> found;
+    int left;
+    synchronized (this) {
+      Set<String> current = byPrincipal.get(new Principal(tenant, subjectId));
+      found = current == null ? List.of() : List.copyOf(current);
+      left = leftUnderBoundTenant(tenant, subjectId);
     }
+    reportBoundTenant(tenant, found.size(), left);
+    return found;
   }
 
   @Override
@@ -77,16 +270,73 @@ public final class InMemorySubjectSessionRegistry implements SubjectSessionRegis
     if (subjectId == null) {
       return List.of();
     }
-    Set<String> removed = bySubject.remove(subjectId);
-    if (removed == null) {
+    return clearAll(boundTenant, subjectId);
+  }
+
+  /** {@inheritDoc} */
+  @Override
+  @ExperimentalJCustosApi
+  public Collection<String> clearAll(TenantId tenant, SubjectId subjectId) {
+    Objects.requireNonNull(tenant, "tenant");
+    if (subjectId == null) {
       return List.of();
     }
-    synchronized (removed) {
-      return List.copyOf(removed);
+    Principal principal = new Principal(tenant, subjectId);
+    List<String> removed;
+    int left;
+    synchronized (this) {
+      Set<String> current = byPrincipal.remove(principal);
+      if (current == null) {
+        removed = List.of();
+      } else {
+        removed = List.copyOf(current);
+        for (String sessionId : removed) {
+          byAge.remove(new Registration(principal, sessionId));
+        }
+      }
+      left = leftUnderBoundTenant(tenant, subjectId);
+    }
+    reportBoundTenant(tenant, removed.size(), left);
+    return removed;
+  }
+
+  /** Removes one registration from both indexes; caller holds the monitor. */
+  private void forget(Principal principal, String sessionId) {
+    LinkedHashSet<String> current = byPrincipal.get(principal);
+    if (current == null || !current.remove(sessionId)) {
+      return;
+    }
+    if (current.isEmpty()) {
+      byPrincipal.remove(principal);
+    }
+    byAge.remove(new Registration(principal, sessionId));
+  }
+
+  /**
+   * SL055: the registrations of the subject id under the bound tenant, when the call addressed
+   * another one; caller holds the monitor.
+   */
+  private int leftUnderBoundTenant(TenantId tenant, SubjectId subjectId) {
+    if (boundTenant.equals(tenant)) {
+      return 0;
+    }
+    Set<String> bound = byPrincipal.get(new Principal(boundTenant, subjectId));
+    return bound == null ? 0 : bound.size();
+  }
+
+  private void reportBoundTenant(TenantId tenant, int found, int left) {
+    if (left > 0) {
+      boundTenantWarning.report(this, tenant, boundTenant, found, left);
     }
   }
 
-  private static Set<String> newSessionSet() {
-    return java.util.Collections.synchronizedSet(new LinkedHashSet<>());
+  /** Test support: the number of registrations held in all. */
+  synchronized int size() {
+    return byAge.size();
+  }
+
+  /** Test support: the occurrences of the bound-tenant warning. */
+  long boundTenantWarnings() {
+    return boundTenantWarning.occurrences();
   }
 }

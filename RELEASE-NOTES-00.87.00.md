@@ -899,6 +899,20 @@ deploy.
 | Javadoc | `LoginAttemptContext`, both policies and `StandaloneLoginFlow` describe the rule; `StandaloneLoginFlow` recommends a device or key id as user name for token sign-ins. |
 | Tests | `LoginAttemptWithoutUsernameTest` (new, parameterised over both policies): five nameless failures from five addresses leave a sixth address open, six attempts in flight from six addresses are admitted, a lockout of one address does not reach another address or `alice`, the address limit still catches a nameless spray, the unattributable case stays locked, the store-backed policy writes no account key, a blank name stays nameless under `SubjectKeyCanonicalizer.exact()`, a name the canonicaliser empties is nameless and refused by `unlock`, and `unlockAddress` lifts a locked nameless pair. `StandaloneLoginFlowHardeningTest`: five invalid nameless tokens from other addresses do not lock a valid one. |
 
+### A flood of throwaway names no longer resets a login counter (SL012, decisions SL012-D1 and SL012-D2)
+
+| Area | Change |
+|---|---|
+| `BoundedAttemptTable` (internal, CWE-307, CWE-770) | A second eviction class: `put(..., retainLonger, now)` marks an entry that is to be evicted only after every unprotected entry without the mark; both classes keep the order of the last write. A table full of marked entries still evicts the oldest of them, so the bound holds. A third constructor argument, the eviction listener, is told about every entry the bound evicts, with its state, and not about expired or removed ones. |
+| `InMemoryLoginAttemptPolicy`, `InMemoryLoginAttemptStore` (CWE-307) | A counter one failure short of its threshold (`failures >= failureThreshold - 1`) and the lockout level the in-memory policy keeps for one `maxLockout` after a lockout ended are marked. Until now the bound evicted the unprotected entry written longest ago, whatever it held: a flood of `maxEntries` failed logins with throwaway names - half as many through `StoreBackedLoginAttemptPolicy`, whose tuple and account keys share the store's one table - reset the counter of an account four guesses into the threshold, round after round, and kept the progressive lockout on its first level. |
+| Eviction signal (new) | An eviction of a counter that still held failures or a lockout level is counted, logged as WARN `bruteforce/counter-evicted` at most once a minute with the count and the table bound - no user name, no address -, and audited as `RateLimitExceeded` with the scope `LoginAttemptPolicy.AUDIT_SCOPE_COUNTER_EVICTED` (`login:counter-evicted`, new, experimental), bundled once a second. |
+| New-key budget per address (SL012-D1, option a), behaviour change | One client address may create at most a quarter of `maxEntries` new counter keys per failure window, and at least 16 (the in-memory policy: (user, address) keys; the store: `(tenant, user, address)` tuple keys - the account key is reserved only after its tuple was admitted). An IPv6 address is counted on its /64 prefix, in the in-memory policy on the prefix of `LoginAttemptLimits.perAddress()` when the address counter is on. A further attempt that would create a key is answered with `LockedOut` until the window of the address ends and audited with the scope `LoginAttemptPolicy.AUDIT_SCOPE_NEW_KEY_BUDGET` (`login:new-key-budget`, new, experimental; subject: the address bucket, limit: the budget). Keys that exist, and other addresses, are not affected; an attempt without a client address is not charged. The budget is on by default and has no switch. |
+| `LoginAttemptStore.AttemptStatus` (SL012-D2, option a), experimental API | New component `refusalAudited` and factory `blockedAndAudited(failures, blockedUntil)`; the two-argument constructor, `open` and `blocked` set it to `false`. `InMemoryLoginAttemptStore` - also inside the Eclipse-Store adapter - answers a budget refusal with it after auditing the refusal itself, and `StoreBackedLoginAttemptPolicy` then publishes no `login:lockout` event for the throwaway name. |
+| `InMemoryLoginAttemptStore.flushRefusalAudit(Instant)` (new, experimental) | Publishes the counts the store holds back - failures not recorded, budget refusals, evictions - for a store that is shut down. |
+| `InMemoryAbuseDetectionService` (sibling) | A counter one event short of its block threshold is marked as well. The abuse detection has no budget and no eviction signal of its own; its `CLIENT_ADDRESS` dimension already counts a flood from one address on one counter. |
+| Javadoc | `BoundedAttemptTable`, both login classes, `LoginAttemptPolicy` and the abuse detection describe the order, the remaining limit under pressure, the signal and the budget. |
+| Tests | `LoginAttemptEvictionOrderTest` (new): four failures, a flood of 200 names from 200 addresses, the fifth failure locks - in-memory policy and store-backed policy over `InMemoryLoginAttemptStore(200)`; a lockout, its end, a flood of 400 names, and the second lockout lasts twice the first; a store full of near-threshold counters evicts the oldest; one WARN line per minute and the audited count equal to the counted evictions; an address past its budget is refused for the rest of its window while another address and an existing key are not, audited under `login:new-key-budget` and not as a lockout; one /64 shares a budget; the store's budget refusal is audited once (`storeBudgetRefusalIsAuditedOnce`); the `AttemptStatus` flag. `BoundedAttemptTableTest`: the two classes, the bound with only marked entries, lapsed protection and the listener. `AtomicLoginAttemptStoreContract.sl012CounterBelowThresholdSurvivesAKeySpray` (testkit): every bounded atomic store keeps a counter one failure short of its threshold through a spray of three times its bound. Without the eviction class the three flood tests and the contract case fail. `EclipseStoreLoginAttemptHardeningTest.lockoutSurvivesRestart` sprays from addresses of its own: from the victim's address the budget now refuses the spray, and then the victim's returning login, until the window of the address ends. |
+
 ### `PasswordHash.toString()` no longer prints the hash and the salt (SL013)
 
 | Area | Change |
@@ -1067,6 +1081,45 @@ deploy.
 | `SweepingSessionStore.save`, behaviour change | A record that reaches the store as `REVOKED` or `EXPIRED` while the stored one does not have that status yet is anchored at the current instant of the store's clock, so application code that still writes `withStatus(REVOKED)` keeps its mark for the full retention. Saving a terminal record again with the status it has does not extend it. |
 | `SweepingSessionStore` constructors | A retention shorter than the absolute lifetime of a `TimeoutSessionPolicy` is logged once as WARN `sessions/terminal-retention-below-lifetime` (`RETENTION_BELOW_LIFETIME`). |
 | Tests | `RevocationRetentionAnchorTest` (retention 1 h, lifetime 8 h, revocation at T0 + 2 h through `withStatus`, `revokedAt` and the registry: the mark is read at T0 + 2 h 59 min and gone after T0 + 3 h; a second save does not extend it; the warning; a scan of every main source and skill template of the repository for `.withStatus(REVOKED)`), `RestSweepingStoreRevocationHttpTest` (the late revocation is refused with 401 on a fresh node). |
+
+### The in-memory session store and registry are bounded; the sweep runs on write (SL053, decision SL053-D1)
+
+| Area | Change |
+|---|---|
+| `InMemorySessionStore` (CWE-770, CWE-613), behaviour change | Holds at most `maxEntries` records (`CapacityBound.DEFAULT_MAX_ENTRIES`, 100,000, by default; new constructors `(int)` and `(int, Clock)`, `maxEntries()`, `evictionCount()`). A save beyond the bound evicts a retired record first - `EXPIRED`, or `REVOKED` longer than `SessionEvictionOrder.REVOKED_RETENTION` (30 days) ago -, then the oldest `ACTIVE` one, logged as WARN `sessions/in-memory-store-evicted` at most once a minute. A `REVOKED` record within its retention is never evicted: when only such records are left, the save is refused with `IllegalStateException` and the code `sessions/in-memory-store-capacity-exceeded` (`CAPACITY_EXCEEDED_CODE`). Until now every login added a record that was never removed. |
+| `SessionEvictionOrder` (new, experimental) | The one rule which records a bounded session store may evict and which first, shared by `InMemorySessionStore` and the Eclipse-Store session store. |
+| `SweepingSessionStore`, behaviour change | `save` sweeps expired and outdated terminal records at most once per `SAVE_SWEEP_INTERVAL` (one minute); a failing sweep is logged as WARN `sessions/save-sweep-failed` and does not fail the save. `sweepAll()` (new, experimental) sweeps every record at once and returns how many were expired or deleted. Until now the sweep ran only when a record was read. |
+| `InMemorySubjectSessionRegistry` (CWE-770), behaviour change | At most `DEFAULT_MAX_SESSIONS_PER_SUBJECT` (1,000) registrations per principal and `CapacityBound.DEFAULT_MAX_ENTRIES` in all (constructor `(TenantId, int, int)`); beyond them the oldest registration of the principal, or of the registry, is forgotten, counted (`evictionCount()`) and logged as WARN `session-registry/evicted` without subject or session id. A forgotten registration is no longer reached by a logout of all sessions; the session itself is not ended. |
+| Follow-ups (SL053-D1, option a) | The bootstrap does not wrap a registered store; deleting the records of the demo and skill-template session stores on session end and a bound for the REST demo token store are separate items. |
+| Tests | `InMemorySessionStoreBoundTest` (200,000 saves against a bound of 1,000, a revocation that survives the flood, a store full of revocations refuses, the eviction order, the sweep on write and `sweepAll`), `SubjectSessionRegistryTenantAndBoundTest` (one session per subject with a total bound of two over five registrations - `sessionsOf`, `clearAll` and `evictionCount` -, fifty rounds of registrations past the total bound, the per-subject and the total bound), the bounded-store case of `SessionStoreContract` for `InMemorySessionStore`. |
+
+### Resetting a security version raises it (SL054, decision SL054-D1)
+
+| Area | Change |
+|---|---|
+| `JCustosVersionStore.reset`, `InMemoryJCustosVersionStore`, `EclipseStoreJCustosVersionStore`, `ObservableJCustosVersionStore` (CWE-613, CWE-367), behaviour change | `reset(key)` raises the version like `increment(key)` instead of returning it to `JCustosVersion.INITIAL`. A session that took its snapshot at version 1, was invalidated at version 2 and saw a reset before its next check matched again and was served (an ABA case); the version is now monotonic, so a refused snapshot stays refused. `ObservableJCustosVersionStore` notifies the stored version. |
+| `JCustosVersionStore.isProcessScoped()` (new, experimental) | `true` for `InMemoryJCustosVersionStore` - its versions end with the process, so the snapshots of sessions that outlive it on another store are judged against a fresh counter - and delegated by `ObservableJCustosVersionStore`; `false` by default. |
+| `JCustosVersionStoreContract` (testkit), stricter tests | `sl054ResetRaisesTheVersion`, `sl054ResetOfUnknownKeyInvalidatesInitial`, `sl054ResetNeverRevivesARefusedSnapshot`, `sl054ResetHasNoAba` and `sl054RefusedSnapshotStaysRefusedAcrossRestart` replace the tests that pinned the old reset; `sl199` expects the reset version after the restart. The Eclipse-Store binding runs the restart case over a reopened storage. |
+| Tests | `InMemoryJCustosVersionStoreTest`, `JCustosVersionCheckTest` (`resetDoesNotReviveRefusedSnapshot`), `ObservableJCustosVersionStoreTest`. |
+
+### Ending all sessions stays within the tenant (SL055, decision SL055-D1)
+
+| Area | Change |
+|---|---|
+| `SubjectSessionRegistry` (CWE-668), experimental API | New default methods `register`, `unregister`, `sessionsOf` and `clearAll` with a `TenantId`; for `TenantId.DEFAULT` they delegate to the methods without one, any other tenant is refused with `UnsupportedOperationException`, so a registry of your own that knows no tenants fails instead of ending the sessions of every tenant. |
+| `InMemorySubjectSessionRegistry`, behaviour change | Keyed by principal - tenant and subject id - and bound to a tenant (`TenantId.DEFAULT`, or the one of the new constructor). Until now `clearAll(admin)` ended the registrations of `admin` in every tenant. A tenant-scoped `clearAll`/`sessionsOf` that meets registrations of the same subject id under the bound tenant logs WARN `session-registry/registered-under-bound-tenant` at most once a minute, with both tenants and without the subject id; it does not end them (SL055-D1, option a). |
+| `StoreBackedSubjectSessionRegistry`, behaviour change | Bound to the tenant of its constructor; the tenant overloads address another one. A record is only refreshed, revoked, listed or cleared for the tenant it carries: `register` replaces an `ACTIVE` record of another tenant by one of its own, `unregister` leaves it untouched - both log WARN `session-registry/foreign-tenant-record` -, and a `REVOKED` record blocks its id in every tenant, as before. Until now `register` for `beta` refreshed a record of `acme` and kept it under `acme`, and `unregister` revoked it across the boundary. |
+| `LogoutService`, `SubjectClearingLogoutService`, `NoopLogoutService`, `VaadinLogoutService` | `logout(TenantId, SubjectId, LogoutScope)` (new default, experimental) and `SubjectClearingLogoutService.logoutWithOutcome(TenantId, ...)`; the default refuses `AllSessionsOfSubject` for a tenant other than `DEFAULT`. `VaadinLogoutService.logoutAllSessions(subject, tenant)` clears the application registry for that tenant, and still revokes the session records of that tenant when the registry refuses, rethrowing its failure afterwards. Remembered incomplete logouts are kept per principal. |
+| Tests | `SubjectSessionRegistryTenantAndBoundTest` (two tenants with one subject id in both registries, the takeover and the refused revocation of a foreign record, the warnings, the logout overloads and the refusing defaults), `VaadinLogoutServiceTest` (`logoutAllSessions(admin, beta)` leaves `acme/admin` registered; a tenant-less registry refuses while the store record of `beta` is revoked). |
+
+### The session registry warns about a raw session id (SL056, decision SL056-D1)
+
+| Area | Change |
+|---|---|
+| `StoreBackedSubjectSessionRegistry` (CWE-312, JS-SEC-117) | The first `register` with an id that is not a `SessionRef` reference logs WARN `session-registry/raw-session-id` once per instance, naming only the reference of the id; the store and the record are unchanged (SL056-D1, option a). The registry keeps what it is given in a store that may be durable, so the id must be a reference, never the credential of the session. |
+| `SessionId.toString()`, behaviour change | Prints `SessionId[ref=sref-...]`, the reference, instead of the value. |
+| Javadoc | `SubjectSessionRegistry`, `LogoutListener` and `SessionId` say that a session id passed to the registry is a non-secret reference. |
+| Tests | `SubjectSessionRegistryTenantAndBoundTest` (the warning once and without the raw value, a revocation stays final, `toString`, the Javadoc of the three types). |
 
 ### Trusted proxy ranges are accepted in canonical notation only (SL060)
 
@@ -2355,6 +2408,8 @@ maintainer's confirmation:
 | SL010-D1 (`a78f8bd4`) | How are sign-ins without a user name and without a client address counted? | (b) They keep sharing one counter (fail-closed) and the policy logs `bruteforce/unattributable-attempt` once |
 | SL010-D2 (`aba09721`) | How is a lockout of nameless attempts from one address lifted? | (a) `unlockAddress(...)` resets the nameless pair of that address as well, in the tenant of the call; no new API. |
 | SL011-D1 (`1d5ac062`) | How do the `ApiKeyDenied` entries chained before the upgrade keep verifying? | (a) `refusals` is a nullable `Integer`, `null` for a single refusal, read through `refusalCount()`; payload 2 of a single refusal keeps the bytes of 00.86.00. |
+| SL012-D1 (`f754973c`) | Do the in-memory login tables limit the new keys one client address may create? | (a) A budget derived from the capacity - a quarter of `maxEntries`, at least 16, per address (IPv6 per /64) and window -, on by default |
+| SL012-D2 (`0c72eccf`) | How does `StoreBackedLoginAttemptPolicy` learn that the store has audited a budget refusal already? | (a) The new component `refusalAudited` of `AttemptStatus` with the factory `blockedAndAudited` |
 | SL011-D2 (`abde2596`) | Which key hash does a bundle of unknown keys from one client address carry? | (a) `UNATTRIBUTED_KEY_HASH` and an empty subject once it stands for more than one refusal. |
 | SL014-D1 (`79fcf438`) | How is a `LoginAttemptStore` without atomic attempt operations handled? | (a) The four operations are abstract; the former defaults are `LegacyLoginAttemptStore`, reported by `isStoreAtomic()`, a WARN line and the finding `bruteforce/store-not-atomic` - a WARNING in PRODUCTION, an ERROR in STRICT only, although the finding asked for an ERROR in PRODUCTION as well |
 | SL015-D1 (`53d59a60`) | From which length and in which form is the user name of login audit events bounded? | (a) Unchanged up to 256 characters, beyond that 128 characters, `...` and the throttle's digest key; `LoginView` refuses such a name on the server |
@@ -2366,6 +2421,10 @@ maintainer's confirmation:
 | SL025-D1 (`8f129a34`) | Do the `SubjectPredicates` match the hierarchy and wildcards, in `denyIf` too? | (a) Yes; `hasRoleExactly` and `hasPermissionExactly` keep the literal comparison |
 | SL172-D1 (`bf37f6ad`) | How does the standalone bootstrap report the subject store without `.subjectStore(...)`? | (a) The store in force as `pre-set` or `spi-registered`; `missing-subject-store` and `ambiguous-subject-store` as ERROR in every mode |
 | SL057-D1 (`a59df511`) | How is a logout whose listener failed audited, and how can it be repeated? | (a) The new event `LogoutIncomplete` and a bounded memory in the service; the registry is still cleared first |
+| SL053-D1 (`de96a8d4`) | How are the in-memory session store and registry bounded? | (a) Bounded store and registry, sweep on write; no wrapping by the bootstrap, the demo and template stores follow separately |
+| SL054-D1 (`156c8786`) | How is the ABA case of a reset security version closed? | (b) `reset` raises the version; `isProcessScoped()` marks the in-memory store, documented |
+| SL055-D1 (`5130d625`) | What happens with registrations under the bound tenant when all sessions of a subject are ended for another tenant? | (a) A rate-limited warning without the subject id; nothing is ended across the tenant boundary |
+| SL056-D1 (`2a138397`) | How does the registry deal with a raw session id? | (a) The store stays unchanged; one warning per instance, `SessionId.toString()` shows the reference |
 | SL058-D1 (`aa2b6140`) | How are durations beyond the time line, such as `ChronoUnit.FOREVER`, handled? | (a) Core compares without overflow, such a value never ends; the DX bootstrap refuses it as `sessions/invalid-timeout` |
 | SL001-D1 (`85ba2d8c`) | Which audit event records a set-up rejected after a valid token? | (a) The new event `BootstrapSetupRejected` (`reason`, `clientAddress`) |
 | SL002-D1 (`daf3bbf8`) | How is the removal of a stale bootstrap token at the start audited? | (a) The new event `BootstrapTokenDiscarded` (`reason` `StaleAfterSetup`) plus the WARN `bootstrap/stale-token-removed` |
@@ -3393,6 +3452,21 @@ deploying, check:
   as no name also under a canonicaliser that does not trim; `unlock` of a name that is blank once
   canonicalised answers `InvalidTarget`. A lockout of nameless attempts from one address is
   lifted with `unlockAddress(...)` for that address, which now resets that pair as well.
+- **A flood of throwaway names no longer evicts near-threshold counters; a budget of new keys per
+  address (SL012, decisions SL012-D1 and SL012-D2), behaviour change.** `InMemoryLoginAttemptPolicy`
+  and `InMemoryLoginAttemptStore` answer `LockedOut` to an attempt that would create a new counter
+  key once its client address has created a quarter of `maxEntries` (at least 16) new keys within
+  the failure window; the refusal ends with the window of the address and is audited as
+  `login:new-key-budget`. With the default bound that is 25,000 new names per address and window;
+  a small `maxEntries` behind a large NAT can reach it - raise `maxEntries`, or put the address
+  counter in front with a resolver that sees the real client. Alert on the WARN
+  `bruteforce/counter-evicted` and the audit scope `login:counter-evicted`: the tables were full
+  and a counter with failures was evicted. `LoginAttemptStore.AttemptStatus` has a third
+  component, `refusalAudited`: code that calls the canonical constructor or deconstructs the
+  record with a two-component pattern uses `AttemptStatus.blocked`/`open` or the two-argument
+  constructor, which stay. A bounded atomic store of your own now has to pass
+  `AtomicLoginAttemptStoreContract.sl012CounterBelowThresholdSurvivesAKeySpray`: evict counters
+  near their threshold last.
 - **`PasswordHash.toString()` masks the hash (SL013), behaviour change.** Code or tests that
   parsed the `toString()` text of a `PasswordHash` use `serialize()` instead.
 - **The attempt operations of `LoginAttemptStore` are abstract (SL014, decision SL014-D1),
@@ -3495,6 +3569,39 @@ deploying, check:
   `SubjectStore` registrations (for example `jCustos-standalone` and `jCustos-vaadin`) is
   reported as `ambiguous-subject-store` and refuses a STRICT start: pass the store to
   `.subjectStore(...)` or remove one registration.
+- **The in-memory session store and registry are bounded (SL053, decision SL053-D1), behaviour
+  change.** `InMemorySessionStore` keeps at most 100,000 records by default and evicts retired,
+  then the oldest active ones; when only revocations within their 30-day retention are left, a save
+  throws `IllegalStateException` with `sessions/in-memory-store-capacity-exceeded`, so a login
+  fails instead of a revocation being forgotten. `SweepingSessionStore.save` now sweeps once a
+  minute; a test that counts records after saves sees expired ones gone. `InMemorySubjectSessionRegistry`
+  keeps at most 1,000 registrations per subject: an application that registers more per subject
+  passes a larger bound to the new constructor. Watch `sessions/in-memory-store-evicted` and
+  `session-registry/evicted`.
+- **A reset raises the security version (SL054, decision SL054-D1), behaviour change, stricter
+  tests.** `JCustosVersionStore.reset(key)` no longer returns to `JCustosVersion.INITIAL`; a
+  session whose snapshot predates the reset is refused, also when the reset happened right after
+  an invalidation. Code that compared a version with `INITIAL` after a reset compares with the
+  value `current(key)` returns. A version store of your own implements `reset` as an increment,
+  or it fails the new `sl054` tests of `JCustosVersionStoreContract`; a store that lives only as
+  long as its process overrides `isProcessScoped()` to return `true`.
+- **Ending all sessions stays within the tenant (SL055, decision SL055-D1), behaviour change.**
+  `InMemorySubjectSessionRegistry.clearAll(subject)` and the store-backed registry act only on the
+  tenant the registry is bound to (`TenantId.DEFAULT` unless the constructor names another). A
+  multi-tenant application registers through `register(tenant, subject, id)` and ends through
+  `clearAll(tenant, subject)`, `LogoutService.logout(tenant, subject, scope)` or
+  `VaadinLogoutService.logoutAllSessions(subject, tenant)`. Registrations made without a tenant on
+  behalf of another tenant are not reached by those calls - the warning
+  `session-registry/registered-under-bound-tenant` points at them; move them to the tenant
+  overloads. A `SubjectSessionRegistry` or `LogoutService` of your own that serves tenants
+  overrides the new tenant methods; the defaults refuse every tenant but `DEFAULT` with
+  `UnsupportedOperationException`. A store-backed record of another tenant under the same session
+  id is replaced on `register` and left alone on `unregister`.
+- **Register session references, not raw ids (SL056, decision SL056-D1).** Pass
+  `SessionRef.of(id)` (or an id that is already a reference) to
+  `StoreBackedSubjectSessionRegistry.register`; a raw id is still stored, and logged once as
+  `session-registry/raw-session-id`. `SessionId.toString()` prints the reference: code that used
+  it as the value calls `value()`.
 - **A logout whose listener failed is audited as `LogoutIncomplete` (SL057), behaviour change
   and new `AuditEvent` variant.** `SubjectClearingLogoutService` no longer audits such a session
   as `LogoutPerformed`. Evaluations that count `LogoutPerformed` as a completed teardown now see

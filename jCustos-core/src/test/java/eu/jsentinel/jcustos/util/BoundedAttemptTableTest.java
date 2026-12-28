@@ -159,4 +159,56 @@ class BoundedAttemptTableTest {
     });
     assertEquals(List.of("soon"), first, "the visitor stops the walk");
   }
+
+  @Test
+  @DisplayName("SL012: entries marked retain-longer go only after every plain entry, the oldest plain one first")
+  void retainedEntriesGoAfterPlainOnes() {
+    Instant far = T0.plusSeconds(3600);
+    List<String> evicted = new ArrayList<>();
+    BoundedAttemptTable<String, String> marked = new BoundedAttemptTable<>(3, null,
+        (key, state) -> evicted.add(key + "=" + state));
+    marked.put("near", "N", far, null, true, T0);
+    marked.put("plain-1", "P1", far, null, T0);
+    marked.put("plain-2", "P2", far, null, T0);
+
+    assertTrue(marked.put("plain-3", "P3", far, null, T0.plusSeconds(1)));
+    assertTrue(marked.put("plain-4", "P4", far, null, T0.plusSeconds(2)));
+    assertEquals(List.of("plain-1=P1", "plain-2=P2"), evicted, "the plain entries go, oldest first");
+    assertEquals("N", marked.peek("near"), "the marked entry, although older, stays");
+  }
+
+  @Test
+  @DisplayName("SL012: with only marked entries left the bound still holds - the oldest marked entry goes")
+  void tableOfMarkedEntriesStillEvicts() {
+    Instant far = T0.plusSeconds(3600);
+    List<String> evicted = new ArrayList<>();
+    BoundedAttemptTable<String, String> marked = new BoundedAttemptTable<>(2, null,
+        (key, state) -> evicted.add(key));
+    marked.put("a", "A", far, null, true, T0);
+    marked.put("b", "B", far, null, true, T0);
+    marked.put("a", "A2", far, null, true, T0.plusSeconds(1));
+
+    assertTrue(marked.hasRoomFor("c", T0.plusSeconds(2)));
+    assertTrue(marked.put("c", "C", far, null, T0.plusSeconds(2)));
+    assertEquals(List.of("b"), evicted, "the marked entry written longest ago - a rewrite renews it");
+    assertEquals(2, marked.size());
+  }
+
+  @Test
+  @DisplayName("SL012: a protection that lapses returns the entry to its own class; expiry and removal are no evictions")
+  void lapsedProtectionKeepsTheMarkAndExpiryIsNoEviction() {
+    List<String> evicted = new ArrayList<>();
+    BoundedAttemptTable<String, String> marked = new BoundedAttemptTable<>(2, null,
+        (key, state) -> evicted.add(key));
+    marked.put("locked", "L", T0.plusSeconds(3600), T0.plusSeconds(10), true, T0);
+    marked.put("plain", "P", T0.plusSeconds(3600), null, T0.plusSeconds(1));
+
+    assertTrue(marked.put("new", "X", T0.plusSeconds(3600), null, T0.plusSeconds(20)));
+    assertEquals(List.of("plain"), evicted, "the lapsed lockout keeps its mark and stays");
+
+    marked.remove("new");
+    marked.put("short", "S", T0.plusSeconds(30), null, T0.plusSeconds(21));
+    assertNull(marked.get("short", T0.plusSeconds(30)));
+    assertEquals(List.of("plain"), evicted, "removal and expiry are not reported as evictions");
+  }
 }

@@ -17,6 +17,8 @@
 package eu.jsentinel.jcustos.logout;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -29,9 +31,11 @@ import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SessionStore;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static java.util.Objects.requireNonNull;
 
@@ -77,8 +81,41 @@ import static java.util.Objects.requireNonNull;
  * and administration views over {@link SessionStore#findAll()} show it as {@code REVOKED}.
  * Without such a sweep the terminal records accumulate; run the store with one.
  *
- * <p>Bound to one {@link TenantId} at construction. Multi-tenant
- * deployments instantiate one registry per tenant.
+ * <p><strong>Tenants (SL055, since 00.87.00).</strong> The registry is bound to one
+ * {@link TenantId} at construction; the methods without a tenant address it, the overloads with
+ * a {@link TenantId} the given one. Either way a record is only refreshed, revoked, listed or
+ * cleared for the tenant it carries. Until 00.87.00 {@code register} and {@code unregister}
+ * looked a record up by its id alone and compared only the subject id, so the registry of
+ * tenant {@code beta} refreshed - and kept under {@code acme}, with the version snapshot of
+ * {@code acme/admin} - a record that {@code acme} had written for the same session id and the
+ * same subject id, and {@code unregister} revoked it across the tenant boundary (an incomplete
+ * fix of JS-SEC-075). Now:
+ * <ul>
+ *   <li>{@code register} replaces an {@code ACTIVE} or {@code EXPIRED} record of another
+ *       tenant by a fresh {@code ACTIVE} record of its own tenant with that tenant's version
+ *       snapshot and logs the warning {@value #FOREIGN_TENANT_RECORD} with the session
+ *       reference;</li>
+ *   <li>{@code unregister} leaves a record of another tenant untouched and logs the same
+ *       warning;</li>
+ *   <li>a {@code REVOKED} record blocks the registration of its id in every tenant - the
+ *       lock of JS-SEC-131 stays tenant-blind on purpose, it fails closed;</li>
+ *   <li>a tenant-scoped {@code sessionsOf} or {@code clearAll} for a tenant other than the
+ *       bound one that meets active records of the same subject id under the bound tenant logs
+ *       the warning {@value InMemorySubjectSessionRegistry#REGISTERED_UNDER_BOUND_TENANT}, at
+ *       most once per {@link SafeAuditPublisher#WARNING_INTERVAL}, without the subject id; it
+ *       never revokes them.</li>
+ * </ul>
+ * The mutating methods are serialised per instance only; registries of different tenants over
+ * one store are not serialised against each other.
+ *
+ * <p><strong>Session references, never credentials (JS-SEC-117, SL056, CWE-522).</strong> The
+ * registered value becomes the {@link SessionId} of a record, so it is written to the store,
+ * its backups and every administration view over {@link SessionStore#findAll()}. Register a
+ * non-secret identifier such as {@code SessionRef.of(id)}, a session row id or a token id -
+ * never the session cookie or the bearer token. A value that is not a
+ * {@link SessionRef#isReference(String) reference} is stored unchanged, so a lookup under the
+ * registered value keeps working, but the first one per instance logs the warning
+ * {@value #RAW_SESSION_ID} with its reference only (since 00.87.00).
  *
  * <p>For Phase 4c (JCustosVersionCheck-driven session refresh),
  * pass a {@link JCustosVersionStore} so each fresh session
@@ -91,6 +128,28 @@ import static java.util.Objects.requireNonNull;
 @ExperimentalJCustosApi
 public final class StoreBackedSubjectSessionRegistry implements SubjectSessionRegistry {
 
+  /**
+   * Key of the warning logged once per instance when a registered value is not a
+   * {@link SessionRef} (SL056).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String RAW_SESSION_ID = "session-registry/raw-session-id";
+
+  /**
+   * Key of the warning logged when {@code register} or {@code unregister} meets a record of
+   * the session id that belongs to another tenant (SL055).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String FOREIGN_TENANT_RECORD = "session-registry/foreign-tenant-record";
+
+  private final AtomicBoolean rawIdReported = new AtomicBoolean();
+  private final RateLimitedWarning foreignTenantWarnings =
+      new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
+  private final BoundTenantMissWarning boundTenantWarning = new BoundTenantMissWarning();
   private final SessionStore store;
   private final TenantId tenant;
   private final Clock clock;
@@ -145,38 +204,83 @@ public final class StoreBackedSubjectSessionRegistry implements SubjectSessionRe
   }
 
   @Override
-  public synchronized void register(SubjectId subjectId, String sessionId) {
+  public void register(SubjectId subjectId, String sessionId) {
+    register(tenant, subjectId, sessionId);
+  }
+
+  /**
+   * Registers the session for {@code subjectId} of {@code tenant}, as described in the class
+   * comment (SL055).
+   *
+   * @param tenant    the tenant of the subject; non-null
+   * @param subjectId the subject; non-null
+   * @param sessionId the session reference; non-blank
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public synchronized void register(TenantId tenant, SubjectId subjectId, String sessionId) {
+    requireNonNull(tenant, "tenant must not be null");
     requireNonNull(subjectId, "subjectId must not be null");
     SessionId sid = sessionIdFrom(sessionId);
-    java.time.Instant now = clock.instant();
+    reportRawSessionId(sessionId);
+    Instant now = clock.instant();
     SessionRecord existing = store.findById(sid).orElse(null);
     if (existing != null && existing.status() == SessionStatus.REVOKED) {
-      // JS-SEC-131 (CWE-613): a revocation is final for the id. Replacing the record would
-      // revive the session on every node that consults the store.
+      // JS-SEC-131 (CWE-613): a revocation is final for the id, in every tenant (SL055: fails
+      // closed). Replacing the record would revive the session on every node that consults
+      // the store.
       HasLogger.staticLogger().warn("Session registry: session {} is revoked; the registration is"
           + " ignored and the record stays REVOKED", SessionRef.of(sessionId));
       return;
     }
+    if (existing != null && !existing.tenant().equals(tenant)) {
+      // SL055 (CWE-613): the id is taken over by another tenant; the record of the old one is
+      // replaced, not refreshed under the wrong tenant and snapshot
+      reportForeignTenant("replaced by a fresh record of tenant", sessionId, existing, tenant);
+    }
     // JS-SEC-075 (CWE-613 / CWE-384): refresh only a record that is still this
-    // subject's live session. A record bound to another subject (the container
-    // reused the id) or one that is EXPIRED is replaced by a fresh ACTIVE record
-    // with the new subject's own version snapshot — otherwise clearAll(A) would
-    // end B's session, sessionsOf(B) would not know it and drift detection would
-    // compare B against A's snapshot.
+    // principal's live session. A record bound to another subject (the container
+    // reused the id), to another tenant (SL055) or one that is EXPIRED is replaced by a
+    // fresh ACTIVE record with the new principal's own version snapshot — otherwise
+    // clearAll(A) would end B's session, sessionsOf(B) would not know it and drift detection
+    // would compare B against A's snapshot.
     SessionRecord record = existing != null
+        && existing.tenant().equals(tenant)
         && existing.subjectId().equals(subjectId)
         && existing.status().isActive()
         ? existing.withLastActivityAt(now)
         : new SessionRecord(sid, subjectId, tenant, now, now,
-            snapshotVersionFor(subjectId), SessionStatus.ACTIVE);
+            snapshotVersionFor(tenant, subjectId), SessionStatus.ACTIVE);
     store.save(record);
   }
 
-  private JCustosVersion snapshotVersionFor(SubjectId subjectId) {
+  private JCustosVersion snapshotVersionFor(TenantId recordTenant, SubjectId subjectId) {
     if (versionStore == null) {
       return JCustosVersion.INITIAL;
     }
-    return versionStore.current(new JCustosVersionKey(tenant, subjectId));
+    return versionStore.current(new JCustosVersionKey(recordTenant, subjectId));
+  }
+
+  /** SL056 (CWE-522): once per instance, with the reference only - never the value itself. */
+  private void reportRawSessionId(String sessionId) {
+    if (!SessionRef.isReference(sessionId) && rawIdReported.compareAndSet(false, true)) {
+      HasLogger.staticLogger().warn("{}: a session was registered under a value that is not a"
+              + " session reference ({}); the value becomes the key of a record in the session"
+              + " store and is listed by administration views. Register SessionRef.of(id), a"
+              + " session row id or a token id - never the session cookie or the bearer token"
+              + " (JS-SEC-117; reported once per registry)", RAW_SESSION_ID,
+          SessionRef.of(sessionId));
+    }
+  }
+
+  /** SL055: rate-limited, with the session reference and both tenants, without the subject. */
+  private void reportForeignTenant(String action, String sessionId, SessionRecord existing,
+                                   TenantId requested) {
+    foreignTenantWarnings.occurred(count -> HasLogger.staticLogger().warn("{}: the record of"
+            + " session {} belongs to tenant {}; it is {} {} ({} occurrence(s) so far)",
+        FOREIGN_TENANT_RECORD, SessionRef.of(sessionId), existing.tenant().value(), action,
+        requested.value(), count));
   }
 
   /**
@@ -190,7 +294,8 @@ public final class StoreBackedSubjectSessionRegistry implements SubjectSessionRe
    * later {@link #register(SubjectId, String) register} of the id wrote a fresh
    * {@code ACTIVE} record. A record that is already {@code REVOKED} is left exactly as it is,
    * {@code lastActivityAt} included. A record of another subject, or an unknown id, is not
-   * touched. The record is removed by the retention sweep of a
+   * touched; since 00.87.00 neither is a record of another tenant (SL055), which logs the
+   * warning {@value #FOREIGN_TENANT_RECORD}. The record is removed by the retention sweep of a
    * {@link eu.jsentinel.jcustos.session.SweepingSessionStore SweepingSessionStore}, never
    * here.
    *
@@ -198,18 +303,56 @@ public final class StoreBackedSubjectSessionRegistry implements SubjectSessionRe
    * @param sessionId the session id; non-blank
    */
   @Override
-  public synchronized void unregister(SubjectId subjectId, String sessionId) {
+  public void unregister(SubjectId subjectId, String sessionId) {
+    unregister(tenant, subjectId, sessionId);
+  }
+
+  /**
+   * Ends one session of {@code subjectId} of {@code tenant} by status, as
+   * {@link #unregister(SubjectId, String)} does for the bound tenant (SL055).
+   *
+   * @param tenant    the tenant of the subject; non-null
+   * @param subjectId the subject the session belongs to; non-null
+   * @param sessionId the session id; non-blank
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public synchronized void unregister(TenantId tenant, SubjectId subjectId, String sessionId) {
+    requireNonNull(tenant, "tenant must not be null");
     requireNonNull(subjectId, "subjectId must not be null");
     SessionId sid = sessionIdFrom(sessionId);
     store.findById(sid).ifPresent(record -> {
-      if (record.subjectId().equals(subjectId) && record.status() != SessionStatus.REVOKED) {
-        store.save(revoked(record, clock.instant()));
+      if (!record.subjectId().equals(subjectId) || record.status() == SessionStatus.REVOKED) {
+        return;
       }
+      if (!record.tenant().equals(tenant)) {
+        // SL055 (CWE-613): another tenant's session of the same subject id is not ours to end
+        reportForeignTenant("left untouched by an unregister for tenant", sessionId, record,
+            tenant);
+        return;
+      }
+      store.save(revoked(record, clock.instant()));
     });
   }
 
   @Override
   public Collection<String> sessionsOf(SubjectId subjectId) {
+    return sessionsOf(tenant, subjectId);
+  }
+
+  /**
+   * The ids of the active records of {@code subjectId} of {@code tenant} (SL055).
+   *
+   * @param tenant    the tenant of the subject; non-null
+   * @param subjectId the subject; non-null
+   * @return snapshot of active session ids, possibly empty
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public Collection<String> sessionsOf(TenantId tenant, SubjectId subjectId) {
+    requireNonNull(tenant, "tenant must not be null");
     requireNonNull(subjectId, "subjectId must not be null");
     List<SessionRecord> records = store.findBySubject(tenant, subjectId);
     List<String> ids = new ArrayList<>(records.size());
@@ -218,6 +361,7 @@ public final class StoreBackedSubjectSessionRegistry implements SubjectSessionRe
         ids.add(record.sessionId().value());
       }
     }
+    reportBoundTenant(tenant, subjectId, ids.size());
     return List.copyOf(ids);
   }
 
@@ -253,26 +397,66 @@ public final class StoreBackedSubjectSessionRegistry implements SubjectSessionRe
    *         {@code REVOKED} before the call
    */
   @Override
-  public synchronized Collection<String> clearAll(SubjectId subjectId) {
+  public Collection<String> clearAll(SubjectId subjectId) {
+    return clearAll(tenant, subjectId);
+  }
+
+  /**
+   * Ends every session of {@code subjectId} of {@code tenant} by status, as
+   * {@link #clearAll(SubjectId)} does for the bound tenant (SL055). Records of the same
+   * subject id in any other tenant are left untouched.
+   *
+   * @param tenant    the tenant of the subject; non-null
+   * @param subjectId the subject; non-null
+   * @return the ids of the records this call revoked
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public synchronized Collection<String> clearAll(TenantId tenant, SubjectId subjectId) {
+    requireNonNull(tenant, "tenant must not be null");
     requireNonNull(subjectId, "subjectId must not be null");
     List<SessionRecord> records = store.findBySubject(tenant, subjectId);
     List<String> revoked = new ArrayList<>(records.size());
-    java.time.Instant now = clock.instant();
+    Instant now = clock.instant();
     for (SessionRecord record : records) {
-      if (record.status() == SessionStatus.REVOKED) {
+      // findBySubject is tenant-scoped; the comparison guards a store that is not
+      if (record.status() == SessionStatus.REVOKED || !record.tenant().equals(tenant)) {
         continue;
       }
       store.save(revoked(record, now));
       revoked.add(record.sessionId().value());
     }
+    reportBoundTenant(tenant, subjectId, revoked.size());
     return List.copyOf(revoked);
+  }
+
+  /** SL055: a tenant-scoped call that meets active records under the bound tenant says so. */
+  private void reportBoundTenant(TenantId requested, SubjectId subjectId, int found) {
+    if (tenant.equals(requested)) {
+      return;
+    }
+    int left = 0;
+    for (SessionRecord record : store.findBySubject(tenant, subjectId)) {
+      if (record.status().isActive()) {
+        left++;
+      }
+    }
+    if (left > 0) {
+      boundTenantWarning.report(this, requested, tenant, found, left);
+    }
+  }
+
+  /** Test support: the occurrences of the bound-tenant warning. */
+  long boundTenantWarnings() {
+    return boundTenantWarning.occurrences();
   }
 
   /**
    * The record with the status {@code REVOKED}; its {@code lastActivityAt} moves to
    * {@code now} when that lies later, the anchor of the retention of terminal records.
    */
-  private static SessionRecord revoked(SessionRecord record, java.time.Instant now) {
+  private static SessionRecord revoked(SessionRecord record, Instant now) {
     return record.revokedAt(now);
   }
 

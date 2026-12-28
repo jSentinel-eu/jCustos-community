@@ -32,9 +32,22 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
  * <p>The API is behaviour-flavoured rather than pure CRUD because
  * the data shape is so narrow (a single non-negative counter):
  * callers either read the current version, atomically bump it, or
- * reset it. The reset path is intentional — an admin tooling that
- * forces a clean state for a tenant can call {@link #reset} per
- * subject.
+ * reset it.
+ *
+ * <p><strong>The counter only grows (SL054, CWE-613, since 00.87.00).</strong> The drift check
+ * compares a snapshot with the current value for equality, so a counter that went back would
+ * accept again a snapshot it had refused: after {@code increment, reset} the snapshot
+ * {@link JCustosVersion#INITIAL} was current again, after
+ * {@code increment, increment, reset, increment} the snapshot {@code 1}. Until 00.87.00
+ * {@link #reset} set the counter back to {@link JCustosVersion#INITIAL}; now it raises it like
+ * {@link #increment}, which is what a clean state for a subject means: every session and token
+ * issued before ends. An administration tool may still call it per subject.
+ *
+ * <p><strong>Process-scoped stores (SL054).</strong> A store that forgets its counters with the
+ * process, such as {@link InMemoryJCustosVersionStore}, starts again at
+ * {@link JCustosVersion#INITIAL} after a restart; sessions or tokens that outlive the process in
+ * a persistent store would then match a fresh counter. {@link #isProcessScoped()} tells; pair
+ * such a store only with sessions and tokens that end with the process.
  *
  * <p>Implementations must be thread-safe; concurrent {@code current}
  * and {@code increment} calls happen on every authority change.
@@ -63,11 +76,26 @@ public interface JCustosVersionStore {
   JCustosVersion increment(JCustosVersionKey key);
 
   /**
-   * Resets the version for {@code key} to
-   * {@link JCustosVersion#INITIAL}. No-op when no value was ever
-   * recorded.
+   * Invalidates every snapshot of {@code key} issued so far by raising the version, as
+   * {@link #increment(JCustosVersionKey)} does (SL054). The counter never goes back: until
+   * 00.87.00 this method set it to {@link JCustosVersion#INITIAL}, which made snapshots that
+   * the drift check had refused current again.
    *
    * @param key tenant + subject; must not be {@code null}
    */
   void reset(JCustosVersionKey key);
+
+  /**
+   * Whether the store forgets its counters when the process ends (SL054). A process-scoped
+   * store starts again at {@link JCustosVersion#INITIAL} after a restart, so it suits only
+   * sessions and tokens that end with the process as well.
+   *
+   * @return {@code true} for a store that keeps its counters in the heap only; the default is
+   *     {@code false}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default boolean isProcessScoped() {
+    return false;
+  }
 }

@@ -161,9 +161,15 @@ class EclipseStoreLoginAttemptHardeningTest {
           "a lockout earned before the restart is still in force");
       assertEquals(Duration.ofMinutes(10), locked.remaining());
 
-      // the lockout rebuilt from counter + timestamp is protected like a fresh one
+      // the lockout rebuilt from counter + timestamp is protected like a fresh one. The names come
+      // from addresses of their own: from the victim's address the new-key budget (SL012) would
+      // refuse them after a quarter of the bound - and then the victim's address as well, until
+      // the window of the address ends
       for (int i = 0; i < cap * 2; i++) {
-        failedLogin(policy, "spray-" + i);
+        LoginAttemptContext spray = new LoginAttemptContext("spray-" + i, "10.1.0." + (i + 1), null,
+            T0);
+        assertEquals(LoginAttemptDecision.allowed(), policy.beforeAttempt(spray), "spray " + i);
+        policy.recordFailure(spray);
         assertTrue(reopened.tables().loginAttempts.size() <= cap);
       }
       assertInstanceOf(LoginAttemptDecision.LockedOut.class, policy.beforeAttempt(ctx("victim")));

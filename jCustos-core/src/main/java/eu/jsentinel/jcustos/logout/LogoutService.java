@@ -16,6 +16,11 @@
  */
 package eu.jsentinel.jcustos.logout;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+
+import java.util.Objects;
+
 /**
  * Bundles the logout flow so callers do not have to manually orchestrate
  * subject removal, session invalidation and navigation.
@@ -57,6 +62,12 @@ package eu.jsentinel.jcustos.logout;
  * consults the registry, and fans out the notification to every
  * registered listener. It does not know about Vaadin sessions, HTTP
  * sessions, or any specific transport.
+ *
+ * <p><strong>Tenants (SL055, since 00.87.00).</strong> {@link #logout(SubjectId, LogoutScope)}
+ * carries no tenant; for {@link LogoutScope#AllSessionsOfSubject} it ends the sessions the
+ * implementation keeps for the subject id in the tenant it is bound to.
+ * {@link #logout(TenantId, SubjectId, LogoutScope)} names the tenant, so that a shared service
+ * of a multi-tenant application never ends the sessions of {@code admin} of another tenant.
  */
 public interface LogoutService {
 
@@ -67,6 +78,35 @@ public interface LogoutService {
    * @param scope     scope of the logout; non-{@code null}
    */
   void logout(SubjectId subjectId, LogoutScope scope);
+
+  /**
+   * Performs the logout of {@code subjectId} of {@code tenant} (SL055, CWE-668).
+   *
+   * <p>The default serves {@link LogoutScope#CurrentSession}, which needs no tenant, and
+   * {@link TenantId#DEFAULT} through {@link #logout(SubjectId, LogoutScope)}; a logout of all
+   * sessions in any other tenant is refused, because an implementation that does not know
+   * tenants could only end the sessions of the subject id in the wrong one.
+   * {@link SubjectClearingLogoutService} and {@code VaadinLogoutService} implement it.
+   *
+   * @param tenant    the tenant of the subject; non-{@code null}
+   * @param subjectId subject to log out; non-{@code null}
+   * @param scope     scope of the logout; non-{@code null}
+   * @throws UnsupportedOperationException for {@link LogoutScope#AllSessionsOfSubject} in a
+   *     tenant other than {@link TenantId#DEFAULT} when the implementation does not know
+   *     tenants
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default void logout(TenantId tenant, SubjectId subjectId, LogoutScope scope) {
+    Objects.requireNonNull(tenant, "tenant");
+    Objects.requireNonNull(scope, "scope");
+    if (scope == LogoutScope.AllSessionsOfSubject && !TenantId.DEFAULT.equals(tenant)) {
+      throw new UnsupportedOperationException(getClass().getName()
+          + " does not know tenants; a logout of all sessions serves only TenantId.DEFAULT"
+          + " (SL055)");
+    }
+    logout(subjectId, scope);
+  }
 
   /**
    * Registers a listener that gets notified once per logged-out

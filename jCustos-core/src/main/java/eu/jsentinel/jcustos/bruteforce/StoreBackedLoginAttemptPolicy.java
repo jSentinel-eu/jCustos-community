@@ -235,8 +235,11 @@ import static java.util.Objects.requireNonNull;
 public final class StoreBackedLoginAttemptPolicy
     implements LoginAttemptPolicy, LoginAttemptAdministration, HasLogger {
 
-  /** Stands for a missing or blank client address in a key. */
-  private static final String NO_VALUE = "-";
+  /**
+   * Stands for a missing or blank client address in a key; package-visible since 00.87.00 so that
+   * {@link InMemoryLoginAttemptStore} charges no new-key budget for it (SL012).
+   */
+  static final String NO_VALUE = "-";
 
   /**
    * How much earlier than {@code now + lockout} the lockout a store reports for a failure may
@@ -484,8 +487,14 @@ public final class StoreBackedLoginAttemptPolicy
       }
       if (status.blocked()) {
         giveBack(reserved, now, null);
-        // SL018 (CWE-778): a refusal during a lockout is audited, bundled once a second
-        auditRefusal(accountRefusal(context, keys), now);
+        if (status.refusalAudited()) {
+          // SL012 (decision 0c72eccf): the store has audited the refusal itself - a new key the
+          // budget of the client address did not admit - and it is no lockout of the account
+          refusalAudit.sweepIfDue(now);
+        } else {
+          // SL018 (CWE-778): a refusal during a lockout is audited, bundled once a second
+          auditRefusal(accountRefusal(context, keys), now);
+        }
         return decision(status, now);
       }
       reserved.add(key);

@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @DisplayName("InMemoryJCustosVersionStore + JCustosVersionKey")
 class InMemoryJCustosVersionStoreTest {
@@ -93,28 +94,43 @@ class InMemoryJCustosVersionStoreTest {
   // ── reset ───────────────────────────────────────────────────────
 
   @Test
-  @DisplayName("reset drops the counter so current returns INITIAL again")
-  void resetReturnsToInitial() {
+  @DisplayName("SL054: reset raises the counter instead of dropping it")
+  void resetRaisesTheCounter() {
     store.increment(key(ALICE));
     store.increment(key(ALICE));
     store.reset(key(ALICE));
-    assertEquals(JCustosVersion.INITIAL, store.current(key(ALICE)));
+    assertEquals(new JCustosVersion(3), store.current(key(ALICE)));
   }
 
   @Test
-  @DisplayName("reset on an unknown key is a no-op")
-  void resetUnknownIsNoOp() {
+  @DisplayName("SL054: reset on an unknown key invalidates the INITIAL snapshot")
+  void resetUnknownRaises() {
     store.reset(key(ALICE));
-    assertEquals(JCustosVersion.INITIAL, store.current(key(ALICE)));
+    assertEquals(new JCustosVersion(1), store.current(key(ALICE)));
   }
 
   @Test
-  @DisplayName("reset followed by increment restarts at 1")
+  @DisplayName("SL054: reset followed by increment continues upwards")
   void resetThenIncrement() {
     store.increment(key(ALICE));
     store.increment(key(ALICE));
     store.reset(key(ALICE));
-    assertEquals(new JCustosVersion(1), store.increment(key(ALICE)));
+    assertEquals(new JCustosVersion(4), store.increment(key(ALICE)));
+  }
+
+  @Test
+  @DisplayName("SL054: the in-memory store declares itself process-scoped")
+  void isProcessScoped() {
+    assertTrue(store.isProcessScoped());
+  }
+
+  @Test
+  @DisplayName("SL054: a snapshot of one instance is drifted against a fresh one after a bump")
+  void snapshotOfEarlierProcessIsNotRevivedByReset() {
+    JCustosVersion refused = store.current(key(ALICE));
+    store.increment(key(ALICE));
+    store.reset(key(ALICE));
+    assertTrue(new JCustosVersionCheck(store).check(key(ALICE), refused).isDrifted());
   }
 
   // ── keying ──────────────────────────────────────────────────────

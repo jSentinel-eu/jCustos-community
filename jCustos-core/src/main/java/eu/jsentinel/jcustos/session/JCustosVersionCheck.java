@@ -28,12 +28,20 @@ import static java.util.Objects.requireNonNull;
  * that compares a session's
  * {@link SessionRecord#securityVersionAtLogin() captured version}
  * against the subject's <em>current</em> version. Any inequality —
- * including a snapshot that is <em>ahead</em> of the current value
- * (legitimately produced by
- * {@link JCustosVersionStore#reset(JCustosVersionKey)}) — is
- * reported as {@link JCustosVersionStatus.Drifted}; callers must
+ * including a snapshot that is <em>ahead</em> of the current value,
+ * for instance one issued by a process-scoped store before a restart —
+ * is reported as {@link JCustosVersionStatus.Drifted}; callers must
  * treat drift as "session no longer authoritative" regardless of
  * direction.
+ *
+ * <p><strong>Equality needs a counter that never goes back (SL054, CWE-613).</strong> The
+ * check is an equality test, so a counter that returns to a value it held before makes every
+ * snapshot of that value current again (an ABA case): after {@code increment, reset} under the
+ * semantics before 00.87.00, the refused snapshot {@link JCustosVersion#INITIAL} matched again.
+ * Since 00.87.00 {@link JCustosVersionStore#reset(JCustosVersionKey)} raises the counter. A
+ * {@linkplain JCustosVersionStore#isProcessScoped() process-scoped} store still starts again
+ * at {@code INITIAL} after a restart; pair it only with sessions and tokens that end with the
+ * process.
  *
  * <p>Stateless apart from the injected store; safe to share between
  * adapters and threads.
