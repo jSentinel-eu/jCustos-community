@@ -67,6 +67,17 @@ public sealed interface AbuseDecision
   /**
    * Refuse the attempt. The caller surfaces a generic public failure;
    * {@code retryAfter} is internal metadata for the audit trail.
+   *
+   * <p>Since 00.87.00 (SL026) {@link InMemoryAbuseDetectionService} sets {@code retryAfter} to
+   * the time until the block ends - its count below the block threshold and at least the
+   * {@code blockLen} of the limit passed since the threshold was reached - so it shrinks as the
+   * clock moves on, and an attempt after that time is no longer refused by this block; a REST
+   * adapter rounds it up to whole seconds for {@code Retry-After}. A capacity block reports the
+   * {@code blockLen} of its dimension, or the window without a block threshold. Until 00.87.00
+   * it was always the {@code blockLen}.</p>
+   *
+   * @param retryAfter time until another attempt may be admitted; positive
+   * @param dimension  the dimension that refused
    */
   record Block(Duration retryAfter, AbuseDimension dimension)
       implements AbuseDecision {

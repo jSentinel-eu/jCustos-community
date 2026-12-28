@@ -22,24 +22,32 @@
  */
 package eu.jsentinel.jcustos.credential.abuse;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptLimits;
 import eu.jsentinel.jcustos.net.AddressBucket;
 import eu.jsentinel.jcustos.util.CapacityBound;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
-import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -62,12 +70,62 @@ import java.util.function.Predicate;
  *       SL049).</li>
  * </ul>
  *
- * <p>Each pattern keeps a privacy-minimised sliding-window record of
- * timestamps + the distinct-target set hashed to a string key. When
- * the configured threshold trips, the monitor emits an
- * {@link AbusePatternSignal} through the provided {@code signalSink}
- * — the signal carries aggregates only, never the usernames or
- * client addresses themselves (CWE-359).</p>
+ * <p>Privacy-minimised and bounded per key (since 00.87.00, SL029, CWE-359, CWE-770, CWE-407):
+ * every client address and account the monitor keeps - as the key of a table and as a target
+ * within it - is a 16-byte HMAC-SHA-256 tag under a key drawn at random when the instance is
+ * built; neither user names nor addresses are held in clear, and an input of any length takes the
+ * same room. Per key, a distinct-target detector keeps at most twice its threshold of targets,
+ * each with the instant it was last seen, and the per-username reset detector at most its
+ * threshold of instants; the attempts of a window are counted in 32 time buckets. An
+ * observation therefore costs time and room bounded by the configuration, not by the
+ * rate of the requests. Until 00.87.00 every observation of a window was kept, user names and
+ * addresses in clear, and each one recounted all of them under the key's lock, so the cost of an
+ * observation grew with the rate and that of a burst with its square - although this comment
+ * promised hashed targets. Once a key holds as many targets as it may, the target seen least
+ * recently makes room for a new one, so {@link AbusePatternSignal#distinctTargets()} is at most
+ * twice the threshold; {@link AbusePatternSignal#attempts()} is counted per bucket and may include
+ * attempts up to one bucket - a 31st of the window - older than the window.</p>
+ *
+ * <p>One key per account (since 00.87.00, SL028, CWE-178): user names pass the
+ * {@link SubjectKeyCanonicalizer} the monitor is built with - by default
+ * {@link SubjectKeyCanonicalizer#defaults()}, so {@code alice}, {@code ALICE} and the full-width
+ * {@code ａｌｉｃｅ} are one account - and are kept together with the
+ * {@link AbuseAttemptContext#tenant()}, as {@link InMemoryAbuseDetectionService} keys its
+ * {@link AbuseDimension#USERNAME} counters. Pass the canonicaliser your credential store, login
+ * policy and abuse detection use; {@link SubjectKeyCanonicalizer#exact()} where every spelling is
+ * an account of its own. A name that canonicalises to the empty text counts as no name. Until
+ * 00.87.00 the name was used as given: changing its spelling every four clients kept credential
+ * stuffing and reset abuse against one account below the thresholds, and equal names in two
+ * tenants shared a count.</p>
+ *
+ * <p>One signal per key and cool-down (since 00.87.00, SL027, CWE-779, decision SL027-D2): a
+ * detector raises a signal for an observation at which the count of its key is at or above the
+ * threshold, unless it raised one for that key less than {@link Config#signalCooldown()} (default
+ * one minute) before. The cool-down runs from the latest signal of the key whatever the count does
+ * in between: a key that falls below the threshold and reaches it again within the cool-down is
+ * counted, not signalled, so an attacker who keeps the count swinging around the threshold does
+ * not set the rate of the alarms either. The observations at or above the threshold within the
+ * cool-down are counted, and the next signal of the key carries their number in
+ * {@link AbusePatternSignal#suppressedSinceLast()}: the signals of a key plus their suppressed
+ * counts add up to its observations at or above the threshold. A count still pending when the
+ * count of its key stays below the threshold, or when the key leaves its table - purged or
+ * evicted - is not reported; the key has raised its signal within the last cool-down already.
+ * Until 00.87.00 every observation above a threshold raised a signal, so the attacker set the
+ * rate of the alarms.</p>
+ *
+ * <p>A failing sink stops nothing (since 00.87.00, SL027, CWE-755): every detector runs first,
+ * then each signal is handed to the sink on its own; a {@link RuntimeException} of the sink is
+ * counted and reported as a WARN {@value #SINK_FAILURE_CODE} at most once a minute, naming the
+ * exception class but no user name, address or exception message (CWE-359).
+ * {@link #observe(AbuseAttemptContext, AttemptOutcome)} returns normally with the signals raised,
+ * whether the sink took them or not. Until 00.87.00 the exception left {@code observe}: the
+ * detectors after the failing signal did not run for that attempt, and the caller's sign-in or
+ * reset received the exception.</p>
+ *
+ * <p>Successful sign-ins count for {@link AbusePattern#PASSWORD_SPRAYING} unless
+ * {@link Config#sprayingFailuresOnly()} is set (decision SL027-D1): several active users behind
+ * one NAT or proxy address raise the pattern - at most once per cool-down - and a deployment
+ * behind such an address counts failures only.</p>
  *
  * <p>Bounded tables (JS-SEC-078, since 00.84.00; SL048, since 00.87.00, CWE-770, CWE-401): every
  * table is keyed by values an attacker chooses - client addresses, usernames - and holds at most
@@ -77,13 +135,33 @@ import java.util.function.Predicate;
  * order of arrival lived in a separate queue that only the bound shortened: with the recommended
  * retention sweep the tables stayed below the bound, the queues kept every key ever seen for the
  * life of the process, and a stale queue entry could evict the key it named after that key had
- * been tracked anew - the detection in progress for it was forgotten.</p>
+ * been tracked anew - the detection in progress for it was forgotten. The cool-down state lives in
+ * the entry of its key and shares its bound.</p>
  *
  * <p>This is the in-memory reference implementation. Production
  * multi-node deployments must replace the backing maps with a
  * clustered store; see Konzept §13.</p>
  */
-public final class AbusePatternMonitor {
+public final class AbusePatternMonitor implements HasLogger {
+
+  /**
+   * Key of the WARN line that reports a failing signal sink (SL027): {@value}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String SINK_FAILURE_CODE = "abuse/pattern-sink-failure";
+
+  /** At most one {@value #SINK_FAILURE_CODE} line per monitor and this interval (SL027). */
+  private static final Duration SINK_WARNING_INTERVAL = Duration.ofMinutes(1);
+
+  /** Time buckets the attempts of one window are counted in (SL029). */
+  static final int ATTEMPT_BUCKETS = 32;
+
+  /** Bytes of the HMAC-SHA-256 tag a key or target is kept as (SL029). */
+  static final int TAG_BYTES = 16;
+
+  private static final String MAC_ALGORITHM = "HmacSHA256";
 
   /**
    * Tunables for the pattern detectors.
@@ -109,6 +187,14 @@ public final class AbusePatternMonitor {
    *                                         disable (since 00.87.00, SL049)
    * @param resetAbuseClientWindow           sliding-window length for RESET_ABUSE per
    *                                         client (since 00.87.00, SL049)
+   * @param signalCooldown                   shortest time between two signals of one detector
+   *                                         and key; the observations above the threshold in
+   *                                         between are counted into the next signal; zero
+   *                                         signals every such observation, as before 00.87.00;
+   *                                         not negative (since 00.87.00, SL027)
+   * @param sprayingFailuresOnly             whether only failed sign-ins count for SPRAYING;
+   *                                         {@code false} counts successful ones too (since
+   *                                         00.87.00, SL027, decision SL027-D1)
    */
   public record Config(
       int sprayingDistinctUsers,
@@ -118,7 +204,9 @@ public final class AbusePatternMonitor {
       int resetAbuseAttempts,
       Duration resetAbuseWindow,
       int resetAbuseDistinctUsersPerClient,
-      Duration resetAbuseClientWindow
+      Duration resetAbuseClientWindow,
+      Duration signalCooldown,
+      boolean sprayingFailuresOnly
   ) {
 
     /**
@@ -140,23 +228,64 @@ public final class AbusePatternMonitor {
     @ExperimentalJCustosApi
     public static final Duration DEFAULT_RESET_ABUSE_CLIENT_WINDOW = Duration.ofHours(1);
 
+    /**
+     * Default of {@link #signalCooldown()}: one minute (SL027).
+     *
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public static final Duration DEFAULT_SIGNAL_COOLDOWN = Duration.ofMinutes(1);
+
     public Config {
       Objects.requireNonNull(sprayingWindow, "sprayingWindow");
       Objects.requireNonNull(stuffingWindow, "stuffingWindow");
       Objects.requireNonNull(resetAbuseWindow, "resetAbuseWindow");
       Objects.requireNonNull(resetAbuseClientWindow, "resetAbuseClientWindow");
+      Objects.requireNonNull(signalCooldown, "signalCooldown");
       if (sprayingDistinctUsers < 0
           || stuffingDistinctClients < 0
           || resetAbuseAttempts < 0
           || resetAbuseDistinctUsersPerClient < 0) {
         throw new IllegalArgumentException("thresholds must be >= 0");
       }
+      if (signalCooldown.isNegative()) {
+        throw new IllegalArgumentException("signalCooldown must not be negative");
+      }
+    }
+
+    /**
+     * The tunables of 00.87.00 before SL027; the signals take the default cool-down,
+     * {@link #DEFAULT_SIGNAL_COOLDOWN}, and successful sign-ins count for SPRAYING.
+     *
+     * @param sprayingDistinctUsers            see the record description
+     * @param sprayingWindow                   see the record description
+     * @param stuffingDistinctClients          see the record description
+     * @param stuffingWindow                   see the record description
+     * @param resetAbuseAttempts               see the record description
+     * @param resetAbuseWindow                 see the record description
+     * @param resetAbuseDistinctUsersPerClient see the record description
+     * @param resetAbuseClientWindow           see the record description
+     * @since 00.87.00
+     */
+    public Config(
+        int sprayingDistinctUsers,
+        Duration sprayingWindow,
+        int stuffingDistinctClients,
+        Duration stuffingWindow,
+        int resetAbuseAttempts,
+        Duration resetAbuseWindow,
+        int resetAbuseDistinctUsersPerClient,
+        Duration resetAbuseClientWindow) {
+      this(sprayingDistinctUsers, sprayingWindow, stuffingDistinctClients, stuffingWindow,
+          resetAbuseAttempts, resetAbuseWindow, resetAbuseDistinctUsersPerClient,
+          resetAbuseClientWindow, DEFAULT_SIGNAL_COOLDOWN, false);
     }
 
     /**
      * The tunables up to 00.86.00; the per-client reset detector takes its defaults,
      * {@link #DEFAULT_RESET_ABUSE_DISTINCT_USERS_PER_CLIENT} distinct usernames per
-     * {@link #DEFAULT_RESET_ABUSE_CLIENT_WINDOW} (since 00.87.00, SL049).
+     * {@link #DEFAULT_RESET_ABUSE_CLIENT_WINDOW} (since 00.87.00, SL049), and the signals the
+     * default cool-down, {@link #DEFAULT_SIGNAL_COOLDOWN} (since 00.87.00, SL027).
      *
      * @param sprayingDistinctUsers   see the record description
      * @param sprayingWindow          see the record description
@@ -181,32 +310,67 @@ public final class AbusePatternMonitor {
      * Sensible default: 8 distinct usernames per client in 5 min →
      * SPRAYING; 5 distinct clients per username in 15 min → STUFFING;
      * 5 reset attempts per username in 1 h, or reset requests for 10 distinct
-     * usernames from one client in 1 h (since 00.87.00) → RESET_ABUSE.
+     * usernames from one client in 1 h (since 00.87.00) → RESET_ABUSE; at most one signal per
+     * detector and key a minute, and successful sign-ins count for SPRAYING (since 00.87.00).
      */
     public static Config defaults() {
       return new Config(
           8, Duration.ofMinutes(5),
           5, Duration.ofMinutes(15),
           5, Duration.ofHours(1),
-          DEFAULT_RESET_ABUSE_DISTINCT_USERS_PER_CLIENT, DEFAULT_RESET_ABUSE_CLIENT_WINDOW);
+          DEFAULT_RESET_ABUSE_DISTINCT_USERS_PER_CLIENT, DEFAULT_RESET_ABUSE_CLIENT_WINDOW,
+          DEFAULT_SIGNAL_COOLDOWN, false);
+    }
+
+    /**
+     * This configuration with another {@link #signalCooldown()}.
+     *
+     * @param cooldown the cool-down; non-null, not negative
+     * @return the new configuration
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Config withSignalCooldown(Duration cooldown) {
+      return new Config(sprayingDistinctUsers, sprayingWindow, stuffingDistinctClients,
+          stuffingWindow, resetAbuseAttempts, resetAbuseWindow, resetAbuseDistinctUsersPerClient,
+          resetAbuseClientWindow, cooldown, sprayingFailuresOnly);
+    }
+
+    /**
+     * This configuration with another {@link #sprayingFailuresOnly()}.
+     *
+     * @param failuresOnly whether only failed sign-ins count for SPRAYING
+     * @return the new configuration
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Config withSprayingFailuresOnly(boolean failuresOnly) {
+      return new Config(sprayingDistinctUsers, sprayingWindow, stuffingDistinctClients,
+          stuffingWindow, resetAbuseAttempts, resetAbuseWindow, resetAbuseDistinctUsersPerClient,
+          resetAbuseClientWindow, signalCooldown, failuresOnly);
     }
   }
 
   private final Config config;
   private final Consumer<AbusePatternSignal> signalSink;
+  private final SubjectKeyCanonicalizer canonicalizer;
+  /** SL029 (CWE-359): keyed with a key of this instance; cloned per tag, never used directly. */
+  private final Mac macPrototype;
 
-  /** client -> window of (timestamp, username) */
-  private final PatternTable<TimedTarget> sprayingByClient;
-  /** username -> window of (timestamp, client) */
-  private final PatternTable<TimedTarget> stuffingByUser;
-  /** username -> window of timestamps */
-  private final PatternTable<Instant> resetByUser;
-  /** client bucket -> window of (timestamp, username) (SL049) */
-  private final PatternTable<TimedTarget> resetByClient;
+  /** client -> targets (accounts) last seen, and attempts */
+  private final PatternTable sprayingByClient;
+  /** account -> targets (clients) last seen, and attempts */
+  private final PatternTable stuffingByUser;
+  /** account -> latest reset instants, and attempts */
+  private final PatternTable resetByUser;
+  /** client bucket -> targets (accounts) last seen, and attempts (SL049) */
+  private final PatternTable resetByClient;
   /** Prefix of the target of a reset request without a username (SL049). */
   private static final String ANONYMOUS_TARGET_PREFIX = "\u0000anonymous-";
   /** Distinguishes the reset requests without a username, which count as a target each (SL049). */
   private final AtomicLong anonymousResetSequence = new AtomicLong();
+  /** SL027 (CWE-755, CWE-779): failures of the sink, and the WARN about them once a minute. */
+  private final RateLimitedWarning sinkFailures = new RateLimitedWarning(SINK_WARNING_INTERVAL);
 
   /** Bounded to {@link CapacityBound#DEFAULT_MAX_ENTRIES} keys per pattern. */
   public AbusePatternMonitor(
@@ -215,6 +379,8 @@ public final class AbusePatternMonitor {
   }
 
   /**
+   * With {@link SubjectKeyCanonicalizer#defaults()}.
+   *
    * @param config         thresholds and windows
    * @param signalSink     receiver of detected patterns
    * @param maxTrackedKeys upper bound on tracked keys per table - one table per pattern, two
@@ -224,93 +390,167 @@ public final class AbusePatternMonitor {
    * @since 00.84.00
    */
   public AbusePatternMonitor(
-      Config config, Consumer<AbusePatternSignal> signalSink, int maxTrackedKeys) {
-    this.config = Objects.requireNonNull(config, "config");
-    this.signalSink = Objects.requireNonNull(signalSink, "signalSink");
-    int bound = CapacityBound.requirePositiveCapacity(maxTrackedKeys);
-    this.sprayingByClient = new PatternTable<>(bound);
-    this.stuffingByUser = new PatternTable<>(bound);
-    this.resetByUser = new PatternTable<>(bound);
-    this.resetByClient = new PatternTable<>(bound);
+      Config config, Consumer<AbusePatternSignal> signalSink,
+      int maxTrackedKeys) {
+    this(config, signalSink, maxTrackedKeys, SubjectKeyCanonicalizer.defaults());
   }
 
   /**
-   * Feed one attempt + outcome into the monitor. Detectors are
-   * evaluated independently; each may emit at most one signal per
-   * call.
+   * Full constructor.
+   *
+   * @param config         thresholds and windows; non-null
+   * @param signalSink     receiver of detected patterns; non-null - a sink that throws is
+   *                       reported, not passed on (SL027)
+   * @param maxTrackedKeys upper bound on tracked keys per table, see
+   *                       {@link #AbusePatternMonitor(Config, Consumer, int)};
+   *                       at least 1
+   * @param canonicalizer  maps a user name onto the account it is counted for (SL028); pass the
+   *                       instance the credential store, the login policy and the
+   *                       {@link InMemoryAbuseDetectionService} use; non-null
+   * @since 00.87.00
+   */
+  public AbusePatternMonitor(
+      Config config, Consumer<AbusePatternSignal> signalSink,
+      int maxTrackedKeys, SubjectKeyCanonicalizer canonicalizer) {
+    this.config = Objects.requireNonNull(config, "config");
+    this.signalSink = Objects.requireNonNull(signalSink, "signalSink");
+    this.canonicalizer = Objects.requireNonNull(canonicalizer, "canonicalizer");
+    int bound = CapacityBound.requirePositiveCapacity(maxTrackedKeys);
+    this.macPrototype = newMac();
+    this.sprayingByClient = new PatternTable(bound, config.sprayingWindow());
+    this.stuffingByUser = new PatternTable(bound, config.stuffingWindow());
+    this.resetByUser = new PatternTable(bound, config.resetAbuseWindow());
+    this.resetByClient = new PatternTable(bound, config.resetAbuseClientWindow());
+  }
+
+  /**
+   * Feed one attempt + outcome into the monitor. Every detector the attempt concerns runs first;
+   * then each signal raised is handed to the sink on its own (SL027). A detector raises at most
+   * one signal per call, and per key at most one per {@link Config#signalCooldown()}.
+   *
+   * @return the signals raised by this call, whether the sink accepted them or not; never
+   *     throws because of the sink
    */
   public List<AbusePatternSignal> observe(
       AbuseAttemptContext context, AttemptOutcome outcome) {
     Objects.requireNonNull(context, "context");
     Objects.requireNonNull(outcome, "outcome");
-    List<AbusePatternSignal> emitted = new ArrayList<>();
-    Consumer<AbusePatternSignal> emit = s -> {
-      emitted.add(s);
-      signalSink.accept(s);
-    };
+    List<AbusePatternSignal> emitted = new ArrayList<>(2);
+    Optional<String> account = accountOf(context);
 
     if (context.attemptType() == AbuseAttemptType.LOGIN) {
-      observeSpraying(context).ifPresent(emit);
+      if (!config.sprayingFailuresOnly() || outcome == AttemptOutcome.FAILURE) {
+        observeSpraying(context, account).ifPresent(emitted::add);
+      }
       if (outcome == AttemptOutcome.FAILURE) {
-        observeStuffing(context).ifPresent(emit);
+        observeStuffing(context, account).ifPresent(emitted::add);
       }
     } else if (context.attemptType() == AbuseAttemptType.RESET_REQUEST) {
-      observeResetAbuse(context).ifPresent(emit);
-      observeResetAbuseByClient(context).ifPresent(emit);
+      observeResetAbuse(context, account).ifPresent(emitted::add);
+      observeResetAbuseByClient(context, account).ifPresent(emitted::add);
     }
+    deliver(emitted);
     return emitted;
   }
 
-  private Optional<AbusePatternSignal> observeSpraying(AbuseAttemptContext context) {
+  /**
+   * SL027 (CWE-755): hands each signal to the sink on its own; a failure of one neither stops the
+   * others nor reaches the caller. It is counted and reported at most once a minute, by the class
+   * of the exception only - its message may echo what the sink was given (CWE-359).
+   */
+  private void deliver(List<AbusePatternSignal> signals) {
+    for (AbusePatternSignal signal : signals) {
+      try {
+        signalSink.accept(signal);
+      } catch (RuntimeException failure) {
+        String type = failure.getClass().getName();
+        sinkFailures.occurred(count -> logger().warn(
+            "{}: the signal sink of the abuse-pattern monitor failed with {} "
+                + "({} failures so far); the signal was not delivered.",
+            SINK_FAILURE_CODE, type, count));
+      }
+    }
+  }
+
+  /** Package-visible for tests: how often the sink has failed (SL027). */
+  long sinkFailures() {
+    return sinkFailures.occurrences();
+  }
+
+  /**
+   * SL028 (CWE-178): the account of the attempt - the tenant together with the canonical user
+   * name, bounded as {@link InMemoryAbuseDetectionService} bounds it; empty without a name or when
+   * the name canonicalises to the empty text.
+   */
+  private Optional<String> accountOf(AbuseAttemptContext context) {
+    return context.username()
+        .map(canonicalizer::canonicalize)
+        .map(SubjectKeyCanonicalizer::boundedKey)
+        .filter(name -> !name.isEmpty())
+        .map(name -> InMemoryAbuseDetectionService.accountKey(context.tenant(), name));
+  }
+
+  private Optional<AbusePatternSignal> observeSpraying(AbuseAttemptContext context,
+                                                       Optional<String> account) {
     if (config.sprayingDistinctUsers() <= 0) {
       return Optional.empty();
     }
-    if (context.clientAddress().isEmpty() || context.username().isEmpty()) {
+    if (context.clientAddress().isEmpty() || account.isEmpty()) {
       return Optional.empty();
     }
-    return observeDistinct(sprayingByClient, context.clientAddress().get(),
-        new TimedTarget(context.at(), context.username().get()), config.sprayingWindow(),
-        config.sprayingDistinctUsers(), AbusePattern.PASSWORD_SPRAYING);
+    return observeDistinct(sprayingByClient, tag('c', context.clientAddress().get()),
+        tag('a', account.get()), context.at(), config.sprayingDistinctUsers(),
+        AbusePattern.PASSWORD_SPRAYING);
   }
 
-  private Optional<AbusePatternSignal> observeStuffing(AbuseAttemptContext context) {
+  private Optional<AbusePatternSignal> observeStuffing(AbuseAttemptContext context,
+                                                       Optional<String> account) {
     if (config.stuffingDistinctClients() <= 0) {
       return Optional.empty();
     }
-    if (context.username().isEmpty() || context.clientAddress().isEmpty()) {
+    if (account.isEmpty() || context.clientAddress().isEmpty()) {
       return Optional.empty();
     }
-    return observeDistinct(stuffingByUser, context.username().get(),
-        new TimedTarget(context.at(), context.clientAddress().get()), config.stuffingWindow(),
-        config.stuffingDistinctClients(), AbusePattern.CREDENTIAL_STUFFING);
+    return observeDistinct(stuffingByUser, tag('a', account.get()),
+        tag('c', context.clientAddress().get()), context.at(), config.stuffingDistinctClients(),
+        AbusePattern.CREDENTIAL_STUFFING);
   }
 
-  private Optional<AbusePatternSignal> observeResetAbuse(AbuseAttemptContext context) {
-    if (config.resetAbuseAttempts() <= 0) {
+  /**
+   * Reset requests for one account. SL029 (CWE-770): the window keeps the latest
+   * {@code resetAbuseAttempts} instants only, sorted - enough to decide whether that many lie in
+   * the window - and counts the attempts in buckets.
+   */
+  private Optional<AbusePatternSignal> observeResetAbuse(AbuseAttemptContext context,
+                                                         Optional<String> account) {
+    int threshold = config.resetAbuseAttempts();
+    if (threshold <= 0 || account.isEmpty()) {
       return Optional.empty();
     }
-    if (context.username().isEmpty()) {
-      return Optional.empty();
-    }
-    String username = context.username().get();
+    TargetTag key = tag('a', account.get());
+    Instant at = context.at();
     while (true) {
-      Window<Instant> window = resetByUser.tracked(username);
+      Window window = resetByUser.tracked(key);
       synchronized (window) {
         if (window.retired) {
           continue;
         }
-        pruneInstantDeque(window.entries, context.at(), config.resetAbuseWindow());
-        window.entries.addLast(context.at());
-        int attempts = window.entries.size();
-        if (attempts >= config.resetAbuseAttempts()) {
-          return Optional.of(new AbusePatternSignal(
-              AbusePattern.RESET_ABUSE,
-              context.at(),
-              config.resetAbuseWindow(),
-              1,
-              attempts));
+        window.observed(at, resetByUser);
+        insertSorted(window.recent, at);
+        if (window.recent.size() > threshold) {
+          window.recent.pollFirst();
         }
-        return Optional.empty();
+        Instant cutoff = at.minus(config.resetAbuseWindow());
+        while (!window.recent.isEmpty() && window.recent.peekFirst().isBefore(cutoff)) {
+          window.recent.pollFirst();
+        }
+        int inWindow = window.recent.size();
+        if (inWindow < threshold) {
+          return Optional.empty();
+        }
+        int attempts = Math.max(inWindow, window.attempts.count(resetByUser.bucketId(cutoff)));
+        return window.signal(AbusePattern.RESET_ABUSE, at, config.resetAbuseWindow(), 1,
+            attempts, config.signalCooldown());
       }
     }
   }
@@ -324,7 +564,8 @@ public final class AbusePatternMonitor {
    * request without a username counts as a target of its own: nothing shows that two of them
    * aim at the same account.
    */
-  private Optional<AbusePatternSignal> observeResetAbuseByClient(AbuseAttemptContext context) {
+  private Optional<AbusePatternSignal> observeResetAbuseByClient(AbuseAttemptContext context,
+                                                                 Optional<String> account) {
     if (config.resetAbuseDistinctUsersPerClient() <= 0) {
       return Optional.empty();
     }
@@ -333,52 +574,85 @@ public final class AbusePatternMonitor {
     }
     String client = AddressBucket.of(context.clientAddress().get(),
         LoginAttemptLimits.DEFAULT_IPV6_PREFIX_LENGTH);
-    String target = context.username().orElseGet(this::nextAnonymousTarget);
-    return observeDistinct(resetByClient, client, new TimedTarget(context.at(), target),
-        config.resetAbuseClientWindow(), config.resetAbuseDistinctUsersPerClient(),
-        AbusePattern.RESET_ABUSE);
+    String target = account.orElseGet(this::nextAnonymousTarget);
+    return observeDistinct(resetByClient, tag('c', client), tag('a', target), context.at(),
+        config.resetAbuseDistinctUsersPerClient(), AbusePattern.RESET_ABUSE);
   }
 
   /**
    * A target of its own for a reset request without a username: the sequence makes every such
-   * request a distinct target. The NUL in front keeps it apart from the usernames applications
-   * pass; a username that imitates it only merges its own requests with one of them.
+   * request a distinct target. The NUL in front keeps it apart from the accounts of named
+   * requests, which start with the length of their tenant.
    */
   private String nextAnonymousTarget() {
     return ANONYMOUS_TARGET_PREFIX + anonymousResetSequence.getAndIncrement();
   }
 
+  /**
+   * One observation of a distinct-target detector. SL029 (CWE-770, CWE-407): the key keeps each
+   * target with the instant it was last seen, at most {@link #targetCapacity(int) twice the
+   * threshold} of them, and counts the attempts in buckets - the work per observation is bounded
+   * by the threshold, not by the observations of the window.
+   */
   private Optional<AbusePatternSignal> observeDistinct(
-      PatternTable<TimedTarget> table, String key, TimedTarget observation, Duration windowLength,
-      int threshold, AbusePattern pattern) {
+      PatternTable table, TargetTag key, TargetTag target, Instant at, int threshold,
+      AbusePattern pattern) {
+    Duration windowLength = table.windowLength;
     while (true) {
-      Window<TimedTarget> window = table.tracked(key);
+      Window window = table.tracked(key);
       synchronized (window) {
         if (window.retired) {
           // purged or evicted between the lookup and the lock: track the key anew
           continue;
         }
-        pruneByTime(window.entries, observation.when(), windowLength);
-        window.entries.addLast(observation);
-        int distinct = distinctTargets(window.entries);
-        if (distinct >= threshold) {
-          return Optional.of(new AbusePatternSignal(
-              pattern,
-              observation.when(),
-              windowLength,
-              distinct,
-              window.entries.size()));
+        Instant cutoff = at.minus(windowLength);
+        window.observed(at, table);
+        window.targets.values().removeIf(lastSeen -> lastSeen.isBefore(cutoff));
+        Instant lastSeen = window.targets.get(target);
+        if (lastSeen != null) {
+          if (at.isAfter(lastSeen)) {
+            window.targets.put(target, at);
+          }
+        } else {
+          if (window.targets.size() >= targetCapacity(threshold)) {
+            evictLeastRecentlySeen(window.targets);
+          }
+          window.targets.put(target, at);
         }
-        return Optional.empty();
+        int distinct = window.targets.size();
+        if (distinct < threshold) {
+          return Optional.empty();
+        }
+        int attempts = Math.max(distinct, window.attempts.count(table.bucketId(cutoff)));
+        return window.signal(pattern, at, windowLength, distinct, attempts,
+            config.signalCooldown());
       }
     }
+  }
+
+  /** SL029: the targets a key keeps - twice the threshold, so that it is reached and passed. */
+  static int targetCapacity(int threshold) {
+    return (int) Math.min(Integer.MAX_VALUE, 2L * threshold);
+  }
+
+  private static void evictLeastRecentlySeen(Map<TargetTag, Instant> targets) {
+    TargetTag oldest = null;
+    Instant oldestSeen = null;
+    for (Map.Entry<TargetTag, Instant> entry : targets.entrySet()) {
+      if (oldestSeen == null || entry.getValue().isBefore(oldestSeen)) {
+        oldest = entry.getKey();
+        oldestSeen = entry.getValue();
+      }
+    }
+    targets.remove(oldest);
   }
 
   /**
    * Drops every key whose observations all lie outside its pattern window at
    * {@code now} (JS-SEC-078, CWE-770). Call it from a retention sweep; the
    * per-pattern capacity bound protects the heap in between. A removed key leaves
-   * nothing behind and counts as new when it is seen again (since 00.87.00, SL048).
+   * nothing behind - a count of suppressed observations included (SL027) - and counts as new
+   * when it is seen again (since 00.87.00, SL048).
    *
    * @param now reference instant
    * @return number of keys removed
@@ -387,59 +661,11 @@ public final class AbusePatternMonitor {
   public int purgeIdle(Instant now) {
     Objects.requireNonNull(now, "now");
     int removed = 0;
-    removed += sprayingByClient.purge(window -> {
-      pruneByTime(window, now, config.sprayingWindow());
-      return window.isEmpty();
-    });
-    removed += stuffingByUser.purge(window -> {
-      pruneByTime(window, now, config.stuffingWindow());
-      return window.isEmpty();
-    });
-    removed += resetByUser.purge(window -> {
-      pruneInstantDeque(window, now, config.resetAbuseWindow());
-      return window.isEmpty();
-    });
-    removed += resetByClient.purge(window -> {
-      pruneByTime(window, now, config.resetAbuseClientWindow());
-      return window.isEmpty();
-    });
+    removed += sprayingByClient.purge(now);
+    removed += stuffingByUser.purge(now);
+    removed += resetByUser.purge(now);
+    removed += resetByClient.purge(now);
     return removed;
-  }
-
-  private static void pruneByTime(
-      Deque<TimedTarget> deque, Instant now, Duration window) {
-    Instant cutoff = now.minus(window);
-    while (!deque.isEmpty() && deque.peekFirst().when.isBefore(cutoff)) {
-      deque.pollFirst();
-    }
-  }
-
-  private static void pruneInstantDeque(
-      Deque<Instant> deque, Instant now, Duration window) {
-    Instant cutoff = now.minus(window);
-    while (!deque.isEmpty() && deque.peekFirst().isBefore(cutoff)) {
-      deque.pollFirst();
-    }
-  }
-
-  /**
-   * Counts deduplicated targets in a sliding-window deque. Visible
-   * for tests; in production the values inside {@link TimedTarget}
-   * are never logged.
-   */
-  static int distinctTargets(Deque<TimedTarget> deque) {
-    Set<String> seen = new HashSet<>();
-    for (TimedTarget t : deque) {
-      seen.add(t.target);
-    }
-    return seen.size();
-  }
-
-  /**
-   * Package-private record so tests can introspect counter state if
-   * they need to. Holds a timestamp and an aggregated target id.
-   */
-  record TimedTarget(Instant when, String target) {
   }
 
   /**
@@ -476,13 +702,190 @@ public final class AbusePatternMonitor {
   }
 
   /**
-   * The observations of one key. Guarded by its own monitor; {@code retired} is set, under that
+   * Package-visible for tests (SL029): the most entries one key holds in any table - targets of a
+   * distinct-target detector, instants of the per-username reset detector.
+   */
+  int largestKeyState() {
+    int largest = 0;
+    for (PatternTable table : List.of(sprayingByClient, stuffingByUser, resetByUser,
+        resetByClient)) {
+      largest = Math.max(largest, table.largestKeyState());
+    }
+    return largest;
+  }
+
+  /**
+   * Package-visible for tests (SL029, CWE-359): every key and target the tables hold, as
+   * hexadecimal text - what a heap dump of the monitor would show of them.
+   */
+  List<String> storedTags() {
+    List<String> tags = new ArrayList<>();
+    for (PatternTable table : List.of(sprayingByClient, stuffingByUser, resetByUser,
+        resetByClient)) {
+      table.collectTags(tags);
+    }
+    return tags;
+  }
+
+  /**
+   * SL029 (CWE-359, CWE-770): the tag a key or target is kept as - the first {@value #TAG_BYTES}
+   * bytes of HMAC-SHA-256, under the key of this instance, of the kind and the text. The kind
+   * keeps a client and an account with the same text apart.
+   */
+  private TargetTag tag(char kind, String text) {
+    Mac mac = mac();
+    mac.update((byte) kind);
+    byte[] digest = mac.doFinal(text.getBytes(StandardCharsets.UTF_8));
+    ByteBuffer bytes = ByteBuffer.wrap(digest, 0, TAG_BYTES);
+    return new TargetTag(bytes.getLong(), bytes.getLong());
+  }
+
+  /** A fresh copy of the keyed prototype; a {@link Mac} is not thread-safe. */
+  private Mac mac() {
+    try {
+      synchronized (macPrototype) {
+        return (Mac) macPrototype.clone();
+      }
+    } catch (CloneNotSupportedException notCloneable) {
+      throw new IllegalStateException(MAC_ALGORITHM + " of this provider cannot be cloned",
+          notCloneable);
+    }
+  }
+
+  private static Mac newMac() {
+    byte[] key = new byte[32];
+    new SecureRandom().nextBytes(key);
+    try {
+      Mac mac = Mac.getInstance(MAC_ALGORITHM);
+      mac.init(new SecretKeySpec(key, MAC_ALGORITHM));
+      mac.clone(); // fail at construction, not on the sign-in path, when it cannot be cloned
+      return mac;
+    } catch (GeneralSecurityException | CloneNotSupportedException unavailable) {
+      throw new IllegalStateException(MAC_ALGORITHM + " is not available", unavailable);
+    }
+  }
+
+  /**
+   * Inserts {@code at} into the sorted {@code deque} behind every entry that is not later; the few
+   * later entries at the tail - from a concurrent observer that came first - are taken off and
+   * put back behind it.
+   */
+  private static void insertSorted(ArrayDeque<Instant> deque, Instant at) {
+    if (deque.isEmpty() || !at.isBefore(deque.peekLast())) {
+      deque.addLast(at);
+      return;
+    }
+    ArrayDeque<Instant> later = new ArrayDeque<>();
+    while (!deque.isEmpty() && deque.peekLast().isAfter(at)) {
+      later.push(deque.pollLast());
+    }
+    deque.addLast(at);
+    while (!later.isEmpty()) {
+      deque.addLast(later.pop());
+    }
+  }
+
+  private static Instant plusSaturating(Instant instant, Duration duration) {
+    try {
+      return instant.plus(duration);
+    } catch (DateTimeException | ArithmeticException beyondTheTimeline) {
+      return Instant.MAX;
+    }
+  }
+
+  /** SL029 (CWE-359): a key or target, kept as 16 bytes of its HMAC tag. */
+  record TargetTag(long high, long low) {
+
+    /** @return the tag as {@code 2 * TAG_BYTES} hexadecimal digits */
+    String hex() {
+      return HexFormat.of().toHexDigits(high) + HexFormat.of().toHexDigits(low);
+    }
+  }
+
+  /**
+   * SL029 (CWE-770): the attempts of one key, counted in {@value #ATTEMPT_BUCKETS} buckets of a
+   * fixed width; the ring holds every bucket a window touches. A bucket older than what its slot
+   * holds now is beyond any window and is not counted.
+   */
+  static final class AttemptBuckets {
+    private final long[] ids = new long[ATTEMPT_BUCKETS];
+    private final int[] counts = new int[ATTEMPT_BUCKETS];
+
+    void add(long id) {
+      int slot = Math.floorMod(id, ATTEMPT_BUCKETS);
+      if (counts[slot] == 0 || ids[slot] < id) {
+        ids[slot] = id;
+        counts[slot] = 0;
+      } else if (ids[slot] > id) {
+        return;
+      }
+      if (counts[slot] < Integer.MAX_VALUE) {
+        counts[slot]++;
+      }
+    }
+
+    /** @return the attempts in the buckets from {@code lowestId} on */
+    int count(long lowestId) {
+      long sum = 0;
+      for (int slot = 0; slot < ATTEMPT_BUCKETS; slot++) {
+        if (counts[slot] > 0 && ids[slot] >= lowestId) {
+          sum += counts[slot];
+        }
+      }
+      return (int) Math.min(Integer.MAX_VALUE, sum);
+    }
+  }
+
+  /**
+   * The state of one key. Guarded by its own monitor; {@code retired} is set, under that
    * monitor, when the key leaves its table, so an observer that fetched the window just before
    * looks the key up again instead of recording into a window nobody reads (SL048).
    */
-  private static final class Window<T> {
-    final ArrayDeque<T> entries = new ArrayDeque<>();
+  private static final class Window {
+    /** Distinct-target detectors: target -> the instant it was last seen (SL029). */
+    final LinkedHashMap<TargetTag, Instant> targets = new LinkedHashMap<>();
+    /** Per-username reset detector: the latest instants, sorted, at most the threshold. */
+    final ArrayDeque<Instant> recent = new ArrayDeque<>();
+    final AttemptBuckets attempts = new AttemptBuckets();
+    /** The latest instant observed; {@code null} before the first. */
+    Instant lastObservedAt;
+    /** SL027: the instant of the latest signal of this key; {@code null} before the first. */
+    Instant lastSignalAt;
+    /** SL027: observations at or above the threshold since the latest signal, not signalled. */
+    long suppressed;
     boolean retired;
+
+    void observed(Instant at, PatternTable table) {
+      attempts.add(table.bucketId(at));
+      if (lastObservedAt == null || at.isAfter(lastObservedAt)) {
+        lastObservedAt = at;
+      }
+    }
+
+    /**
+     * SL027 (CWE-779): a signal unless one was raised less than {@code cooldown} ago; then the
+     * observation is counted into the next one. Called for observations at or above the threshold
+     * only; the cool-down state is deliberately kept when the count falls below the threshold
+     * (decision SL027-D2), so a new crossing within the cool-down is counted, not signalled.
+     */
+    Optional<AbusePatternSignal> signal(AbusePattern pattern, Instant at, Duration windowLength,
+                                        int distinct, int attempts, Duration cooldown) {
+      if (lastSignalAt != null && at.isBefore(plusSaturating(lastSignalAt, cooldown))) {
+        if (suppressed < Long.MAX_VALUE) {
+          suppressed++;
+        }
+        return Optional.empty();
+      }
+      long carried = suppressed;
+      suppressed = 0;
+      lastSignalAt = at;
+      return Optional.of(new AbusePatternSignal(pattern, at, windowLength, distinct, attempts,
+          carried));
+    }
+
+    int stateSize() {
+      return targets.size() + recent.size();
+    }
   }
 
   /**
@@ -492,33 +895,54 @@ public final class AbusePatternMonitor {
    * place in the order with it. Lock order: the table lock before a window's monitor; an
    * observer never holds a window's monitor while it takes the table lock.
    */
-  private static final class PatternTable<T> {
+  private static final class PatternTable {
     private final ReentrantLock lock = new ReentrantLock();
     /** Insertion order: the first entry is the key tracked longest. Guarded by {@link #lock}. */
-    private final LinkedHashMap<String, Window<T>> windows = new LinkedHashMap<>();
+    private final LinkedHashMap<TargetTag, Window> windows = new LinkedHashMap<>();
     private final int maxKeys;
+    private final Duration windowLength;
+    /** SL029: the width of an attempt bucket, a 31st of the window, at least 1 ms. */
+    private final long bucketMillis;
 
-    PatternTable(int maxKeys) {
+    PatternTable(int maxKeys, Duration windowLength) {
       this.maxKeys = maxKeys;
+      this.windowLength = windowLength;
+      long windowMillis;
+      try {
+        windowMillis = Math.max(0L, windowLength.toMillis());
+      } catch (ArithmeticException tooLong) {
+        windowMillis = Long.MAX_VALUE;
+      }
+      this.bucketMillis = Math.max(1L, Math.ceilDiv(windowMillis, ATTEMPT_BUCKETS - 1L));
+    }
+
+    long bucketId(Instant at) {
+      long millis;
+      try {
+        millis = at.toEpochMilli();
+      } catch (ArithmeticException beyondTheEpochMillis) {
+        millis = at.isBefore(Instant.EPOCH) ? Long.MIN_VALUE : Long.MAX_VALUE;
+      }
+      return Math.floorDiv(millis, bucketMillis);
     }
 
     /** The window of {@code key}; a new key at the bound evicts the key tracked longest. */
-    Window<T> tracked(String key) {
+    Window tracked(TargetTag key) {
       lock.lock();
       try {
-        Window<T> window = windows.get(key);
+        Window window = windows.get(key);
         if (window != null) {
           return window;
         }
         if (windows.size() >= maxKeys) {
-          Iterator<Window<T>> eldest = windows.values().iterator();
-          Window<T> evicted = eldest.next();
+          Iterator<Window> eldest = windows.values().iterator();
+          Window evicted = eldest.next();
           eldest.remove();
           synchronized (evicted) {
             evicted.retired = true;
           }
         }
-        window = new Window<>();
+        window = new Window();
         windows.put(key, window);
         return window;
       } finally {
@@ -527,20 +951,25 @@ public final class AbusePatternMonitor {
     }
 
     /**
-     * Removes every key whose window {@code idle} reports as idle; {@code idle} may prune the
-     * window it is given and runs under the window's monitor.
+     * Removes every key whose latest observation lies outside the window at {@code now}.
      *
      * @return the number of keys removed
      */
-    int purge(Predicate<Deque<T>> idle) {
+    int purge(Instant now) {
+      Instant cutoff = now.minus(windowLength);
+      return purge(window -> window.lastObservedAt == null
+          || window.lastObservedAt.isBefore(cutoff));
+    }
+
+    private int purge(Predicate<Window> idle) {
       lock.lock();
       try {
         int removed = 0;
-        Iterator<Window<T>> it = windows.values().iterator();
+        Iterator<Window> it = windows.values().iterator();
         while (it.hasNext()) {
-          Window<T> window = it.next();
+          Window window = it.next();
           synchronized (window) {
-            if (idle.test(window.entries)) {
+            if (idle.test(window)) {
               window.retired = true;
               it.remove();
               removed++;
@@ -568,6 +997,37 @@ public final class AbusePatternMonitor {
      */
     int arrivalOrderSize() {
       return size();
+    }
+
+    int largestKeyState() {
+      lock.lock();
+      try {
+        int largest = 0;
+        for (Window window : windows.values()) {
+          synchronized (window) {
+            largest = Math.max(largest, window.stateSize());
+          }
+        }
+        return largest;
+      } finally {
+        lock.unlock();
+      }
+    }
+
+    void collectTags(List<String> tags) {
+      lock.lock();
+      try {
+        for (Map.Entry<TargetTag, Window> entry : windows.entrySet()) {
+          tags.add(entry.getKey().hex());
+          synchronized (entry.getValue()) {
+            for (TargetTag target : entry.getValue().targets.keySet()) {
+              tags.add(target.hex());
+            }
+          }
+        }
+      } finally {
+        lock.unlock();
+      }
     }
   }
 }

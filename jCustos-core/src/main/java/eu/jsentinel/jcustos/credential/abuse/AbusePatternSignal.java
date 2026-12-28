@@ -37,24 +37,30 @@ import java.util.Objects;
  * decides that's acceptable for their deployment, but the signal
  * itself stays minimal.</p>
  *
- * @param pattern         which pattern fired
- * @param at              when the signal was raised
- * @param windowSize      sliding-window length the count was measured
- *                        across
- * @param distinctTargets size of the distinct-target set (e.g.
- *                        distinct usernames for SPRAYING, distinct
- *                        clients for STUFFING; for RESET_ABUSE {@code 1}
- *                        when one username received many requests, the
- *                        number of distinct usernames when one client
- *                        requested resets for many - since 00.87.00)
- * @param attempts        total attempts in the window (≥ distinctTargets)
+ * @param pattern             which pattern fired
+ * @param at                  when the signal was raised
+ * @param windowSize          sliding-window length the count was measured across
+ * @param distinctTargets     size of the distinct-target set (e.g. distinct accounts for
+ *                            SPRAYING, distinct clients for STUFFING; for RESET_ABUSE {@code 1}
+ *                            when one account received many requests, the number of distinct
+ *                            accounts when one client requested resets for many - since
+ *                            00.87.00); since 00.87.00 at most twice the threshold (SL029)
+ * @param attempts            attempts in the window (≥ distinctTargets), counted in time buckets
+ *                            since 00.87.00 - they may include attempts up to a 31st of the window
+ *                            older than it (SL029)
+ * @param suppressedSinceLast observations at or above the threshold of the same detector and key
+ *                            since its previous signal that raised none, because they fell within
+ *                            the cool-down of the monitor; {@code 0} for the first signal (since
+ *                            00.87.00, SL027). This signal plus the suppressed ones are the
+ *                            observations the pattern stands for.
  */
 public record AbusePatternSignal(
     AbusePattern pattern,
     Instant at,
     Duration windowSize,
     int distinctTargets,
-    int attempts
+    int attempts,
+    long suppressedSinceLast
 ) {
 
   public AbusePatternSignal {
@@ -68,5 +74,22 @@ public record AbusePatternSignal(
       throw new IllegalArgumentException(
           "attempts must be >= distinctTargets");
     }
+    if (suppressedSinceLast < 0) {
+      throw new IllegalArgumentException("suppressedSinceLast must be >= 0");
+    }
+  }
+
+  /**
+   * A signal without suppressed observations - the canonical constructor up to 00.86.00.
+   *
+   * @param pattern         see the record description
+   * @param at              see the record description
+   * @param windowSize      see the record description
+   * @param distinctTargets see the record description
+   * @param attempts        see the record description
+   */
+  public AbusePatternSignal(AbusePattern pattern, Instant at, Duration windowSize,
+                            int distinctTargets, int attempts) {
+    this(pattern, at, windowSize, distinctTargets, attempts, 0L);
   }
 }

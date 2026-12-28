@@ -42,7 +42,6 @@ import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Deque;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.Iterator;
@@ -108,13 +107,20 @@ import java.util.concurrent.locks.ReentrantLock;
  * counter expires once its latest event has left the window and its latest
  * reservation has lapsed, and is dropped then through an expiry index, whether
  * its key is evaluated again or not. A counter is protected from eviction while
- * it blocks - until the event at position {@code size - blockAt} leaves the
- * window and the count falls below {@code blockAt} - and while an attempt is in
- * flight; protection ends by the clock. When room is needed the unprotected
- * counter written longest ago is evicted. When every counter is protected, a
- * key the table does not track is blocked ({@link AbuseDecision.Block} with the
- * block length of its dimension) instead of going uncounted, until the first
- * protection ends - at most one window later; the start of each such phase is
+ * it blocks - until its block ends, see "Length of a block" below: the count has
+ * fallen below {@code blockAt} and, since 00.87.00 (SL026), at least
+ * {@code blockLen} has passed since the threshold was reached - and while an
+ * attempt is in flight; protection ends by the clock. When room is needed the
+ * unprotected counter written longest ago is evicted. When every counter is
+ * protected, a key the table does not track is blocked
+ * ({@link AbuseDecision.Block} with the block length of its dimension) instead
+ * of going uncounted, until the first protection ends - at most the longer of
+ * one window and the longest {@code blockLen} of the limits in use later.
+ * With a {@code blockLen} longer than its window a table full of blocked keys
+ * therefore refuses new keys for up to that {@code blockLen}:
+ * {@code RESET_CONSUME} per client address in {@link AbuseLimitsPolicy#defaults()}
+ * blocks for 30 minutes against a window of 15. Until 00.87.00 a capacity phase
+ * lasted at most one window. The start of each such phase is
  * published once as a {@link RateLimitExceeded} with the scope
  * {@link #CAPACITY_EXCEEDED_CODE} and logged. Until 00.84.30 a counter counted as
  * protected as long as it held {@code blockAt} timestamps, expired or not, and
@@ -123,6 +129,25 @@ import java.util.concurrent.locks.ReentrantLock;
  * no new key got past a count of one, and the throttle allowed every request
  * until the process restarted - while each new key cost a scan of the whole
  * map.</p>
+ *
+ * <p>Length of a block (since 00.87.00, SL026, decision SL026-D1, CWE-684, CWE-307): a counter
+ * blocks while its count - events plus reservations in flight - reaches {@code blockAt}, and in
+ * any case for {@link AbuseLimitsPolicy.Limit#blockLen()} from the instant its counted events
+ * reached {@code blockAt}. {@link AbuseDecision.Block#retryAfter()} is the time until the later
+ * of the two - exact for the events counted at the decision; an attempt in flight that is reported
+ * back as a failure can lengthen the block, one that succeeds or is abandoned can shorten it. A
+ * success reported through {@link #complete} clears the failures of a failure counter but does not
+ * end a block that has started (SB02), while one reported through {@link #recordOutcome} ends it,
+ * as clearing the count did before (R014); an admission that is given back - refused by another
+ * dimension, or abandoned - lifts the block it started. Across dimensions the strongest kind of
+ * decision wins and, between two of a kind, the longer wait; a block its counter decided beats a
+ * block for want of room (SL026-D2). Callers take the instant of an attempt before the lock of
+ * this service, so two concurrent attempts can arrive in swapped order; each counter keeps its
+ * instants sorted on insert, so that the work of a decision stays linear (CWE-407). Until
+ * 00.87.00 {@code retryAfter} was {@code blockLen} whatever the counter held, and every block
+ * ended as soon as the count fell below {@code blockAt}: a {@code blockLen} longer than the window
+ * was announced but never enforced, and the defaults announced 30 minutes where the count lifted
+ * the block after 15 ({@code RESET_CONSUME}) or up to 60 ({@code LOGIN} per client address).</p>
  *
  * <p>One key per account (JS-SEC-123, CWE-178): the key of the
  * {@link AbuseDimension#USERNAME} dimension is the username after the
@@ -354,6 +379,9 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   @ExperimentalJCustosApi
   public static final Duration ATTEMPT_RESERVATION_TTL = Duration.ofSeconds(30);
 
+  /** The shortest wait of a block, should its end not lie after the evaluated instant (SL026). */
+  private static final Duration MIN_RETRY_AFTER = Duration.ofNanos(1);
+
   /**
    * The {@link RateLimitExceeded#scope()} of the event that marks the start of a phase in which the
    * counter table is full of live blocks and attempts in flight, and keys it cannot take in are
@@ -533,6 +561,21 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   }
 
   /**
+   * Package-visible for tests (SL026, CWE-407): whether the events and the reservations of every
+   * tracked counter are sorted, oldest first, whatever order the attempts arrived in.
+   */
+  boolean countersSorted() {
+    lock.lock();
+    try {
+      boolean[] sorted = {true};
+      counters.forEach((composite, counter) -> sorted[0] &= counter.sorted());
+      return sorted[0];
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
    * {@inheritDoc}
    *
    * <p>A read-only peek: the count it decides on includes the attempts {@link #admit} admitted
@@ -543,9 +586,7 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   public AbuseDecision evaluate(AbuseAttemptContext context) {
     Objects.requireNonNull(context, "context");
     Instant at = context.at();
-    AbuseDecision strongest = AbuseDecision.Allow.INSTANCE;
-    int strongestRank = 0;
-    boolean capacityDecided = false;
+    Verdict verdict = new Verdict();
     CapacityPhase capacityPhase = null;
     lock.lock();
     try {
@@ -562,33 +603,30 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
         }
         String composite = composite(context.attemptType(), dimension, key.get());
         Counter counter = counters.get(composite, at);
-        AbuseDecision dimensionDecision;
-        boolean noRoom = counter == null && !counters.hasRoomFor(composite, at);
-        if (noRoom) {
+        if (counter == null && !counters.hasRoomFor(composite, at)) {
+          if (verdict.blocks()) {
+            // SL026-D2: the attempt is refused already - an untracked key is no refusal for want
+            // of room, and its dimension has nothing to add to the wait
+            continue;
+          }
           // SB03 (CWE-770, CWE-307): the table is full of live blocks and attempts in flight -
           // a key it cannot track is blocked instead of going uncounted.
           capacityPhase = latest(capacityPhase, capacityRefusal(limit, at));
-          dimensionDecision = new AbuseDecision.Block(limit.blockLen(), dimension);
+          verdict.offer(capacityBlock(limit, dimension), true);
         } else {
-          dimensionDecision = mapToDecision(limit, currentCount(composite, counter, limit, at),
-              dimension);
-        }
-        int rank = rank(dimensionDecision);
-        if (rank > strongestRank) {
-          strongest = dimensionDecision;
-          strongestRank = rank;
-          capacityDecided = noRoom;
+          verdict.offer(mapToDecision(limit, refresh(composite, counter, limit, at), at,
+              dimension), false);
         }
       }
     } finally {
       lock.unlock();
     }
     reportCapacity(capacityPhase);
-    if (strongestRank > 0 && !capacityDecided) {
-      publish(context, strongest);
+    if (verdict.audited()) {
+      publish(context, verdict.decision());
     }
     sweepAuditIfDue(at);
-    return strongest;
+    return verdict.decision();
   }
 
   /**
@@ -626,14 +664,15 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
             counter = new Counter();
           }
           counter.purge(at.minus(limit.window()), at.minus(ATTEMPT_RESERVATION_TTL));
-          counter.addEvent(at);
+          counter.addEvent(at, limit);
           if (!store(composite, counter, limit, at)) {
             capacityPhase = latest(capacityPhase, capacityRefusal(limit, at));
           }
         } else if (counter != null) {
           // R014: a success resets the window by clearing the failures IN PLACE. It must NOT
           // drop the counter: the reservations of attempts in flight live in it as well (SB02).
-          counter.clearEvents();
+          // It ends a block as the cleared count always did (SL026: the minimum block too).
+          counter.clearEventsAndBlock();
           store(composite, counter, limit, at);
         }
       }
@@ -650,11 +689,14 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
    * dimension with a limit, in the order of {@link AbuseDimension#values()}, the expired entries
    * of the counter are purged, the decision is made on the failures or events plus the
    * reservations in flight and - unless that dimension blocks - this attempt is added: as an event
-   * to a volume counter, as a reservation to a failure counter. The first dimension that blocks
-   * ends the evaluation, and what this call added to the dimensions before it is taken back, so a
-   * refused attempt counts nowhere. A key the full counter table cannot take in blocks its
-   * dimension (SB03). Decisions other than {@link AbuseDecision.Allow} are audited as
-   * {@link #evaluate} audits them.</p>
+   * to a volume counter, as a reservation to a failure counter. When a dimension blocks, what this
+   * call added to the dimensions before it is taken back, so a refused attempt counts nowhere; the
+   * dimensions after it are only read - nothing is added to them - so that the decision carries
+   * the longest wait of every dimension that blocks (since 00.87.00, SL026; until then the first
+   * dimension that blocked ended the evaluation and its wait was returned, even when another
+   * dimension blocked for longer). A key the full counter table cannot take in blocks its
+   * dimension (SB03), unless the attempt is refused already. Decisions other than
+   * {@link AbuseDecision.Allow} are audited as {@link #evaluate} audits them.</p>
    *
    * @since 00.84.30
    */
@@ -663,9 +705,7 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   public AbuseDecision admit(AbuseAttemptContext context) {
     Objects.requireNonNull(context, "context");
     Instant at = context.at();
-    AbuseDecision strongest = AbuseDecision.Allow.INSTANCE;
-    int strongestRank = 0;
-    boolean capacityDecided = false;
+    Verdict verdict = new Verdict();
     CapacityPhase capacityPhase = null;
     List<Admission> admitted = new ArrayList<>();
     lock.lock();
@@ -684,58 +724,63 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
         String composite = composite(context.attemptType(), dimension, key.get());
         boolean volume = countsEveryAttempt(context.attemptType(), dimension);
         Counter counter = counters.get(composite, at);
+        if (verdict.blocks()) {
+          // SL026 (CWE-684): the attempt is refused already. The remaining dimensions are only
+          // read, for the longest wait; nothing is reserved, and an untracked key - which has
+          // nothing to wait for - is no refusal for want of room (SL026-D2).
+          if (counter != null) {
+            verdict.offer(mapToDecision(limit, refresh(composite, counter, limit, at), at,
+                dimension), false);
+          }
+          continue;
+        }
         AbuseDecision dimensionDecision;
         boolean noRoom = counter == null && !counters.hasRoomFor(composite, at);
         if (noRoom) {
-          dimensionDecision = new AbuseDecision.Block(limit.blockLen(), dimension);
+          dimensionDecision = capacityBlock(limit, dimension);
         } else {
           if (counter == null) {
             counter = new Counter();
           }
           counter.purge(at.minus(limit.window()), at.minus(ATTEMPT_RESERVATION_TTL));
-          dimensionDecision = mapToDecision(limit, counter.size(), dimension);
+          dimensionDecision = mapToDecision(limit, counter, at, dimension);
           if (!(dimensionDecision instanceof AbuseDecision.Block)) {
             if (volume) {
-              counter.addEvent(at);
+              counter.addEvent(at, limit);
             } else {
-              counter.inFlight.addLast(at);
+              counter.reserve(at);
             }
           }
           if (!store(composite, counter, limit, at)) {
             // hasRoomFor said yes under the same lock; fail closed all the same
             noRoom = true;
-            dimensionDecision = new AbuseDecision.Block(limit.blockLen(), dimension);
+            dimensionDecision = capacityBlock(limit, dimension);
           }
         }
         if (noRoom) {
           // SB03 (CWE-770, CWE-307): a key the full table cannot track is blocked.
-          capacityPhase = capacityRefusal(limit, at);
+          capacityPhase = latest(capacityPhase, capacityRefusal(limit, at));
         }
         if (dimensionDecision instanceof AbuseDecision.Block) {
           // A refused attempt takes no place anywhere: give back what this call took.
           admitted.forEach(admission ->
               release(admission.composite(), admission.volume(), admission.limit(), at));
-          strongest = dimensionDecision;
-          strongestRank = rank(dimensionDecision);
-          capacityDecided = noRoom;
-          break;
+          admitted.clear();
+          verdict.offer(dimensionDecision, noRoom);
+          continue;
         }
         admitted.add(new Admission(composite, volume, limit));
-        int rank = rank(dimensionDecision);
-        if (rank > strongestRank) {
-          strongest = dimensionDecision;
-          strongestRank = rank;
-        }
+        verdict.offer(dimensionDecision, false);
       }
     } finally {
       lock.unlock();
     }
     reportCapacity(capacityPhase);
-    if (strongestRank > 0 && !capacityDecided) {
-      publish(context, strongest);
+    if (verdict.audited()) {
+      publish(context, verdict.decision());
     }
     sweepAuditIfDue(at);
-    return strongest;
+    return verdict.decision();
   }
 
   /**
@@ -782,7 +827,7 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
         counter.inFlight.removeFirstOccurrence(at);
         counter.purge(at.minus(limit.window()), at.minus(ATTEMPT_RESERVATION_TTL));
         if (outcome == AttemptOutcome.FAILURE) {
-          counter.addEvent(at);
+          counter.addEvent(at, limit);
         } else if (limit.blockAt() <= 0 || counter.events.size() < limit.blockAt()) {
           counter.clearEvents();
         }
@@ -852,7 +897,7 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
       return;
     }
     if (volume) {
-      counter.events.removeLastOccurrence(at);
+      counter.removeEvent(at, limit);
     } else {
       counter.inFlight.removeFirstOccurrence(at);
     }
@@ -865,10 +910,11 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
 
   /**
    * Writes {@code counter} back under {@code composite} with the deadlines that follow from its
-   * content (SB03): it expires once its latest event has left the window and its latest
-   * reservation has lapsed, and it is protected from eviction while it blocks - until its count
-   * falls below the block threshold - and while an attempt is in flight. A counter that holds
-   * nothing any more is removed. Called under {@link #lock}.
+   * content (SB03): it expires once its latest event has left the window, its latest reservation
+   * has lapsed and its minimum block (SL026) has run out, and it is protected from eviction while
+   * it blocks - until its count falls below the block threshold and its minimum block has run
+   * out - and while an attempt is in flight. A counter that holds nothing any more is removed.
+   * Called under {@link #lock}.
    *
    * @return {@code false} when {@code composite} is new and the full table refused it
    */
@@ -880,7 +926,7 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
       return true;
     }
     boolean added = counters.peek(composite) == null;
-    if (!counters.put(composite, counter, expiresAt, counter.protectedUntil(limit), at)) {
+    if (!counters.put(composite, counter, expiresAt, counter.protectedUntil(limit, at), at)) {
       return false;
     }
     if (added) {
@@ -930,91 +976,241 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   }
 
   /**
-   * State of one counter key (SB02): the counted events of the sliding window, oldest first, and
-   * the reservations of admitted failure-counter attempts still in flight. Touched only under
-   * {@link #lock} (R014, SB03).
+   * State of one counter key (SB02): the counted events of the sliding window and the
+   * reservations of admitted failure-counter attempts still in flight, each kept sorted, oldest
+   * first, and the minimum block that started when the events reached the block threshold
+   * (SL026). Touched only under {@link #lock} (R014, SB03).
+   *
+   * <p>Sorted on insert (SL026, CWE-407): callers take the instant of an attempt before they
+   * enter the service, so two concurrent attempts can arrive in the other order - the later
+   * instant first. Such an instant is put in its place among the entries at the tail - the few
+   * that are later than it are taken off and put back behind it - so both sequences stay sorted
+   * whatever order the calls come in. The purge then stops at the first entry still in the window,
+   * and the end of a block is found by walking at most {@code min(size - blockAt + 1, blockAt)}
+   * entries from one end. A sequence that is merely mostly sorted would need a copy and a sort of
+   * all its entries on every decision on a blocked counter, under the one lock of the table.</p>
    */
   private static final class Counter {
-    private final Deque<Instant> events = new ArrayDeque<>();
-    private final Deque<Instant> inFlight = new ArrayDeque<>();
-    /** The latest event ever added and not cleared; {@code null} while there is none. */
-    private Instant latestEventAt;
+    private final ArrayDeque<Instant> events = new ArrayDeque<>();
+    private final ArrayDeque<Instant> inFlight = new ArrayDeque<>();
+    /**
+     * SL026 (CWE-684): the instant before which the block may not end - {@code blockLen} after the
+     * events reached {@code blockAt}; {@code null} while no block has started.
+     */
+    private Instant blockedUntil;
+    /** SL026: the instant the block of {@link #blockedUntil} started at; {@code null} with it. */
+    private Instant blockStartedAt;
 
     /** @return the count decisions are made on: events plus reservations in flight */
     int size() {
       return events.size() + inFlight.size();
     }
 
-    boolean isEmpty() {
-      return events.isEmpty() && inFlight.isEmpty();
+    /**
+     * Counts an event at {@code at}. SL026 (CWE-684): when this event lifts the counted events
+     * from below {@code blockAt} to {@code blockAt} and no block is running, the minimum block
+     * starts - {@code blockLen} from {@code at}. A block is started by the event that reaches the
+     * threshold only, never by a decision on a counter that blocks already, so the end it
+     * announces does not move while the block lasts. Reservations alone start none: an attempt
+     * in flight may still succeed or be given back. Called after {@link #purge} at {@code at}.
+     */
+    void addEvent(Instant at, AbuseLimitsPolicy.Limit limit) {
+      int blockAt = limit.blockAt();
+      boolean below = events.size() < blockAt;
+      insertSorted(events, at);
+      if (blockAt > 0 && below && events.size() >= blockAt
+          && (blockedUntil == null || !blockedUntil.isAfter(at))) {
+        blockStartedAt = at;
+        blockedUntil = plusSaturating(at, limit.blockLen());
+      }
     }
 
-    void addEvent(Instant at) {
-      events.addLast(at);
-      latestEventAt = latestEventAt == null || at.isAfter(latestEventAt) ? at : latestEventAt;
+    /** Adds the reservation of an attempt in flight at {@code at} (SB02). */
+    void reserve(Instant at) {
+      insertSorted(inFlight, at);
     }
 
+    /**
+     * Clears the events - a success reported through {@link #complete} resets a failure counter
+     * below its block threshold (SB02). A block that has started is not lifted by it (SL026): it
+     * started while the attempt was in flight, and its minimum length stays.
+     */
     void clearEvents() {
       events.clear();
-      latestEventAt = null;
+    }
+
+    /**
+     * Clears the events and the block - a success reported through {@link #recordOutcome} resets
+     * a failure counter, a block included, as it did before 00.87.00 (R014).
+     */
+    void clearEventsAndBlock() {
+      events.clear();
+      blockedUntil = null;
+      blockStartedAt = null;
+    }
+
+    /**
+     * Takes the latest event at {@code at} back - an admission that was given back (SB02). When
+     * the block started no later than that event and the remaining events no longer reach the
+     * threshold, the block rested on the event and is lifted with it (SL026): a refused or
+     * abandoned attempt leaves no block behind.
+     */
+    void removeEvent(Instant at, AbuseLimitsPolicy.Limit limit) {
+      if (events.removeLastOccurrence(at) && blockStartedAt != null
+          && !at.isAfter(blockStartedAt) && events.size() < limit.blockAt()) {
+        blockedUntil = null;
+        blockStartedAt = null;
+      }
     }
 
     /**
      * Drops the events at or before {@code eventCutoff} - R039: the window is the half-open
      * interval (now-window, now] - and the reservations at or before {@code reservationCutoff}.
+     * Both sequences are sorted, so each stops at its first entry that is still current.
      */
     void purge(Instant eventCutoff, Instant reservationCutoff) {
       while (!events.isEmpty() && !events.peekFirst().isAfter(eventCutoff)) {
         events.pollFirst();
       }
-      if (events.isEmpty()) {
-        latestEventAt = null;
+      while (!inFlight.isEmpty() && !inFlight.peekFirst().isAfter(reservationCutoff)) {
+        inFlight.pollFirst();
       }
-      inFlight.removeIf(reservedAt -> !reservedAt.isAfter(reservationCutoff));
     }
 
     /**
      * @return the instant from which the counter carries no information any more - its latest
-     *     event has left the window and its latest reservation has lapsed; {@code null} when it
-     *     holds nothing
+     *     event has left the window, its latest reservation has lapsed and its minimum block has
+     *     run out; {@code null} when it holds nothing
      */
     Instant expiresAt(Duration window) {
-      Instant end = events.isEmpty() || latestEventAt == null
-          ? null
-          : plusSaturating(latestEventAt, window);
-      return later(end, latestReservationEnd());
+      Instant end = events.isEmpty() ? null : plusSaturating(events.peekLast(), window);
+      return later(later(end, latestReservationEnd()), blockedUntil);
+    }
+
+    /**
+     * SL026 (CWE-684, CWE-307): the instant at which the block of {@code limit} ends, seen at
+     * {@code now} - the later of the end of the minimum block and the instant at which the count
+     * of events and reservations falls below {@code blockAt}; {@code null} when the counter does
+     * not block. Called after {@link #purge} at {@code now}, so every remaining entry is still
+     * current and the instant lies after {@code now}.
+     */
+    Instant blockEnd(AbuseLimitsPolicy.Limit limit, Instant now) {
+      int blockAt = limit.blockAt();
+      if (blockAt <= 0) {
+        return null;
+      }
+      Instant end = blockedUntil != null && blockedUntil.isAfter(now) ? blockedUntil : null;
+      if (size() >= blockAt) {
+        end = later(end, runOut(limit.window(), blockAt));
+      }
+      return end;
+    }
+
+    /**
+     * The instant at which the count falls below {@code blockAt}: the {@code (size - blockAt +
+     * 1)}-th earliest expiry among the events (each {@code window} after its instant) and the
+     * reservations (each {@link #ATTEMPT_RESERVATION_TTL} after its instant), which is the
+     * {@code blockAt}-th latest. Both sequences are sorted, so a merge from the nearer end walks
+     * at most {@code min(size - blockAt + 1, blockAt)} entries (CWE-407). Requires
+     * {@code size() >= blockAt}.
+     */
+    private Instant runOut(Duration window, int blockAt) {
+      int fromOldest = size() - blockAt + 1;
+      if (fromOldest <= blockAt) {
+        return nthExpiry(events.iterator(), window, inFlight.iterator(), fromOldest, true);
+      }
+      return nthExpiry(events.descendingIterator(), window, inFlight.descendingIterator(),
+          blockAt, false);
+    }
+
+    /**
+     * The {@code n}-th expiry of the merge of {@code events} (each expiring {@code window} after
+     * its instant) and {@code reservations} (each expiring {@link #ATTEMPT_RESERVATION_TTL} after
+     * its instant), both walked in the same direction - earliest first when {@code ascending},
+     * latest first otherwise.
+     */
+    private static Instant nthExpiry(Iterator<Instant> events, Duration window,
+                                     Iterator<Instant> reservations, int n, boolean ascending) {
+      Instant nextEvent = events.hasNext() ? plusSaturating(events.next(), window) : null;
+      Instant nextReservation = reservations.hasNext()
+          ? plusSaturating(reservations.next(), ATTEMPT_RESERVATION_TTL)
+          : null;
+      Instant current = null;
+      for (int i = 0; i < n; i++) {
+        boolean takeEvent;
+        if (nextReservation == null) {
+          takeEvent = true;
+        } else if (nextEvent == null) {
+          takeEvent = false;
+        } else {
+          takeEvent = ascending ? !nextEvent.isAfter(nextReservation)
+              : !nextEvent.isBefore(nextReservation);
+        }
+        if (takeEvent) {
+          current = nextEvent;
+          nextEvent = events.hasNext() ? plusSaturating(events.next(), window) : null;
+        } else {
+          current = nextReservation;
+          nextReservation = reservations.hasNext()
+              ? plusSaturating(reservations.next(), ATTEMPT_RESERVATION_TTL)
+              : null;
+        }
+      }
+      return current;
     }
 
     /**
      * SB03 (CWE-770, CWE-307): the instant until which the counter must not be evicted - while an
-     * attempt is in flight, and while its events reach the block threshold of {@code limit}, that
-     * is until the event at position {@code size - blockAt} (oldest first) leaves the window and
-     * the count falls below {@code blockAt}. Until 00.84.30 a counter counted as protected as long
+     * attempt is in flight, and while it blocks: until its count falls below {@code blockAt} and
+     * its minimum block has run out (SL026). Until 00.84.30 a counter counted as protected as long
      * as it held {@code blockAt} timestamps, expired or not, so a block that was never evaluated
      * again stayed protected until the process ended.
      *
      * @return the instant, or {@code null} when the counter may be evicted at once
      */
-    Instant protectedUntil(AbuseLimitsPolicy.Limit limit) {
-      Instant until = latestReservationEnd();
-      int blockAt = limit.blockAt();
-      if (blockAt > 0 && events.size() >= blockAt) {
-        Iterator<Instant> oldestFirst = events.iterator();
-        Instant pivot = oldestFirst.next();
-        for (int i = 0; i < events.size() - blockAt; i++) {
-          pivot = oldestFirst.next();
-        }
-        until = later(until, plusSaturating(pivot, limit.window()));
-      }
-      return until;
+    Instant protectedUntil(AbuseLimitsPolicy.Limit limit, Instant now) {
+      return later(latestReservationEnd(), blockEnd(limit, now));
+    }
+
+    /** Package-visible for tests through the service: whether both sequences are sorted. */
+    boolean sorted() {
+      return isSorted(events) && isSorted(inFlight);
     }
 
     private Instant latestReservationEnd() {
-      Instant end = null;
-      for (Instant reservedAt : inFlight) {
-        end = later(end, plusSaturating(reservedAt, ATTEMPT_RESERVATION_TTL));
+      return inFlight.isEmpty() ? null
+          : plusSaturating(inFlight.peekLast(), ATTEMPT_RESERVATION_TTL);
+    }
+
+    /**
+     * Inserts {@code at} into the sorted {@code deque} behind every entry that is not later: the
+     * entries later than it - few, at the tail, from a concurrent attempt that entered first - are
+     * taken off and put back behind it.
+     */
+    private static void insertSorted(ArrayDeque<Instant> deque, Instant at) {
+      if (deque.isEmpty() || !at.isBefore(deque.peekLast())) {
+        deque.addLast(at);
+        return;
       }
-      return end;
+      ArrayDeque<Instant> later = new ArrayDeque<>();
+      while (!deque.isEmpty() && deque.peekLast().isAfter(at)) {
+        later.push(deque.pollLast());
+      }
+      deque.addLast(at);
+      while (!later.isEmpty()) {
+        deque.addLast(later.pop());
+      }
+    }
+
+    private static boolean isSorted(ArrayDeque<Instant> deque) {
+      Instant previous = null;
+      for (Instant instant : deque) {
+        if (previous != null && instant.isBefore(previous)) {
+          return false;
+        }
+        previous = instant;
+      }
+      return true;
     }
 
     private static Instant later(Instant a, Instant b) {
@@ -1022,6 +1218,56 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
         return b;
       }
       return b == null || !b.isAfter(a) ? a : b;
+    }
+  }
+
+  /**
+   * The strongest decision across the dimensions of one attempt (SL026, SL026-D2): a stronger
+   * kind wins; between two blocks a block its counter decided beats a block for want of room in
+   * the table (SB03) - it names the dimension of the attacked key and is audited - and otherwise
+   * the longer wait wins, as the longer delay does between two delays. Until 00.87.00 the first
+   * dimension won a tie, whatever its wait.
+   */
+  private static final class Verdict {
+    private AbuseDecision decision = AbuseDecision.Allow.INSTANCE;
+    private int rank;
+    private boolean capacity;
+
+    void offer(AbuseDecision candidate, boolean capacityBlock) {
+      int candidateRank = rank(candidate);
+      if (candidateRank > rank || (candidateRank == rank && prefers(candidate, capacityBlock))) {
+        decision = candidate;
+        rank = candidateRank;
+        capacity = capacityBlock;
+      }
+    }
+
+    private boolean prefers(AbuseDecision candidate, boolean capacityBlock) {
+      if (candidate instanceof AbuseDecision.Block block
+          && decision instanceof AbuseDecision.Block current) {
+        if (capacity != capacityBlock) {
+          return capacity; // a counted block replaces a capacity block, never the other way round
+        }
+        return block.retryAfter().compareTo(current.retryAfter()) > 0;
+      }
+      if (candidate instanceof AbuseDecision.Delay delay
+          && decision instanceof AbuseDecision.Delay current) {
+        return delay.delay().compareTo(current.delay()) > 0;
+      }
+      return false;
+    }
+
+    boolean blocks() {
+      return decision instanceof AbuseDecision.Block;
+    }
+
+    /** Whether the decision is audited: any but Allow, unless only capacity blocks decided. */
+    boolean audited() {
+      return rank > 0 && !capacity;
+    }
+
+    AbuseDecision decision() {
+      return decision;
     }
   }
 
@@ -1088,29 +1334,57 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
 
   /**
    * Purges the expired entries of {@code counter} and writes it back - a counter left empty is
-   * dropped - and returns the count a decision is made on. Called under {@link #lock}.
+   * dropped - and returns it for a decision. Called under {@link #lock}.
    *
    * @param counter the counter of {@code composite}, or {@code null} when it is not tracked
+   * @return {@code counter}, purged at {@code now}, or {@code null}
    */
-  private int currentCount(String composite, Counter counter, AbuseLimitsPolicy.Limit limit,
-                           Instant now) {
+  private Counter refresh(String composite, Counter counter, AbuseLimitsPolicy.Limit limit,
+                          Instant now) {
     if (counter == null) {
-      return 0;
+      return null;
     }
     // R039: the sliding window is the half-open interval (now-window, now] - an event exactly
     // `window` old has expired.
     counter.purge(now.minus(limit.window()), now.minus(ATTEMPT_RESERVATION_TTL));
-    // SB02: the reservations of admitted attempts in flight count as well.
-    int count = counter.size();
     store(composite, counter, limit, now);
-    return count;
+    return counter;
   }
 
+  /**
+   * SB03: the block of a key the full table cannot take in. Its wait is an estimate - the block
+   * length of the dimension, or its window where the limit has no block threshold and so no
+   * positive block length (SL026) - since the key has no counter to tell.
+   */
+  private static AbuseDecision.Block capacityBlock(AbuseLimitsPolicy.Limit limit,
+                                                   AbuseDimension dimension) {
+    Duration wait = limit.blockLen().isPositive() ? limit.blockLen() : limit.window();
+    return new AbuseDecision.Block(wait, dimension);
+  }
+
+  /**
+   * The decision of one dimension on its counter, purged at {@code now} (SB02: the reservations
+   * of admitted attempts in flight count as well). A block lasts until its count falls below
+   * {@code blockAt} and at least {@code blockLen} from the instant its events reached
+   * {@code blockAt}; {@link AbuseDecision.Block#retryAfter()} is the time from {@code now} to the
+   * later of the two (SL026, decision SL026-D1). Until 00.87.00 it was {@code blockLen}, whatever
+   * the counter held, and the block ended with the window.
+   *
+   * @param counter the purged counter, or {@code null} when the key is not tracked
+   */
   private static AbuseDecision mapToDecision(
-      AbuseLimitsPolicy.Limit limit, int count, AbuseDimension dimension) {
-    if (limit.blockAt() > 0 && count >= limit.blockAt()) {
-      return new AbuseDecision.Block(limit.blockLen(), dimension);
+      AbuseLimitsPolicy.Limit limit, Counter counter, Instant now, AbuseDimension dimension) {
+    if (counter == null) {
+      return AbuseDecision.Allow.INSTANCE;
     }
+    Instant blockEnd = counter.blockEnd(limit, now);
+    if (blockEnd != null) {
+      Duration retryAfter = Duration.between(now, blockEnd);
+      // the entries are current at `now`, so the end lies after it; fail closed all the same
+      return new AbuseDecision.Block(retryAfter.isPositive() ? retryAfter : MIN_RETRY_AFTER,
+          dimension);
+    }
+    int count = counter.size();
     if (limit.stepUpAt() > 0 && count >= limit.stepUpAt()) {
       return new AbuseDecision.RequireAdditionalCheck(dimension);
     }

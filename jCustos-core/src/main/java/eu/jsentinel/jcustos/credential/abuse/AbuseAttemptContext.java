@@ -38,6 +38,11 @@ import java.util.Optional;
  * {@link TenantId#DEFAULT}. No password or token material ever
  * appears here (CWE-209 / CWE-522).</p>
  *
+ * <p>Since the user name is kept as given, every consumer canonicalises it itself, with the
+ * {@code SubjectKeyCanonicalizer} of the credential store: {@link InMemoryAbuseDetectionService}
+ * since 00.84.00 (JS-SEC-123) and {@link AbusePatternMonitor} since 00.87.00 (SL028) - pass both
+ * the same instance.</p>
+ *
  * @param attemptType    what the caller is about to do
  * @param username       optional — login/password-change attempts
  *                       always know it, an anonymous reset request

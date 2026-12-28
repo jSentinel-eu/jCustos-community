@@ -21,6 +21,31 @@ from that version on.
   10 per client and hour) - a campaign across accounts. Until
   V00.87.00 the monitor only counted per account, and a client that
   asked once for each of many accounts raised no signal.
+  Since V00.87.00 (SL027) the monitor raises at most one signal per
+  detector and key a minute (`Config.signalCooldown()`); the next
+  signal carries the observations held back in between in
+  `suppressedSinceLast`, so add it to the signal itself when you
+  measure the volume of an attack. The cool-down holds per key
+  whatever the count does in between (decision SL027-D2): a key that
+  falls below the threshold and reaches it again within the
+  cool-down is counted, not signalled, and a count still held back
+  when the key stays below the threshold or leaves its table is not
+  reported - the key has raised its signal within the last cool-down
+  already. A sink that throws does not
+  reach the sign-in or reset path; the monitor logs
+  `abuse/pattern-sink-failure` at most once a minute, with the
+  class of the exception only - alert on that line, because the
+  signals of that minute were not delivered (they are still
+  returned by `observe`). Since V00.87.00 (SL028) the account of a
+  signal is the tenant together with the canonical user name, so
+  `alice`, `ALICE` and `ａｌｉｃｅ` count as one account: build
+  the monitor with the `SubjectKeyCanonicalizer` your credential
+  store and `InMemoryAbuseDetectionService` use. Since V00.87.00
+  (SL029) the monitor keeps neither user names nor addresses in
+  clear - only keyed tags, at most twice the threshold of targets
+  per key - so `distinctTargets` is capped at twice the threshold,
+  and `attempts` may include attempts from up to a 31st of the
+  window before it.
 - Audit shows an elevated rate of
   `PasswordResetRequested` events against a single account or a
   set of accounts.
@@ -154,13 +179,20 @@ from that version on.
 - The counters of `InMemoryAbuseDetectionService` are bounded hard
   (`maxEntries`, default 100 000; since V00.84.30, SB03, CWE-770).
   Only the dimensions the policy has a limit for are counted. A
-  counter expires once its latest request has left the window, and a
-  blocked counter is protected from eviction only until its count
-  falls below the block threshold - by the clock, whether the account
-  or address is asked about again or not. When the table is full of
-  live blocks, a request for an account or address the table does not
-  track is answered with `AbuseDecision.Block` until the first block
-  ends, at most one window later. Before V00.84.30 a counter that had
+  counter expires once its latest request has left the window and its
+  block has ended, and a blocked counter is protected from eviction
+  only until its block ends - its count has fallen below the block
+  threshold and, since V00.87.00 (SL026), at least `blockLen` has
+  passed since the threshold was reached - by the clock, whether the
+  account or address is asked about again or not. When the table is
+  full of live blocks, a request for an account or address the table
+  does not track is answered with `AbuseDecision.Block` until the first
+  block ends: at most the longer of one window and the longest
+  `blockLen` of the limits in use later. Where `blockLen` is longer
+  than the window, such a capacity phase therefore lasts up to that
+  `blockLen` - with the defaults `RESET_CONSUME` per client address
+  blocks for 30 minutes against a window of 15; until V00.87.00 it
+  lasted at most one window. Before V00.84.30 a counter that had
   once reached its block threshold stayed protected until the process
   ended; a flood of some 600 000 requests for made-up names could
   fill the table with such stale blocks, after which every request
@@ -207,7 +239,12 @@ from that version on.
   as `credential/legacy-reset-store-not-atomic`. A presented link with
   a wrong verifier is audited as `VERIFIER_MISMATCH` whatever its
   state, and still runs the JS-SEC-121 lapse check.
-- The block is timed (`retryAfter`). The framework does not
+- The block is timed (`retryAfter`). Since V00.87.00 (SL026) it
+  lasts until the count has fallen below the block threshold and at
+  least `blockLen` from the moment the threshold was reached;
+  `retryAfter` is the exact time until then. With the defaults a
+  client that guesses 30 reset links within 15 minutes is refused
+  for 30 minutes (until V00.87.00 for at most 15). The framework does not
   surface this to end users beyond a generic message — that is
   the consuming application's responsibility. **Do not** add a
   detail field that confirms "your account is rate-limited" —

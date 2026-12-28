@@ -153,7 +153,10 @@ import java.util.stream.Collectors;
  *       {@link AbuseAttemptType#WEBAUTHN_REGISTRATION} per account and client address before
  *       its attestation is verified (a volume counter, accepted keys included); an outage of
  *       the key store gives the admission back. A refusal of the throttle is
- *       {@link CeremonyError.Throttled}: a block carries its block length; a refusal at the
+ *       {@link CeremonyError.Throttled}: a block carries the time until it ends (since
+ *       00.87.00, SL026: {@link AbuseDecision.Block#retryAfter()} - at least the
+ *       {@code blockLen} of the limit from the moment its threshold was reached, and until the
+ *       count falls below it; before 00.87.00 its block length); a refusal at the
  *       step-up threshold - which no ceremony can satisfy - counts nothing and lasts until the
  *       counted events leave the window, so it carries the window of the limit
  *       ({@link AbuseDetectionService#limitWindow}), and a block threshold above it is not
@@ -1255,7 +1258,9 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
   }
 
   /**
-   * Admits an attempt. A block refuses it with its block length; a demanded additional check -
+   * Admits an attempt. A block refuses it with the time until the block ends (since 00.87.00,
+   * SL026: {@link AbuseDecision.Block#retryAfter()}; before 00.87.00 its block length); a demanded
+   * additional check -
    * which no ceremony can perform - gives it back and refuses it; a delay lets it pass, as the
    * other admitted flows of the core do. A throttle that fails refuses (fail closed).
    *

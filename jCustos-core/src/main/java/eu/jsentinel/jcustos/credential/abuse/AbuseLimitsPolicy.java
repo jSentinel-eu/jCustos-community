@@ -73,7 +73,20 @@ public final class AbuseLimitsPolicy {
    * bounds the number of reset requests for one account, accepted ones
    * included (JS-SEC-121, CWE-799).</p>
    *
-   * @param window    sliding-window length
+   * <p>How long a block lasts (since 00.87.00, SL026, CWE-684): once the counted events reach
+   * {@code blockAt}, {@link InMemoryAbuseDetectionService} blocks the key until its count has
+   * fallen below {@code blockAt} again <em>and</em> at least {@code blockLen} has passed since
+   * the threshold was reached - whichever comes later. {@link AbuseDecision.Block#retryAfter()}
+   * is the time until then. A {@code blockLen} shorter than the window therefore never shortens a
+   * block. Until 00.87.00 {@code blockLen} was only reported as the wait and every block ended
+   * with the count, so a {@code blockLen} longer than the window was never enforced.</p>
+   *
+   * <p>Validation (since 00.87.00, SL026, CWE-1284): an active delay threshold needs a positive
+   * {@code delayLen} and an active block threshold a positive {@code blockLen}; a limit that
+   * violates this is refused when it is built, not when the threshold is first reached under
+   * load. A duration of a disabled step may be zero.</p>
+   *
+   * @param window    sliding-window length; positive
    * @param delayAt   event count at which {@link AbuseDecision.Delay}
    *                  kicks in, or 0 to disable the delay step
    * @param stepUpAt  event count at which
@@ -81,8 +94,12 @@ public final class AbuseLimitsPolicy {
    *                  kicks in, or 0 to disable
    * @param blockAt   event count at which {@link AbuseDecision.Block}
    *                  kicks in, or 0 to disable
-   * @param delayLen  duration returned with {@link AbuseDecision.Delay}
-   * @param blockLen  duration returned with {@link AbuseDecision.Block}
+   * @param delayLen  pause returned with {@link AbuseDecision.Delay}; positive when
+   *                  {@code delayAt > 0}
+   * @param blockLen  minimum length of a block, from the instant the counted events reach
+   *                  {@code blockAt}; positive when {@code blockAt > 0}
+   * @throws IllegalArgumentException when the window is not positive, a threshold is negative, or
+   *                                  the duration of an active step is not positive
    */
   public record Limit(
       Duration window,
@@ -103,6 +120,14 @@ public final class AbuseLimitsPolicy {
       }
       Objects.requireNonNull(delayLen, "delayLen");
       Objects.requireNonNull(blockLen, "blockLen");
+      // SL026 (CWE-1284): AbuseDecision refuses a zero or negative duration - refuse it here,
+      // where the policy is built, not at the threshold under attack
+      if (delayAt > 0 && !delayLen.isPositive()) {
+        throw new IllegalArgumentException("delayLen must be positive when delayAt > 0");
+      }
+      if (blockAt > 0 && !blockLen.isPositive()) {
+        throw new IllegalArgumentException("blockLen must be positive when blockAt > 0");
+      }
     }
   }
 
@@ -183,6 +208,16 @@ public final class AbuseLimitsPolicy {
    * <p>"Per client address" means per address bucket (since 00.87.00, SL033):
    * {@link InMemoryAbuseDetectionService} counts an IPv6 address for its /64 prefix by default,
    * an IPv4 address exactly - see {@link eu.jsentinel.jcustos.net.AddressBucket}.</p>
+   *
+   * <p>Block lengths (since 00.87.00, SL026): each block lasts until its count falls below the
+   * block threshold and at least its {@code blockLen} - see {@link Limit}. Where {@code blockLen}
+   * equals the window ({@code LOGIN}, {@code PASSWORD_CHANGE}, the second factors per username,
+   * the reset, verification and registration limits) a block lasts at least one window from the
+   * instant the threshold is reached; where it is shorter ({@code LOGIN} and the WebAuthn and
+   * second-factor attempts per client address: 30 minutes against a window of one hour) the count
+   * decides, up to one window, as before. {@code RESET_CONSUME} per client address blocks for
+   * 30 minutes against a window of 15 - until 00.87.00 it announced 30 minutes but ended after
+   * 15 at the latest. The global WebAuthn start limits block for at least one minute.</p>
    */
   public static AbuseLimitsPolicy defaults() {
     Duration loginWindow = Duration.ofMinutes(15);

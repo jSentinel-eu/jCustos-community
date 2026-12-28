@@ -315,7 +315,12 @@ this release; their limits therefore add up across the nodes.
   address counters of the login policy (since V00.87.00, SL033); give a custom implementation
   the same bucket (`AddressBucket.of`), or a host that rotates its source address within its
   prefix escapes the address limits. `AbusePatternMonitor` keeps its pattern tables on the heap
-  of one node as well; call its `purgeIdle(now)` from a retention sweep on every node. The account and address counters
+  of one node as well; call its `purgeIdle(now)` from a retention sweep on every node. Since
+  V00.87.00 (SL029) it keeps keyed tags under a key drawn per instance instead of user names and
+  addresses, so the tables of two nodes cannot be merged or compared, and each node raises at
+  most one signal per detector and key per cool-down (SL027) - an alert sums the signals of all
+  nodes with their `suppressedSinceLast`. A block of `InMemoryAbuseDetectionService` lasts at
+  least its `blockLen` on the node that counted it (SL026); the other nodes do not know of it. The account and address counters
   of the login policy above are the cluster-wide limit on password guessing. For cluster-wide abuse
   limits, implement `AbuseDetectionService` over a shared store, as its Javadoc asks of
   multi-node deployments - with an atomic `admit` (decide and count in one step of the store,
