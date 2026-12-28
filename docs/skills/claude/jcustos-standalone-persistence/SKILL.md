@@ -60,7 +60,7 @@ Do this before anything else, and stop when it fails:
 
 | Slot | Default |
 |---|---|
-| `{{STORAGE_DIR}}` | `./data/jcustos-standalone` |
+| `{{STORAGE_DIR}}` | `./data/jcustos-standalone` (development only - a deployment sets an absolute `-Dapp.storage.dir`, SL096) |
 | `{{BOOTSTRAP_TOKEN_FILE}}` | none since 00.87.00 (SL081): not a slot of its own - the file is `AppStoragePaths.bootstrapTokenFile()`, that is `<app.storage.dir>/jcustos-store/bootstrap.token` (default `./data/jcustos-standalone/jcustos-store/bootstrap.token`); the CLI prints only this path, never the token |
 
 The `{{STORAGE_DIR}}` slot only seeds `AppStoragePaths.DEFAULT`. At
@@ -84,6 +84,36 @@ hardening layer `jcustos-standalone-hardening` does (SL086). Set
 `{{BOOTSTRAP_PROFILE}}` = `STRICT` here as well unless the project is a local
 try-out; `requireNoErrors` refuses a runtime with an ERROR finding in every
 mode.
+
+### Keep the store out of version control (SL096, since 00.87.00)
+
+The default `{{STORAGE_DIR}}` is relative and resolves against the working
+directory, which is the project directory under `jetty:run`, `exec:java` or
+an IDE. The store holds user names, password hashes, roles, session, token
+and audit records and, until the first administrator exists, the bootstrap
+token in plain text. **Always do this step** when rendering the skill:
+
+1. Add the storage directory and token files to the `.gitignore` of the
+   generated project, without duplicating lines that are already there:
+   ```gitignore
+   # jCustos store and bootstrap token (SL096) - never commit
+   /data/
+   *.token
+   ```
+   For a `{{STORAGE_DIR}}` outside `./data/`, ignore that directory instead
+   of `/data/`.
+2. A deployment sets `-Dapp.storage.dir` to an **absolute** directory outside
+   the project, owned by the process user.
+3. Wire Surefire with `app.storage.dir = ${project.build.directory}/test-data`
+   (see `AppStoragePaths`).
+
+`Main.installSecurity` checks the base before the bootstrap: `AppStoragePaths.requireSafeBaseDir(mode)` refuses a relative base in
+`PRODUCTION` and `STRICT` (`storage/base-dir-relative`, naming
+`app.storage.dir`) and logs it at WARN in every other mode; a base inside a
+git work tree is logged at WARN in every mode (`storage/base-dir-in-work-tree`).
+A project rendered before 00.87.00 checks `git ls-files data/`: a store that
+was committed is removed from the history, and the passwords in it are
+changed.
 
 ## Pitfalls
 
@@ -114,7 +144,7 @@ the holder is never initialised and Eclipse-Store is never touched.
 
 Symptoms when storage paths are hard-coded under the repo root:
 
-- `git status` shows `{{STORAGE_DIR}}` dirty unless gitignored.
+- `git status` shows `{{STORAGE_DIR}}` dirty unless gitignored - see "Keep the store out of version control" (SL096).
 - `mvn clean` does NOT wipe it — manual `rm -rf` required.
 - Sequential CLI test runs share state: a "create admin" test leaks
   into the next "no admin yet" assertion.

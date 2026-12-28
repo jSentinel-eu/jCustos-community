@@ -86,6 +86,20 @@
           </annotationProcessorPaths>
         </configuration>
       </plugin>
+      <!--
+        SL096 (CWE-538): the store of a test run lives below target/, never in the
+        module directory. A relative storage base is refused in PRODUCTION and STRICT
+        (AppStoragePaths.requireSafeBaseDir); until 00.87.00 the tests wrote
+        ./data/... next to the sources.
+      -->
+      <plugin>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <systemPropertyVariables>
+            <app.storage.dir>${project.build.directory}/test-data</app.storage.dir>
+          </systemPropertyVariables>
+        </configuration>
+      </plugin>
       <plugin>
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>license-maven-plugin</artifactId>

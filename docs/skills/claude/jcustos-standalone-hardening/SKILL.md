@@ -1,6 +1,6 @@
 ---
 name: jcustos-standalone-hardening
-description: Layer-3 follow-up to the `jcustos-standalone` skill — Argon2id hashing + optional HIBP + Phase-4c drift detection wired into the CLI's bootstrap chain. Drift detection in standalone is best-effort because the CLI's lifetime is usually one session; the bumper still runs on role mutations and the version store keeps state for the session. Prerequisite: a project that already ran `jcustos-standalone`. Adds 2 deps (`jCustos-crypto-bc`, `jCustos-credentials-hibp`), 4 new templates (`SubjectIdResolverImpl`, `VersionBumper`, `PasswordPreflight`, `Main` delta) + 2 META-INF/services.
+description: Layer-3 follow-up to the `jcustos-standalone` skill — Argon2id hashing + optional HIBP + Phase-4c drift detection wired into the CLI's bootstrap chain. Drift detection in standalone is best-effort because the CLI's lifetime is usually one session; the bumper still runs on role mutations and the version store keeps state for the session. Prerequisite: a project that already ran `jcustos-standalone`. Adds 1 dep (`jCustos-crypto-bc`) and, with `HIBP_ENABLED=true`, a second (`jCustos-credentials-hibp`) with the `HibpPreflight` template, 4 new templates (`SubjectIdResolverImpl`, `VersionBumper`, `PasswordPreflight`, `Main` delta) + 2 META-INF/services.
 metadata:
   jcustos-version: "00.87.00"
 ---
@@ -53,14 +53,33 @@ Do this before anything else, and stop when it fails:
    `scripts/install-skills.sh` and nothing tells whether it has drifted.
    Say so and recommend reinstalling before rendering.
 
+## Slots
+
+| Slot | Default |
+|---|---|
+| `{{HIBP_ENABLED}}` | `false` (opt-in: requires network egress to `api.pwnedpasswords.com`) |
+
+**The HIBP switch (SL088, since 00.87.00).** `{{HIBP_ENABLED}}` is rendered into
+`PasswordPreflight` as `static final boolean HIBP_ENABLED`. With `false` render neither
+`HibpPreflight.java.tmpl` nor `pom-snippet-hibp.xml.tmpl`: the preflight is the local list
+alone, compiles without `jCustos-credentials-hibp` and sends nothing to
+`api.pwnedpasswords.com`. With `true` render both; `PasswordPreflight` loads `HibpPreflight` by
+its fixed name and refuses to load (`hibp/preflight-layer-missing`) when it is missing, rather
+than dropping the check. Until 00.86.00 the switch existed only in comments: every rendering
+queried the API, and leaving out the dependency as documented broke the build. A project
+rendered with `false` from an earlier version re-renders `PasswordPreflight` and drops the
+`jCustos-credentials-hibp` dependency.
+
 ## Templates
 
 | Template | Source |
 |---|---|
-| `pom-snippet.xml.tmpl` | shared |
+| `pom-snippet.xml.tmpl` | shared (`jCustos-crypto-bc` only) |
+| `pom-snippet-hibp.xml.tmpl` | shared; merge only if `{{HIBP_ENABLED}}=true` (`jCustos-credentials-hibp`, SL088) |
 | `SubjectIdResolverImpl.java.tmpl` | shared |
 | `VersionBumper.java.tmpl` | shared |
 | `PasswordPreflight.java.tmpl` | shared |
+| `HibpPreflight.java.tmpl` | shared; render only if `{{HIBP_ENABLED}}=true` (the HIBP range query, SL088) |
 | `HardeningBootstrapExtension.java.tmpl` | NEW — `BouncyCastleHashingServices.modern()` + sessions.securityVersion(...) + preflight for the first admin (`firstAdministratorPolicy`, `BLOCK`, SL095); contributes no login throttle, so the store-backed one of the persistence layer stays in force (SB80) |
 | `services-BootstrapExtension.tmpl` | **APPEND** lines to `src/main/resources/META-INF/services/{{BASE_PACKAGE}}.security.bootstrap.BootstrapExtension` (deduplicated union with existing content); registers `HardeningBootstrapExtension` - without it layer 3 never runs (SL087) |
 | `services-JCustosVersionStore.tmpl` | `src/main/resources/META-INF/services/eu.jsentinel.jcustos.session.JCustosVersionStore` (shared) |

@@ -71,8 +71,38 @@ New for this skill:
 
 | Slot | Example | Default |
 |---|---|---|
-| `{{STORAGE_DIR}}` | `./data/jcustos`, `/var/lib/myapp/jcustos` | `./data/jcustos` |
+| `{{STORAGE_DIR}}` | `./data/jcustos`, `/var/lib/myapp/jcustos` | `./data/jcustos` (development only - a deployment sets an absolute `-Dapp.storage.dir`, SL096) |
 | `{{BOOTSTRAP_TOKEN_FILE}}` | `./data/jcustos/bootstrap.token` | `./data/jcustos/bootstrap.token` (becomes `BootstrapWiring.DEFAULT_TOKEN_FILE`; `SetupView` names this path, the token itself only stands in the file - SL081) |
+
+### Keep the store out of version control (SL096, since 00.87.00)
+
+The default `{{STORAGE_DIR}}` is relative and resolves against the working
+directory, which is the project directory under `jetty:run`, `exec:java` or
+an IDE. The store holds user names, password hashes, roles, session, token
+and audit records and, until the first administrator exists, the bootstrap
+token in plain text. **Always do this step** when rendering the skill:
+
+1. Add the storage directory and token files to the `.gitignore` of the
+   generated project, without duplicating lines that are already there:
+   ```gitignore
+   # jCustos store and bootstrap token (SL096) - never commit
+   /data/
+   *.token
+   ```
+   For a `{{STORAGE_DIR}}` outside `./data/`, ignore that directory instead
+   of `/data/`.
+2. A deployment sets `-Dapp.storage.dir` to an **absolute** directory outside
+   the project, the WAR and the web root of the servlet container, owned by the process user.
+3. Wire Surefire with `app.storage.dir = ${project.build.directory}/test-data`
+   (see `AppStoragePaths`).
+
+`JCustosStorageProvider` checks the base before it opens the store, with `requireSafeBaseDir(null)`: the mode is not known there, so it only warns. Called with a mode, `AppStoragePaths.requireSafeBaseDir(mode)` refuses a relative base in
+`PRODUCTION` and `STRICT` (`storage/base-dir-relative`, naming
+`app.storage.dir`) and logs it at WARN in every other mode; a base inside a
+git work tree is logged at WARN in every mode (`storage/base-dir-in-work-tree`).
+A project rendered before 00.87.00 checks `git ls-files data/`: a store that
+was committed is removed from the history, and the passwords in it are
+changed.
 
 ## POM patch
 
@@ -215,8 +245,9 @@ admin still exists (Eclipse-Store data survives in `{{STORAGE_DIR}}`).
 ### Storage directory must be writable
 
 Eclipse-Store creates the directory if missing but needs write
-permission. In production: a dedicated data directory outside the
-WAR, with the servlet user owning it.
+permission. In production: `-Dapp.storage.dir` set to an absolute
+directory outside the project, outside the WAR and outside the web
+root of the servlet container, with the servlet user owning it (SL096).
 
 On POSIX jCustos creates the directory with mode 0700 and restricts an
 existing, empty one to 0700. Since 00.85.00 (SB84) it refuses to start
@@ -333,6 +364,21 @@ step through the layer-1 class `SessionInventory` (see "SL107" in
 `jcustos-vaadin`): the record of a session that ends is removed, a
 `REVOKED` record stays. After the update, records that a former run left
 `ACTIVE` read as `EXPIRED` once their absolute lifetime (12 h) is over.
+
+### A login whose session cannot be recorded is undone (SL106, SL090)
+
+The session record is what puts a Vaadin session into `/admin/sessions` and
+in reach of `VaadinSessionRevocation.revoke`: a session without a record is
+neither listed nor revocable. The Eclipse-Store session store refuses a new
+record deliberately when it is full of revocations within their retention
+(`persistence/session-store-capacity-exceeded`), and it fails on an I/O
+error or a full disk. Since 00.87.00 `MyLoginView.onSessionRotated(...)`
+does not swallow such a failure: it logs the exception class at WARN (never
+the session id or the message), ends the session with `session-not-recorded`
+and `navigateToApp()` refuses the login. Until 00.86.00 the catch block was
+empty, and the login went on with a session no administrator could see or
+end. A project rendered from an earlier version replaces `recordSession` and
+`onSessionRotated` of its `MyLoginView` with the current template.
 
 ### A change that cannot be stored is not applied (SB77)
 

@@ -42,7 +42,9 @@ public final class JCustosStorageProvider {
     if (local != null) return local;
     synchronized (JCustosStorageProvider.class) {
       if (current == null) {
-        current = JCustosStorageFactory.openAt(AppStoragePaths.baseDir());
+        // SL096: the mode is not known here - a relative base or one inside a git work tree is
+        // logged at WARN; set -Dapp.storage.dir to an absolute directory outside the project
+        current = JCustosStorageFactory.openAt(AppStoragePaths.requireSafeBaseDir(null));
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
           JCustosStoragePair live = current;
           if (live != null) {

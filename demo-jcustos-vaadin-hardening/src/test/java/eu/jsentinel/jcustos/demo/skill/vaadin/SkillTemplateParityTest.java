@@ -34,7 +34,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * the layer shares with the persistence layer: the user directory, the authentication service and
  * the login view. SL084 adds the role access evaluator, which authenticates before it reads the
  * role list. SL107 adds the session inventory and the layout's sign-out; SL114 the audit view,
- * which shows the actor of a change.
+ * which shows the actor of a change. SL088 adds the password preflight and its online layer,
+ * rendered with {@code {{HIBP_ENABLED}}=true}.
  */
 @DisplayName("SB31 — skill templates render to the demo source")
 class SkillTemplateParityTest {
@@ -56,7 +57,9 @@ class SkillTemplateParityTest {
       "jcustos-vaadin-persistence/references/AdministratorAccountStoreImpl.java.tmpl, security/bootstrap/AdministratorAccountStoreImpl.java",
       "jcustos-vaadin/references/SessionInventory.java.tmpl, security/services/SessionInventory.java",
       "jcustos-vaadin/references/MainLayout.java.tmpl, views/MainLayout.java",
-      "jcustos-vaadin/references/AuditView.java.tmpl, views/admin/AuditView.java"
+      "jcustos-vaadin/references/AuditView.java.tmpl, views/admin/AuditView.java",
+      "jcustos-vaadin-hardening/references/PasswordPreflight.java.tmpl, security/services/PasswordPreflight.java",
+      "jcustos-vaadin-hardening/references/HibpPreflight.java.tmpl, security/services/HibpPreflight.java"
   })
   void templateRendersToTheDemoSource(String template, String source) throws IOException {
     String rendered = Files.readString(skillsDirectory().resolve(template))
@@ -70,7 +73,8 @@ class SkillTemplateParityTest {
         .replace("{{USER_PASSWORD}}", "user")
         .replace("{{APP_TITLE}}", "jCustos Vaadin Demo")
         .replace("{{BOOTSTRAP_PROFILE}}", "developmentDefaults")
-        .replace("{{STORAGE_DIR}}", "./data/jcustos-vaadin-persistence");
+        .replace("{{STORAGE_DIR}}", "./data/jcustos-vaadin-persistence")
+        .replace("{{HIBP_ENABLED}}", "true");
     assertEquals(rendered, Files.readString(SOURCES.resolve(source)),
         template + " and the demo's " + source + " differ - regenerate the template from the demo");
   }

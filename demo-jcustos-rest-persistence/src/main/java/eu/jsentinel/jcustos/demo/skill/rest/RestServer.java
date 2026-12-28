@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.demo.skill.rest.security.bootstrap.BootstrapBuilder;
 import eu.jsentinel.jcustos.demo.skill.rest.security.bootstrap.BootstrapWiring;
 import eu.jsentinel.jcustos.demo.skill.rest.security.services.MyAuthenticationService;
 import eu.jsentinel.jcustos.demo.skill.rest.security.services.MyAuthorizationService;
+import eu.jsentinel.jcustos.demo.skill.rest.security.storage.AppStoragePaths;
 
 import java.io.IOException;
 import java.io.PrintStream;
@@ -259,6 +260,8 @@ public final class RestServer implements HasLogger {
 
     // SL099: MODE unless another mode is asked for by name; an unknown name refuses the start
     JCustosBootstrapMode mode = bootstrapMode(System.getProperties());
+    // SL096: a relative storage base is refused in PRODUCTION and STRICT, warned about otherwise
+    AppStoragePaths.requireSafeBaseDir(mode);
     List<Router.Route> routes = routes();
 
     JCustosRuntime runtime = BootstrapBuilder.apply(

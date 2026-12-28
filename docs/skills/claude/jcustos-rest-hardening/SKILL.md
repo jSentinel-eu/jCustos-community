@@ -1,6 +1,6 @@
 ---
 name: jcustos-rest-hardening
-description: Layer-3 follow-up to `jcustos-rest` (and optionally `jcustos-rest-persistence`) — wires the V00.71 production-hardening features for REST: modern password hashing via Argon2id (`BouncyCastleHashingServices.modern()`), optional HIBP password-leak check, and Phase-4c JCustos-version drift detection via `RestJCustosVersionFilter` so revoking a role mid-session forces the affected user back to /api/auth/login on the next request (the existing token starts returning 401). Prerequisite: a project that already ran `jcustos-rest`. Use PROACTIVELY when the user mentions Argon2id REST, modern crypto REST, HIBP REST, drift detection REST, `RestJCustosVersionFilter`, "kick REST client out on role revoke", "production-ready REST jCustos", "REST V00.71 features". Adds 2 dependencies (`jCustos-crypto-bc`, `jCustos-credentials-hibp`), 4 new templates (`PasswordPreflight`, `VersionBumper`, `SubjectIdResolverImpl`, `DriftDetection` wiring), 2 replacement templates (`RestServer` swaps hashing + wires `.sessions(.securityVersion(...))` + integrates the `RestJCustosVersionFilter` ahead of every protected handler, `UsersHandler` calls `VersionBumper.bump(user)` after role mutations), 2 new META-INF/services entries.
+description: Layer-3 follow-up to `jcustos-rest` (and optionally `jcustos-rest-persistence`) — wires the V00.71 production-hardening features for REST: modern password hashing via Argon2id (`BouncyCastleHashingServices.modern()`), optional HIBP password-leak check, and Phase-4c JCustos-version drift detection via `RestJCustosVersionFilter` so revoking a role mid-session forces the affected user back to /api/auth/login on the next request (the existing token starts returning 401). Prerequisite: a project that already ran `jcustos-rest`. Use PROACTIVELY when the user mentions Argon2id REST, modern crypto REST, HIBP REST, drift detection REST, `RestJCustosVersionFilter`, "kick REST client out on role revoke", "production-ready REST jCustos", "REST V00.71 features". Adds 1 dependency (`jCustos-crypto-bc`) and, with `HIBP_ENABLED=true`, a second (`jCustos-credentials-hibp`) with the `HibpPreflight` template, 4 new templates (`PasswordPreflight`, `VersionBumper`, `SubjectIdResolverImpl`, `DriftDetection` wiring), 2 replacement templates (`RestServer` swaps hashing + wires `.sessions(.securityVersion(...))` + integrates the `RestJCustosVersionFilter` ahead of every protected handler, `UsersHandler` calls `VersionBumper.bump(user)` after role mutations), 2 new META-INF/services entries.
 metadata:
   jcustos-version: "00.87.00"
 ---
@@ -53,8 +53,19 @@ Do this before anything else, and stop when it fails:
 
 | Slot | Default |
 |---|---|
-| `{{HIBP_ENABLED}}` | `false` |
+| `{{HIBP_ENABLED}}` | `false` (opt-in: requires network egress to `api.pwnedpasswords.com`) |
 | `{{BOOTSTRAP_PROFILE}}` | `STRICT` (never `DEVELOPMENT`) |
+
+**The HIBP switch (SL088, since 00.87.00).** `{{HIBP_ENABLED}}` is rendered into
+`PasswordPreflight` as `static final boolean HIBP_ENABLED`. With `false` render neither
+`HibpPreflight.java.tmpl` nor `pom-snippet-hibp.xml.tmpl`: the preflight is the local list
+alone, compiles without `jCustos-credentials-hibp` and sends nothing to
+`api.pwnedpasswords.com`. With `true` render both; `PasswordPreflight` loads `HibpPreflight` by
+its fixed name and refuses to load (`hibp/preflight-layer-missing`) when it is missing, rather
+than dropping the check. Until 00.86.00 the switch existed only in comments: every rendering
+queried the API, and leaving out the dependency as documented broke the build. A project
+rendered with `false` from an earlier version re-renders `PasswordPreflight` and drops the
+`jCustos-credentials-hibp` dependency.
 
 Render `RestServer.java` of the persistence layer with
 `{{BOOTSTRAP_PROFILE}}` = `STRICT` (SL099, CWE-1188, since 00.87.00): an
@@ -74,10 +85,12 @@ wiring did not start in `STRICT`.
 
 | Template | Target | Source |
 |---|---|---|
-| `pom-snippet.xml.tmpl` | merge | shared with vaadin-hardening |
+| `pom-snippet.xml.tmpl` | merge | shared with vaadin-hardening (`jCustos-crypto-bc` only) |
+| `pom-snippet-hibp.xml.tmpl` | merge only if `{{HIBP_ENABLED}}=true` | shared (`jCustos-credentials-hibp`, SL088) |
 | `SubjectIdResolverImpl.java.tmpl` | `security/services/` | shared |
 | `VersionBumper.java.tmpl` | `security/services/` | shared |
 | `PasswordPreflight.java.tmpl` | `security/services/` | shared |
+| `HibpPreflight.java.tmpl` | `security/services/`, only if `{{HIBP_ENABLED}}=true` | shared (the HIBP range query, SL088) |
 | `HardeningBootstrapExtension.java.tmpl` | `security/bootstrap/` | NEW (Argon2id + securityVersion + preflight for the first admin and, through `accountPasswordPolicy`, for every account) |
 | `UsersHandler.java.tmpl` | OVERWRITE | NEW (VersionBumper.bump after every change to an existing account; `BootstrapBuilder.accountPasswordPolicy()` - length rule and preflight - on create and password change) |
 | `services-BootstrapExtension.tmpl` | **APPEND** lines to `src/main/resources/META-INF/services/{{BASE_PACKAGE}}.security.bootstrap.BootstrapExtension` (deduplicated union with existing content) | registers `HardeningBootstrapExtension` - without it layer 3 never runs (SL087) |

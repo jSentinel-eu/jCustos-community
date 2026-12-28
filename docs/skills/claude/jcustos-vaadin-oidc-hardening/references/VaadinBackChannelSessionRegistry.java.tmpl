@@ -6,12 +6,15 @@ import eu.jsentinel.jcustos.identity.oidc.InMemorySessionRegistry;
 import eu.jsentinel.jcustos.oidc.api.SessionRegistry;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
+import eu.jsentinel.jcustos.util.CapacityBound;
 import com.vaadin.flow.server.WrappedSession;
 
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Vaadin-side {@link SessionRegistry} for OIDC Back-Channel Logout. The jCustos SPI is
@@ -35,28 +38,54 @@ import java.util.concurrent.ConcurrentHashMap;
  * lives as long as the application, and {@link #terminate} returns its keys. Every method
  * accepts a live id or a reference ({@link SessionRef#of(String)} is idempotent).
  *
- * <p>Register at login with {@link #register(String, String, Optional, WrappedSession)};
- * call {@link #forget(String)} from a session-destroy listener to avoid leaking
- * references, or register the library's {@code VaadinSessionRegistryCleanup}.
+ * <p>Register in {@code OidcCallbackView.onSessionRotated(...)} with
+ * {@link #register(String, String, Optional, WrappedSession)}, after the base view has rotated the
+ * session id: the entry is then keyed by the id that survives the login (JS-SEC-146), the id the
+ * session is destroyed with. Registered from {@code onTokens(...)} it would carry the id from
+ * before the rotation, and no cleanup would find it (SL093).
+ *
+ * <p>Entries leave the registry when a back-channel logout ends the session, and when the
+ * session ends on its own: {@code BackChannelLogoutInitListener} registers the library's
+ * {@code VaadinSessionRegistryCleanup} over {@link #instance()} as a session-destroy listener,
+ * which calls {@link #unregister(String)} (SL093, CWE-401, CWE-770, since 00.87.00). Both
+ * indexes - the live sessions and the bounded {@code InMemorySessionRegistry} - are kept under
+ * one lock and share one bound ({@link CapacityBound#DEFAULT_MAX_ENTRIES} sessions): at the
+ * bound the session registered first is dropped from both, so no live session is held that the
+ * key index has already forgotten. Dropping only lets go of the reference; it ends no session
+ * and makes none valid again. Until 00.87.00 the live sessions sat in an unbounded map that no
+ * template cleaned, although this skill promised a cleanup on session destroy.
  */
 public final class VaadinBackChannelSessionRegistry implements SessionRegistry, HasLogger {
 
-  private static final Map<String, WrappedSession> SESSIONS = new ConcurrentHashMap<>();
-  private static final InMemorySessionRegistry KEYS = new InMemorySessionRegistry();
-  private static final VaadinBackChannelSessionRegistry INSTANCE = new VaadinBackChannelSessionRegistry();
+  private static final VaadinBackChannelSessionRegistry INSTANCE =
+      new VaadinBackChannelSessionRegistry(CapacityBound.DEFAULT_MAX_ENTRIES);
 
-  private VaadinBackChannelSessionRegistry() {
+  /** Guards {@link #sessions} and {@link #keys} together. */
+  private final Object lock = new Object();
+  /** Reference of the session id -> the live session ({@code null} if registered by id only), oldest first. */
+  private final LinkedHashMap<String, WrappedSession> sessions = new LinkedHashMap<>();
+  private final InMemorySessionRegistry keys;
+  private final int maxSessions;
+
+  /**
+   * @param maxSessions the bound of both indexes; the application uses
+   *                    {@link CapacityBound#DEFAULT_MAX_ENTRIES} through {@link #instance()}
+   */
+  VaadinBackChannelSessionRegistry(int maxSessions) {
+    this.maxSessions = CapacityBound.requirePositiveCapacity(maxSessions);
+    this.keys = new InMemorySessionRegistry(this.maxSessions);
   }
 
   public static VaadinBackChannelSessionRegistry instance() {
     return INSTANCE;
   }
 
-  /** Login hook: binds the live Vaadin session so a later back-channel logout can kill it. */
+  /**
+   * Login hook, called from {@code OidcCallbackView.onSessionRotated(...)}: binds the live Vaadin
+   * session under its current id so a later back-channel logout can end it.
+   */
   public static void register(String issuer, String subject, Optional<String> sid, WrappedSession session) {
-    String key = SessionRef.of(session.getId());
-    SESSIONS.put(key, session);
-    KEYS.register(issuer, subject, sid, key);
+    INSTANCE.track(issuer, subject, sid, session);
   }
 
   /** Session-destroy hook: drop the reference to a session that ended on its own. */
@@ -64,16 +93,61 @@ public final class VaadinBackChannelSessionRegistry implements SessionRegistry, 
     INSTANCE.unregister(sessionId);
   }
 
+  /** Registers the live session under the reference of its current id, within the bound. */
+  void track(String issuer, String subject, Optional<String> sid, WrappedSession session) {
+    add(issuer, subject, sid, SessionRef.of(session.getId()), session);
+  }
+
   @Override
   public void register(String issuer, String subject, Optional<String> sid, String sessionId) {
-    KEYS.register(issuer, subject, sid, SessionRef.of(sessionId));
+    add(issuer, subject, sid, SessionRef.of(sessionId), null);
+  }
+
+  private void add(String issuer, String subject, Optional<String> sid, String key,
+                   WrappedSession session) {
+    Objects.requireNonNull(issuer, "issuer");
+    Objects.requireNonNull(subject, "subject");
+    Objects.requireNonNull(sid, "sid");
+    synchronized (lock) {
+      if (!sessions.containsKey(key) && sessions.size() >= maxSessions) {
+        Iterator<String> oldest = sessions.keySet().iterator();
+        String dropped = oldest.next();
+        oldest.remove();
+        keys.unregister(dropped);
+      }
+      keys.register(issuer, subject, sid, key);
+      // re-registering by id alone keeps the live session the entry already had
+      sessions.put(key, session != null ? session : sessions.get(key));
+    }
+  }
+
+  /** Number of sessions the registry holds - live or by id - for tests and diagnostics. */
+  int trackedSessionCount() {
+    synchronized (lock) {
+      return sessions.size();
+    }
+  }
+
+  /** Number of sessions the key index holds; never more than {@link #trackedSessionCount()}. */
+  int indexedSessionCount() {
+    synchronized (lock) {
+      return keys.trackedSessionCount();
+    }
   }
 
   @Override
   public Set<String> terminate(String issuer, Optional<String> subject, Optional<String> sid) {
-    Set<String> ids = KEYS.terminate(issuer, subject, sid);
+    Set<String> ids;
+    Map<String, WrappedSession> ended = new LinkedHashMap<>();
+    synchronized (lock) {
+      ids = keys.terminate(issuer, subject, sid);
+      for (String id : ids) {
+        ended.put(id, sessions.remove(id));
+      }
+    }
+    // the teardown takes the lock of each session: never while this registry's lock is held
     for (String id : ids) {
-      WrappedSession session = SESSIONS.remove(id);
+      WrappedSession session = ended.get(id);
       try {
         // SL094: the library teardown - identity cleared, audited, closed and destroyed
         if (VaadinSessionRevocation.terminate(SessionId.of(id), null)) {
@@ -106,7 +180,9 @@ public final class VaadinBackChannelSessionRegistry implements SessionRegistry, 
   @Override
   public void unregister(String sessionId) {
     String key = SessionRef.of(sessionId);
-    SESSIONS.remove(key);
-    KEYS.unregister(key);
+    synchronized (lock) {
+      sessions.remove(key);
+      keys.unregister(key);
+    }
   }
 }

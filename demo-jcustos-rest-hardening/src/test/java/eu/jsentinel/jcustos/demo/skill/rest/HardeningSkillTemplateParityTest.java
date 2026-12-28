@@ -16,7 +16,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * Argon2id hashes ({@code alg=Argon2id}) for the first administrator and for new users. That
  * speaks for applications rendered from the {@code jcustos-rest-hardening} skill only if its
  * templates render this demo: each template, rendered with the demo's slot values
- * ({@code {{HIBP_ENABLED}}=true}), must equal the demo source byte for byte.
+ * ({@code {{HIBP_ENABLED}}=true}), must equal the demo source byte for byte. SL088 adds the
+ * online layer {@code HibpPreflight}, rendered only with the online check enabled.
  */
 @DisplayName("SB35 — the jcustos-rest-hardening templates render to the tested demo source")
 class HardeningSkillTemplateParityTest {
@@ -28,6 +29,7 @@ class HardeningSkillTemplateParityTest {
   @CsvSource({
       "HardeningBootstrapExtension.java.tmpl, security/bootstrap/HardeningBootstrapExtension.java",
       "PasswordPreflight.java.tmpl, security/services/PasswordPreflight.java",
+      "HibpPreflight.java.tmpl, security/services/HibpPreflight.java",
       "SubjectIdResolverImpl.java.tmpl, security/services/SubjectIdResolverImpl.java",
       "VersionBumper.java.tmpl, security/services/VersionBumper.java",
       "UsersHandler.java.tmpl, handlers/UsersHandler.java"

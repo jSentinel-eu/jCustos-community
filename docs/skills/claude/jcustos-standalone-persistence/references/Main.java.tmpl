@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.standalone.StandaloneLoginFlow;
 import {{BASE_PACKAGE}}.security.bootstrap.BootstrapWiring;
 import {{BASE_PACKAGE}}.security.model.Credentials;
 import {{BASE_PACKAGE}}.security.model.{{SUBJECT_TYPE}};
+import {{BASE_PACKAGE}}.security.storage.AppStoragePaths;
 import {{BASE_PACKAGE}}.services.AuditReader;
 import {{BASE_PACKAGE}}.services.DocumentService;
 import {{BASE_PACKAGE}}.services.InMemoryDocumentService;
@@ -146,6 +147,8 @@ public final class Main implements HasLogger {
    * @throws IllegalStateException when the runtime carries an ERROR finding (SL086)
    */
   static JCustosRuntime installSecurity() {
+    // SL096: a relative storage base is refused in PRODUCTION and STRICT, warned about otherwise
+    AppStoragePaths.requireSafeBaseDir(MODE);
     AuthenticationService<?, ?> authn = ServiceLoader.load(AuthenticationService.class)
         .findFirst().orElseThrow();
     AuthorizationService<?> authz = ServiceLoader.load(AuthorizationService.class)

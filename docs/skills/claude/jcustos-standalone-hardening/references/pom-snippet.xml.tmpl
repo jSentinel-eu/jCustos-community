@@ -1,16 +1,10 @@
 <!--
   jCustos hardening — V00.71 production features.
-  Add both deps when the online check is enabled (HIBP_ENABLED: {{HIBP_ENABLED}});
-  only the first one otherwise.
+  Always merged. The HIBP dependency is a file of its own,
+  pom-snippet-hibp.xml.tmpl, merged only when HIBP_ENABLED is true (SL088).
 -->
 <dependency>
     <groupId>eu.jsentinel</groupId>
     <artifactId>jCustos-crypto-bc</artifactId>
-    <version>${jcustos.version}</version>
-</dependency>
-<!-- {{HIBP_ENABLED}} == true ? include : skip -->
-<dependency>
-    <groupId>eu.jsentinel</groupId>
-    <artifactId>jCustos-credentials-hibp</artifactId>
     <version>${jcustos.version}</version>
 </dependency>

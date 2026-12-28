@@ -2145,6 +2145,41 @@ deploy.
 | `BootstrapBuilder` (all nine skill demos, three templates), `VersionBumper` (hardening) | `BootstrapBuilder` logs the applied extensions with their order on INFO (`APPLIED_EXTENSIONS_CODE` = `security/bootstrap-extensions`, new, experimental), and WARN when there is none. `VersionBumper.bump` logs ERROR `security/version-store-missing` (`MISSING_STORE_CODE`) when it finds no store. |
 | Tests | `SkillTemplateSetConformityTest` (new in `demo-jcustos-rest`): per skill, table and `references` agree, no template carries the jSentinel name, and every shipped `...BootstrapExtension.java.tmpl` is registered in its `services-BootstrapExtension.tmpl`. `HardeningRegistrationTest` (new in the three hardening demos): a missing store and a missing resolver are refused with nothing bound, both are bound when present, and the demo registers store, resolver and extension. The parity tests render the changed templates. |
 
+### The online breach check of the hardening skills is a switch (SL088)
+
+| Area | Change |
+|---|---|
+| `PasswordPreflight.java.tmpl` (`jcustos-rest-hardening`, `jcustos-vaadin-hardening`, `jcustos-standalone-hardening`), CWE-684, CWE-201, behaviour change | The slot `HIBP_ENABLED` now decides whether the online check exists: `HIBP_ENABLED = false` renders a preflight with the local blocklist only, which neither references nor loads `jCustos-credentials-hibp`. Until 00.86.00 the slot only appeared in a comment, the REST template even carried the literal `true`, and every rendering sent password prefixes to the HIBP range API. With `true` the template loads the new `HibpPreflight` by name and refuses the class initialisation with `hibp/preflight-layer-missing` when it is missing, rather than fall back silently to the local check. |
+| `HibpPreflight.java.tmpl` (new, three hardening skills), `pom-snippet-hibp.xml.tmpl` (new) | The only class that refers to `HaveIBeenPwnedCompromisedPasswordChecker`; rendered, with the dependency snippet `pom-snippet-hibp.xml.tmpl`, only when `HIBP_ENABLED = true`. `pom-snippet.xml.tmpl` names `jCustos-crypto-bc` alone. |
+| Skills, demos | The three SKILL.md files describe the switch, its templates and the migration. The three hardening demos are rendered with `true` and carry `HibpPreflight`. |
+| Tests | `HibpSwitchSkillTemplateTest` (new in `demo-jcustos-rest-hardening`): rendered with `false`, the preflight compiles and runs on a class path without `jCustos-credentials-hibp` and sends no query to a loopback range API; rendered with `true` without `HibpPreflight`, the class initialisation fails with `hibp/preflight-layer-missing`; with both classes one query reaches the loopback API and a listed password is refused. The parity tests of the three hardening demos cover both templates. |
+
+### The back-channel session registry of the Vaadin OIDC hardening skill is cleaned up and bounded (SL093)
+
+| Area | Change |
+|---|---|
+| `VaadinBackChannelSessionRegistry.java.tmpl`, CWE-401, CWE-770 | The registry is bounded by `CapacityBound.DEFAULT_MAX_ENTRIES` and evicts the oldest registration from both of its indexes under one lock. Until 00.86.00 its map of wrapped sessions grew with every login and only the index was ever cleaned. |
+| `BackChannelLogoutInitListener.java.tmpl` | Registers a `VaadinSessionRegistryCleanup` over the registry as session-destroy listener, so a destroyed session leaves both indexes. |
+| `jcustos-vaadin-oidc-hardening/SKILL.md` | The callback registers the session in `onSessionRotated(...)`, after the session id rotation; registering in `onTokens(...)` recorded the pre-rotation id. |
+| Tests | `BackChannelRegistrySkillTemplateTest` (new in `jCustos-identity-oidc-vaadin`): a destroyed session leaves both indexes, the bound keeps the newest entries and the evicted one is no longer terminated, and the listener, registry and SKILL.md carry the wiring. |
+
+### The persistence skills keep the store out of the project (SL096, decision SL096-D1)
+
+| Area | Change |
+|---|---|
+| `AppStoragePaths.java.tmpl` (three persistence skills) and the REST and standalone persistence and hardening demos, CWE-538, CWE-1188, behaviour change | New `requireSafeBaseDir(JCustosBootstrapMode)`: a relative storage base - the built-in default `./data/...` - is refused in `PRODUCTION` and `STRICT` with `storage/base-dir-relative`, naming `-Dapp.storage.dir`, and logged at WARN in every other mode; a base inside a git work tree is logged at WARN in every mode (`storage/base-dir-in-work-tree`) (decision SL096-D1, option a). `RestServer.start` and `Main.installSecurity` call it before the bootstrap. Until 00.86.00 the store, with password hashes, session and audit records and the bootstrap token, lay below the working directory and nothing kept it out of a commit. |
+| `JCustosStorageProvider.java.tmpl` (`jcustos-vaadin-persistence`) | Calls `requireSafeBaseDir(null)`: the mode is not known when the store opens, so the Vaadin skill only warns. |
+| Skills | The three persistence SKILL.md files gain the step "Keep the store out of version control": `.gitignore` lines for the store and `*.token`, an absolute `-Dapp.storage.dir` outside the project (and, for Vaadin, the WAR and the web root), and a check for a store committed before 00.87.00. |
+| Demo builds | The four REST and standalone persistence and hardening demos set `app.storage.dir` to `${project.build.directory}/test-data` in Surefire; their tests no longer write `./data/...` into the module directory. |
+| Tests | `StorageBaseLocationTest` (new in `demo-jcustos-rest-persistence`): a relative base and the built-in default are refused in `PRODUCTION` and `STRICT`, `DEVELOPMENT` warns, a base below a `.git` directory warns, an absolute base outside a work tree starts quietly, and the three skills carry the step and the calls. |
+
+### The Vaadin skills say why a login without a session record is undone (SL090)
+
+| Area | Change |
+|---|---|
+| `jcustos-vaadin-persistence/SKILL.md`, `jcustos-vaadin-hardening/SKILL.md`, CWE-390, CWE-778 | The undo of a login whose session record cannot be written came with SL106 (commit `01778582`). New: both skills explain that a session without a record is neither listed nor revocable and that copies take over `recordSession` and `onSessionRotated`. |
+| Tests | `SessionRecordFailureSiblingsTest` (new in `demo-jcustos-vaadin-persistence`): the five Vaadin demo login views and both templates log the exception class, never the message, and end the unrecorded session; the persistence skill carries the explanation. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -2318,6 +2353,7 @@ maintainer's confirmation:
 | SL085-D1 (`6817a607`) | How is the user store of the Vaadin hardening demo restricted to its owner? | (b) Hardened in place with `StorageTreeHardening`, no move to `JCustosStoragePair` and no data migration (recommended, proposed) |
 | SL037-D1 (`89609e57`) | In which form does `forceAllToStatus` refuse an override outside its window? | (a) An `IllegalStateException` before any account is changed (recommended, proposed) |
 | SL065-D1 (`a3d05f2e`) | Is the name of the development switch for seed accounts unified across the demo families? | (b) No, both names stay; the refusal outside `DEVELOPMENT` is enforced and tested in every family (recommended, proposed) |
+| SL096-D1 (`4e99b4f9`) | How strictly does `AppStoragePaths` check where the store lives? | (a) A relative base is refused in `PRODUCTION` and `STRICT` and warned about otherwise; a base inside a git work tree is warned about in every mode (recommended, proposed) |
 
 ## Upgrading
 
@@ -3885,3 +3921,19 @@ deploying, check:
   storage directory that is a symbolic link or belongs to another user is refused at the start
   with `persistence/storage-permissions`; point `USERS_STORAGE_DIR` at the real directory.
   Existing files are restricted to `0700`/`0600` on the next start.
+- **The online breach check of the hardening skills follows `HIBP_ENABLED` (SL088), behaviour
+  change.** A project rendered with `HIBP_ENABLED = false` re-renders `PasswordPreflight` and
+  removes `jCustos-credentials-hibp`; it then sends no password prefix anywhere. A project
+  rendered with `true` adds `HibpPreflight.java.tmpl` and merges `pom-snippet-hibp.xml.tmpl`,
+  or the preflight refuses to load with `hibp/preflight-layer-missing`.
+- **The back-channel registry of the Vaadin OIDC hardening skill (SL093).** Copies take over
+  `VaadinBackChannelSessionRegistry` and `BackChannelLogoutInitListener` and move the
+  `register(...)` call of the callback view from `onTokens(...)` to `onSessionRotated(...)`.
+- **A relative storage base is refused in `PRODUCTION` and `STRICT` (SL096), behaviour change.**
+  A REST or standalone application generated from the persistence skills that starts in one of
+  these modes without `-Dapp.storage.dir` (or with a relative one) refuses to start with
+  `storage/base-dir-relative`. Set `-Dapp.storage.dir` to an absolute directory outside the
+  project, move the existing store there while the application is stopped, and add the store and
+  `*.token` to `.gitignore`. Run `git ls-files data/` in the project: a store that was committed
+  is removed from the history, and the passwords of its accounts are changed. Build setups that
+  start the application in tests set `app.storage.dir` to `${project.build.directory}/test-data`.

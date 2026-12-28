@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.standalone.StandaloneLoginFlow;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.bootstrap.BootstrapWiring;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.model.Credentials;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.model.User;
+import eu.jsentinel.jcustos.demo.skill.standalone.security.storage.AppStoragePaths;
 import eu.jsentinel.jcustos.demo.skill.standalone.services.AuditReader;
 import eu.jsentinel.jcustos.demo.skill.standalone.services.DocumentService;
 import eu.jsentinel.jcustos.demo.skill.standalone.services.InMemoryDocumentService;
@@ -146,6 +147,8 @@ public final class Main implements HasLogger {
    * @throws IllegalStateException when the runtime carries an ERROR finding (SL086)
    */
   static JCustosRuntime installSecurity() {
+    // SL096: a relative storage base is refused in PRODUCTION and STRICT, warned about otherwise
+    AppStoragePaths.requireSafeBaseDir(MODE);
     AuthenticationService<?, ?> authn = ServiceLoader.load(AuthenticationService.class)
         .findFirst().orElseThrow();
     AuthorizationService<?> authz = ServiceLoader.load(AuthorizationService.class)

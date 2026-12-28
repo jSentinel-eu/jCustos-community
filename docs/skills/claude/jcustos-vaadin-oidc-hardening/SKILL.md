@@ -110,7 +110,21 @@ elsewhere; the RP must terminate that user's sessions. Three pieces:
    closed and the HTTP session invalidated. A session the `SessionLifetimeListener` does not
    track is invalidated directly, and a failure is logged with its exception class - no silent
    `catch (RuntimeException ignored)` any more. The receiver adds `SessionInvalidated` with the
-   reason `BackChannelLogout` for every ended session. Cleaned on session destroy.
+   reason `BackChannelLogout` for every ended session.
+
+   **Cleanup and bound (SL093, CWE-401, CWE-770, since 00.87.00).** A session that ends on its
+   own leaves the registry: `BackChannelLogoutInitListener` registers the library's
+   `VaadinSessionRegistryCleanup` over `VaadinBackChannelSessionRegistry.instance()` as a
+   session-destroy listener. The registration happens in `OidcCallbackView.onSessionRotated(...)`
+   (see "Session registration" below), so the entry carries the id that survives the login and is
+   the id the session is destroyed with; registered from `onTokens(...)` it would carry the id from
+   before the rotation (JS-SEC-146), and the cleanup would never find it. The live sessions and the
+   key index share one lock and one bound (`CapacityBound.DEFAULT_MAX_ENTRIES`): at the bound the
+   oldest entry leaves both, so the registry never holds a session the key index has forgotten.
+   Until 00.87.00 this skill promised a cleanup on session destroy that no template wired, and the
+   live sessions sat in an unbounded map for the lifetime of the JVM. **Migration:** a project
+   rendered before 00.87.00 re-renders both templates and moves its `register(...)` call from
+   `onTokens(...)` to `onSessionRotated(...)`.
 
    **Migration from an earlier rendering (00.87.00, SL094):** a project that rendered this
    template before 00.87.00 replaces the body of `terminate(...)` with the one in
@@ -216,8 +230,23 @@ version-store edit):**
   back-channel handler needs `OidcClients` to also expose a **logout-token JwtValidator**
   (same JWKS, `iss`, `aud = CLIENT_ID`, `exp` not required) + the shared
   `InMemoryJtiStore` — add two getters.
-- **Session registration** → in `OidcCallbackView`, after `setCurrentSubject(...)`, add:
-  `VaadinBackChannelSessionRegistry.register(OidcClients.ISSUER, idToken.subject().orElse(""), idToken.jwt().claim("sid", String.class), VaadinSession.getCurrent().getSession());`
+- **Session registration** → in `OidcCallbackView`, keep the validated token after
+  `setCurrentSubject(...)` in `onTokens(...)` (a field `private ValidatedIdToken loggedIn;`,
+  `loggedIn = idToken.getOrThrow();`) and register it once the base view has rotated the session
+  id (SL093):
+  ```java
+  @Override
+  protected void onSessionRotated(String previousSessionId, String currentSessionId) {
+    if (loggedIn != null) {
+      VaadinBackChannelSessionRegistry.register(OidcClients.ISSUER,
+          loggedIn.subject().orElse(""), loggedIn.jwt().claim("sid", String.class),
+          VaadinSession.getCurrent().getSession());
+      loggedIn = null;
+    }
+  }
+  ```
+  Do not register in `onTokens(...)`: it runs before the rotation, and the entry would be keyed
+  by an id the session no longer carries.
 
 Substitution tokens reuse `jcustos-vaadin-oidc`'s set plus: `{{BACKCHANNEL_PATH}}`
 (`/backchannel-logout`), `{{RESOURCE_ORIGIN}}`. Render only the templates for the chosen
@@ -232,6 +261,9 @@ features.
 - **Back-Channel Logout**: a valid `logout_token` POST → `200` and the user's open Vaadin
   session is invalidated on its next request; a forged / `nonce`-bearing / replayed token
   → `400`, no session touched.
+- **Back-Channel Logout cleanup (SL093)**: after a sign-out or a session timeout the session
+  is no longer in `VaadinBackChannelSessionRegistry` (session-destroy removes the entry);
+  `BackChannelLogoutInitListener` contains `addSessionDestroyListener(new VaadinSessionRegistryCleanup(...))`.
 - **DPoP**: the resource server accepts `Authorization: DPoP <token>` + a valid `DPoP`
   proof header; a missing/invalid proof is rejected.
 - **Login CSRF (always, since 00.87.00, SL220)**: the login response sets

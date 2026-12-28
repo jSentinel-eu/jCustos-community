@@ -1,6 +1,6 @@
 ---
 name: jcustos-vaadin-hardening
-description: Layer-3 follow-up to `jcustos-vaadin` (and optionally `jcustos-vaadin-persistence`) — wires the V00.71 production-hardening features: modern password hashing via Argon2id (`BouncyCastleHashingServices.modern()` from `jCustos-crypto-bc`), optional HIBP password-leak check (`HaveIBeenPwnedCompromisedPasswordChecker` from `jCustos-credentials-hibp`), and Phase-4c JCustos-version drift detection (`JCustosVersionStore` + `JCustosVersionEnforcerListener`) so revoking a role mid-session forces the affected user back to the login view on the next navigation. Prerequisite: a project that already ran `jcustos-vaadin`. Use PROACTIVELY when the user mentions Argon2id, modern crypto, bcrypt, scrypt, BouncyCastle hashing, password upgrade, compromised password, HIBP, k-anonymity, "production crypto", "swap PBKDF2 for Argon2id", drift detection, `JCustosVersion`, session invalidation on role change, "revoke session immediately", `JCustosVersionEnforcer`, `JCustosVersionEnforcerListener`, "kick user out on role revoke", "stale subject", compliance hardening, "production-ready jCustos", "V00.71 features". File-level signals: an existing `JCustosBootstrapInitListener.java` with `.credentials(c -> c.hashing(PasswordHashingServices.defaults()))` (PBKDF2 default that this skill replaces); an `AdminRolesView` that mutates roles but doesn't bump version (this skill adds the call); absence of `META-INF/services/eu.jsentinel.jcustos.session.JCustosVersionStore`. Adds 2 dependencies (`jCustos-crypto-bc`, `jCustos-credentials-hibp`), 5 new templates (`PasswordPreflight`, `PreflightPasswordPolicy`, `VersionBumper`, `HardeningBootstrapExtension`, `SubjectIdResolverImpl`), 1 replacement template (`AdminRolesView` calls `VersionBumper.bump(user)` after every role mutation). The bootstrap chain is extended via the layer-1 `BootstrapExtension` SPI — no overwrite of `JCustosBootstrapInitListener.java`. Order with `jcustos-vaadin-persistence` is irrelevant, 3 new META-INF/services entries (`JCustosVersionStore`, `SubjectIdResolver`, `PasswordPolicy`). Does NOT cover token-based first-admin bootstrap or storage persistence — those are the layer-2 `jcustos-vaadin-persistence` skill; does NOT cover API keys / refresh tokens / rate limiting (shipped as the V00.70 account-lifecycle / token / rate-limit services) or OAuth2 / OIDC federation (the released V00.76–V00.79 identity stack: `jCustos-jwt` / `-oauth2` / `-identity-oidc`, vendor profiles, DPoP, mTLS) — both out of this hashing + drift hardening skill's scope.
+description: Layer-3 follow-up to `jcustos-vaadin` (and optionally `jcustos-vaadin-persistence`) — wires the V00.71 production-hardening features: modern password hashing via Argon2id (`BouncyCastleHashingServices.modern()` from `jCustos-crypto-bc`), optional HIBP password-leak check (`HaveIBeenPwnedCompromisedPasswordChecker` from `jCustos-credentials-hibp`), and Phase-4c JCustos-version drift detection (`JCustosVersionStore` + `JCustosVersionEnforcerListener`) so revoking a role mid-session forces the affected user back to the login view on the next navigation. Prerequisite: a project that already ran `jcustos-vaadin`. Use PROACTIVELY when the user mentions Argon2id, modern crypto, bcrypt, scrypt, BouncyCastle hashing, password upgrade, compromised password, HIBP, k-anonymity, "production crypto", "swap PBKDF2 for Argon2id", drift detection, `JCustosVersion`, session invalidation on role change, "revoke session immediately", `JCustosVersionEnforcer`, `JCustosVersionEnforcerListener`, "kick user out on role revoke", "stale subject", compliance hardening, "production-ready jCustos", "V00.71 features". File-level signals: an existing `JCustosBootstrapInitListener.java` with `.credentials(c -> c.hashing(PasswordHashingServices.defaults()))` (PBKDF2 default that this skill replaces); an `AdminRolesView` that mutates roles but doesn't bump version (this skill adds the call); absence of `META-INF/services/eu.jsentinel.jcustos.session.JCustosVersionStore`. Adds 1 dependency (`jCustos-crypto-bc`) and, with `HIBP_ENABLED=true`, a second (`jCustos-credentials-hibp`) with the `HibpPreflight` template, 5 new templates (`PasswordPreflight`, `PreflightPasswordPolicy`, `VersionBumper`, `HardeningBootstrapExtension`, `SubjectIdResolverImpl`), 1 replacement template (`AdminRolesView` calls `VersionBumper.bump(user)` after every role mutation). The bootstrap chain is extended via the layer-1 `BootstrapExtension` SPI — no overwrite of `JCustosBootstrapInitListener.java`. Order with `jcustos-vaadin-persistence` is irrelevant, 3 new META-INF/services entries (`JCustosVersionStore`, `SubjectIdResolver`, `PasswordPolicy`). Does NOT cover token-based first-admin bootstrap or storage persistence — those are the layer-2 `jcustos-vaadin-persistence` skill; does NOT cover API keys / refresh tokens / rate limiting (shipped as the V00.70 account-lifecycle / token / rate-limit services) or OAuth2 / OIDC federation (the released V00.76–V00.79 identity stack: `jCustos-jwt` / `-oauth2` / `-identity-oidc`, vendor profiles, DPoP, mTLS) — both out of this hashing + drift hardening skill's scope.
 metadata:
   jcustos-version: "00.87.00"
 ---
@@ -33,7 +33,11 @@ defaults" to "V00.71 production hardening" in three concerns:
    ends the affected user's sessions and the authorisation service reads
    the roles from the directory on every check (SB31); the version check
    of this layer also reaches sessions the inventory does not list and
-   changes that bump the version outside the role administration.
+   changes that bump the version outside the role administration. A
+   session the inventory does not list is still not revocable from
+   `/admin/sessions`: the login view of layer 2 undoes a login whose
+   session record cannot be written (`session-not-recorded`, SL106, SL090)
+   rather than let it run unlisted.
 4. **PRODUCTION profile** — render the layer-1
    `JCustosBootstrapInitListener` with `{{BOOTSTRAP_PROFILE}}` =
    `productionDefaults` (JS-SEC-137). Together with the layer-1
@@ -125,6 +129,17 @@ Do this before anything else, and stop when it fails:
 `{{BASE_PACKAGE}}`, `{{SUBJECT_TYPE}}`, `{{SUBJECT_PREFIX}}` are
 inherited from the previous skill output.
 
+**The HIBP switch (SL088, since 00.87.00).** `{{HIBP_ENABLED}}` is rendered into
+`PasswordPreflight` as `static final boolean HIBP_ENABLED`. With `false` render neither
+`HibpPreflight.java.tmpl` nor `pom-snippet-hibp.xml.tmpl`: the preflight is the local list
+alone, compiles without `jCustos-credentials-hibp` and sends nothing to
+`api.pwnedpasswords.com`. With `true` render both; `PasswordPreflight` loads `HibpPreflight` by
+its fixed name and refuses to load (`hibp/preflight-layer-missing`) when it is missing, rather
+than dropping the check. Until 00.86.00 the switch existed only in comments: every rendering
+queried the API, and leaving out the dependency as documented broke the build. A project
+rendered with `false` from an earlier version re-renders `PasswordPreflight` and drops the
+`jCustos-credentials-hibp` dependency.
+
 ## What changes from `jcustos-vaadin`
 
 | File | Change |
@@ -133,7 +148,7 @@ inherited from the previous skill output.
 | `security/bootstrap/HardeningBootstrapExtension.java` (NEW) | implements `BootstrapExtension` SPI from layer 1; `contributeCredentials(c)` calls `c.hashing(BouncyCastleHashingServices.modern())`; `contributeSessions(s)` wires `securityVersion` - the SPI-registered store wrapped in an `ObservableJCustosVersionStore` (R8) - and `subjectIdResolver` via `JCustosServiceResolver.find...`. Picked up by `BootstrapBuilder.apply(...)` at runtime — **no overwrite of the layer-1 listener.** The layer-1 listener's `VaadinJCustosStarter.serviceInit(...)` then installs `JCustosVersionEnforcerListener` and `VaadinJCustosVersionChangeBridge` |
 | `security/services/SubjectIdResolverImpl.java` | **NEW** — implements `SubjectIdResolver<{{SUBJECT_TYPE}}>`; returns `SubjectId.of(user.id().toString())` |
 | `security/services/VersionBumper.java` | **NEW** — `VersionBumper.bump(user)` increments the per-subject version on role change, through the registered (observable) store |
-| `security/services/PasswordPreflight.java` | **NEW** — local blocklist + (optional) HIBP check; applied to every new account through the directory's account policy (`PreflightPasswordPolicy.forAccounts`, `screenAccount`) and, through `PreflightPasswordPolicy`, to the first-administrator setup. local list and HIBP combined by `CompositeCompromisedPasswordChecker`, local first. `-Djcustos.demo.hibpEndpoint=<url>` points the range query at a mirror (HTTPS, or HTTP on loopback with `-Djcustos.dev=true`) |
+| `security/services/PasswordPreflight.java` | **NEW** — local blocklist + (optional, `HIBP_ENABLED`, the range query in `HibpPreflight.java`) HIBP check; applied to every new account through the directory's account policy (`PreflightPasswordPolicy.forAccounts`, `screenAccount`) and, through `PreflightPasswordPolicy`, to the first-administrator setup. local list and HIBP combined by `CompositeCompromisedPasswordChecker`, local first. `-Djcustos.demo.hibpEndpoint=<url>` points the range query at a mirror (HTTPS, or HTTP on loopback with `-Djcustos.dev=true`) |
 | `security/services/PreflightPasswordPolicy.java` | **NEW** — `PasswordPolicy` for the first-administrator setup: minimum length + `PasswordPreflight`; `forAccounts(base)` is the account policy of the user directory (SL066) |
 | `META-INF/services/eu.jsentinel.jcustos.bootstrap.PasswordPolicy` | **NEW** — points at `PreflightPasswordPolicy` |
 | `views/admin/AdminRolesView.java` | `assignRole / revokeRole / deleteUser` now call `VersionBumper.bump(user)` after the mutation; like the layer-1 view, every change passes the signed-in administrator as `actorId` and is refused without one (SL114) |
@@ -142,13 +157,15 @@ inherited from the previous skill output.
 
 ## POM patch
 
+`pom-snippet.xml.tmpl` always, `pom-snippet-hibp.xml.tmpl` only if `{{HIBP_ENABLED}} = true`:
+
 ```xml
 <dependency>
     <groupId>eu.jsentinel</groupId>
     <artifactId>jCustos-crypto-bc</artifactId>
     <version>${jcustos.version}</version>
 </dependency>
-<!-- only if {{HIBP_ENABLED}} = true -->
+<!-- pom-snippet-hibp.xml.tmpl, only if {{HIBP_ENABLED}} = true -->
 <dependency>
     <groupId>eu.jsentinel</groupId>
     <artifactId>jCustos-credentials-hibp</artifactId>
@@ -160,10 +177,12 @@ inherited from the previous skill output.
 
 | Template | Target |
 |---|---|
-| `pom-snippet.xml.tmpl` | merge into `pom.xml` (skip the HIBP block if `{{HIBP_ENABLED}}=false`) |
+| `pom-snippet.xml.tmpl` | merge into `pom.xml` (`jCustos-crypto-bc`) |
+| `pom-snippet-hibp.xml.tmpl` | merge into `pom.xml` only if `{{HIBP_ENABLED}}=true` (`jCustos-credentials-hibp`, SL088) |
 | `SubjectIdResolverImpl.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/services/SubjectIdResolverImpl.java` |
 | `VersionBumper.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/services/VersionBumper.java` |
 | `PasswordPreflight.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/services/PasswordPreflight.java` |
+| `HibpPreflight.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/services/HibpPreflight.java`, only if `{{HIBP_ENABLED}}=true` (SL088) |
 | `PreflightPasswordPolicy.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/services/PreflightPasswordPolicy.java` |
 | `services-PasswordPolicy.tmpl` | `src/main/resources/META-INF/services/eu.jsentinel.jcustos.bootstrap.PasswordPolicy` |
 | `HardeningBootstrapExtension.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/HardeningBootstrapExtension.java` |

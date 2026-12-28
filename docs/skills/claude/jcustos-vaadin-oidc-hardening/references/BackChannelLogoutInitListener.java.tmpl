@@ -2,6 +2,7 @@ package {{BASE_PACKAGE}}.security.oidc;
 
 import eu.jsentinel.jcustos.identity.oidc.BackChannelLogoutReceiver;
 import eu.jsentinel.jcustos.identity.oidc.DefaultLogoutTokenValidator;
+import eu.jsentinel.jcustos.identity.oidc.vaadin.VaadinSessionRegistryCleanup;
 import com.vaadin.flow.server.ServiceInitEvent;
 import com.vaadin.flow.server.VaadinServiceInitListener;
 
@@ -14,6 +15,12 @@ import com.vaadin.flow.server.VaadinServiceInitListener;
  * <p>The validator checks issuer, audience, {@code exp}/{@code iat} and the replay window
  * itself (JS-SEC-087): pass the expected issuer and client id. The constructors without
  * them are deprecated and reject every token.
+ *
+ * <p>It also registers the library's {@link VaadinSessionRegistryCleanup} over the same registry
+ * as a session-destroy listener (SL093, CWE-401, CWE-770, since 00.87.00): a session that ends on
+ * its own - sign-out, timeout, invalidation - leaves both indexes of the registry. Until 00.87.00
+ * nothing removed it, and every login left a live session object in the registry for the
+ * lifetime of the JVM.
  *
  * <p>Register this via {@code META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener}.
  */
@@ -29,5 +36,8 @@ public final class BackChannelLogoutInitListener implements VaadinServiceInitLis
     BackChannelLogoutReceiver receiver = new BackChannelLogoutReceiver(
         validator, VaadinBackChannelSessionRegistry.instance());
     event.addRequestHandler(new BackChannelLogoutHandler(receiver));
+    // SL093: a session that ends on its own leaves the registry
+    event.getSource().addSessionDestroyListener(
+        new VaadinSessionRegistryCleanup(VaadinBackChannelSessionRegistry.instance()));
   }
 }
