@@ -25,10 +25,14 @@ package eu.jsentinel.jcustos.credential.token;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -144,5 +148,40 @@ class TokenDigestRecordTest {
     assertTrue(text.contains("<redacted>"));
     // no raw bytes leaked
     assertFalse(text.contains("[1, 2, 3"));
+  }
+
+  @Test
+  @DisplayName("SC050: the record accessor verifierDigest() returns a fresh array")
+  void accessorReturnsFreshArray() {
+    TokenDigestService service = new TokenDigestService();
+    TokenDigestRecord r = service.digest(service.generate());
+    assertNotSame(r.verifierDigest(), r.verifierDigest(),
+        "the generated accessor must not hand out the internal array");
+    assertArrayEquals(r.copyVerifierDigest(), r.verifierDigest());
+  }
+
+  @Test
+  @DisplayName("SC050: zeroing the accessor result keeps the record verifiable")
+  void zeroingAccessorResultKeepsRecordVerifiable() {
+    TokenDigestService service = new TokenDigestService();
+    SelectorVerifierToken token = service.generate();
+    TokenDigestRecord r = service.digest(token);
+    Arrays.fill(r.verifierDigest(), (byte) 0);
+    assertSame(TokenVerificationResult.Verified.INSTANCE, service.verifyVerifier(token, r));
+  }
+
+  @Test
+  @DisplayName("SC050: writing a chosen digest into the accessor result does not change the record")
+  void writingIntoAccessorResultDoesNotChangeRecord() {
+    TokenDigestService service = new TokenDigestService();
+    SelectorVerifierToken token = service.generate();
+    SelectorVerifierToken other = service.generate();
+    TokenDigestRecord r = service.digest(token);
+    byte[] forged = service.digest(other).copyVerifierDigest();
+    byte[] exposed = r.verifierDigest();
+    System.arraycopy(forged, 0, exposed, 0, Math.min(forged.length, exposed.length));
+    SelectorVerifierToken mixed = new SelectorVerifierToken(token.selector(), other.verifier());
+    assertSame(TokenVerificationResult.NotMatched.INSTANCE, service.verifyVerifier(mixed, r));
+    assertSame(TokenVerificationResult.Verified.INSTANCE, service.verifyVerifier(token, r));
   }
 }

@@ -106,6 +106,26 @@ class WebAuthnConfigurationTest {
   }
 
   @Test
+  @DisplayName("SC052: configuredOrigin names the canonical configured origin, or fails")
+  void configuredOrigin() {
+    WebAuthnConfiguration configuration = WebAuthnConfiguration.builder("example.com", "Example")
+        .origin("https://example.com")
+        .origin("https://office.example.com:8443")
+        .build();
+    assertEquals("https://example.com",
+        configuration.configuredOrigin("https://Example.com:443/").getOrThrow());
+    assertEquals("https://example.com",
+        configuration.configuredOrigin("https://example.com").getOrThrow());
+    assertEquals("https://office.example.com:8443",
+        configuration.configuredOrigin("https://OFFICE.example.com:8443/").getOrThrow());
+    for (String other : Set.of("https://example.com:8443", "https://login.example.com",
+        "https://example.com/login", "ftp://example.com", "example.com", "")) {
+      assertFalse(configuration.configuredOrigin(other).isSuccess(), other);
+    }
+    assertFalse(configuration.configuredOrigin(null).isSuccess());
+  }
+
+  @Test
   @DisplayName("plain HTTP only to localhost and only in development mode (EndpointSecurity)")
   void localhost() {
     assertThrows(IllegalArgumentException.class, () -> WebAuthnConfiguration.builder("localhost", "dev")

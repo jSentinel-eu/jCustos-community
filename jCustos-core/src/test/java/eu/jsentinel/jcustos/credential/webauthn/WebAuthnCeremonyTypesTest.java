@@ -142,12 +142,14 @@ class WebAuthnCeremonyTypesTest {
   }
 
   @Test
-  @DisplayName("the binding digest is a domain-separated SHA-256 of the binding key only")
+  @DisplayName("the binding digest is a domain-separated SHA-256 of the binding key, the scope and the origin")
   void bindingDigest() throws Exception {
     byte[] digest = BINDING.digest();
     assertEquals(32, digest.length);
-    assertArrayEquals(digest, CeremonyBinding.of(BINDING.bindingKey(), "https://other.example")
-        .digest(), "the origin is not part of the binding");
+    assertFalse(java.util.Arrays.equals(digest,
+        CeremonyBinding.of(BINDING.bindingKey(), "https://other.example").digest()),
+        "SC052: the origin is part of the binding");
+    assertArrayEquals(digest, BINDING.withOrigin(BINDING.origin()).digest());
     assertFalse(java.util.Arrays.equals(digest,
         CeremonyBinding.of("session-secret-1235", BINDING.origin()).digest()));
     byte[] plain = MessageDigest.getInstance("SHA-256")
@@ -166,7 +168,7 @@ class WebAuthnCeremonyTypesTest {
     assertFalse(java.util.Arrays.equals(scoped.digest(), BINDING.withScope("ui-2|login-7")
         .digest()), "another scope of the same session is another binding");
     assertArrayEquals(BINDING.digest(), BINDING.withScope("").digest(),
-        "no scope keeps the digest of the key alone");
+        "an empty scope is no scope");
     assertFalse(java.util.Arrays.equals(
             CeremonyBinding.of("ab", BINDING.origin()).withScope("c").digest(),
             CeremonyBinding.of("a", BINDING.origin()).withScope("bc").digest()),
@@ -177,6 +179,29 @@ class WebAuthnCeremonyTypesTest {
     assertFalse(scoped.toString().contains("login-7"), scoped.toString());
     assertThrows(IllegalArgumentException.class, () -> BINDING.withScope(
         "s".repeat(CeremonyBinding.MAX_SCOPE_LENGTH + 1)));
+  }
+
+  @Test
+  @DisplayName("SC052: the origin narrows the digest, and no split into key, scope and origin collides")
+  void bindingOrigin() {
+    CeremonyBinding portal = CeremonyBinding.of("tx-1", "https://portal.example.com")
+        .withScope("passwordless");
+    CeremonyBinding admin = portal.withOrigin("https://admin.example.com");
+    assertFalse(java.util.Arrays.equals(portal.digest(), admin.digest()),
+        "the same key and scope from another origin is another binding");
+    assertEquals(portal.sessionRef(), admin.sessionRef(), "the origin is not part of the session reference");
+    assertEquals("passwordless", admin.scope());
+    assertEquals(portal.clientAddress(), admin.clientAddress());
+    assertFalse(java.util.Arrays.equals(
+            new CeremonyBinding("k", "https://a.example", java.util.Optional.empty(), "s").digest(),
+            new CeremonyBinding("k", "s" + "https://a.example", java.util.Optional.empty(), "").digest()),
+        "scope and origin cannot be shifted into each other");
+    assertFalse(java.util.Arrays.equals(
+            new CeremonyBinding("k" + "x", "https://a.example", java.util.Optional.empty(), "").digest(),
+            new CeremonyBinding("k", "https://a.example", java.util.Optional.empty(), "x").digest()),
+        "key and scope cannot be shifted into each other");
+    assertThrows(IllegalArgumentException.class, () -> portal.withOrigin(" "));
+    assertThrows(NullPointerException.class, () -> portal.withOrigin(null));
   }
 
   @Test

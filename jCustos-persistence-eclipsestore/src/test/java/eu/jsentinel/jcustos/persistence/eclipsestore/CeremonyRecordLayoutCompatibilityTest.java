@@ -20,6 +20,7 @@ import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.webauthn.AttestationTrust;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyBinding;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyId;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyKind;
 import eu.jsentinel.jcustos.credential.webauthn.CredentialId;
@@ -29,6 +30,7 @@ import eu.jsentinel.jcustos.credential.webauthn.UserHandle;
 import eu.jsentinel.jcustos.credential.webauthn.store.CeremonyRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyStoreRefusal;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
+import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCeremonyStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.persistence.eclipsestore.testsupport.CeremonyTablesWriter0860;
@@ -60,7 +62,9 @@ import static org.junit.jupiter.api.Assertions.fail;
  * {@link CeremonyRecord}, so the shape of the ceremony table changed. A registration ceremony
  * that 00.86.00 stored and that is still open at the upgrade is read through Eclipse Store's
  * legacy type mapping with the epoch {@code 0}; the key store starts at a random epoch, so the
- * registration is refused as overtaken by a reset - it fails closed and is started again. The
+ * registration is refused as overtaken by a reset - it fails closed and is started again. Since
+ * SC052 the binding digest covers the origin, so the ceremony is already refused as
+ * {@code BindingMismatch} by its own binding; the record is read below that check here. The
  * storage is written by {@link CeremonyTablesWriter0860} in a child JVM on the released
  * artefacts of {@value #RELEASE}. Synthetic data only.
  */
@@ -74,8 +78,8 @@ class CeremonyRecordLayoutCompatibilityTest {
   Path tempDir;
 
   @Test
-  @DisplayName("the ceremony of " + RELEASE + " opens and is consumed once, and its key is "
-      + "refused as overtaken")
+  @DisplayName("the ceremony of " + RELEASE + " opens, is refused by its binding (SC052), and "
+      + "its key is refused as overtaken")
   void openCeremonyOfTheReleaseFailsClosed() throws Exception {
     Path storageDir = tempDir.resolve("written-by-" + RELEASE);
     Files.createDirectories(storageDir);
@@ -99,10 +103,18 @@ class CeremonyRecordLayoutCompatibilityTest {
     CeremonyBinding binding = CeremonyBinding.of(CeremonyTablesWriter0860.SESSION_REF,
         CeremonyTablesWriter0860.ORIGIN);
     try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDir)) {
-      Result<CeremonyRecord, ?> consumed = storage.webAuthnCeremonyStore(Clock.systemUTC())
-          .consume(TenantId.DEFAULT, new CeremonyId(ceremony), binding,
-              CeremonyKind.REGISTRATION);
-      CeremonyRecord record = consumed.getOrThrow();
+      // SC052: the binding digest of 00.87.00 covers the origin as well, so the ceremony of the
+      // release is no longer consumed by the same binding - it lapses before its epoch matters
+      assertInstanceOf(CeremonyError.BindingMismatch.class, failure(
+          storage.webAuthnCeremonyStore(Clock.systemUTC()).consume(TenantId.DEFAULT,
+              new CeremonyId(ceremony), binding, CeremonyKind.REGISTRATION)));
+
+      // SC048: read below the binding check, the legacy mapping fills the new component
+      CeremonyRecord record = storage.singleUseTokenStore(CeremonyRecord.class,
+              WebAuthnCeremonyStore.DEFAULT_MAX_PENDING_PER_BINDING)
+          .find(WebAuthnCeremonyStore.purposeOf(CeremonyKind.REGISTRATION),
+              WebAuthnCeremonyStore.lookupKey(new CeremonyId(ceremony)))
+          .orElseThrow();
       assertEquals(Optional.of(SubjectId.of("alice")), record.subject());
       assertEquals(0L, record.removalEpoch(), "the legacy mapping fills the new component");
 
@@ -116,12 +128,16 @@ class CeremonyRecordLayoutCompatibilityTest {
       }
       assertEquals(List.of(), keys.listFor(TenantId.DEFAULT, SubjectId.of("alice"),
           CeremonyTablesWriter0860.RP_ID));
-      assertTrue(storage.webAuthnCeremonyStore(Clock.systemUTC()).consume(TenantId.DEFAULT,
-              new CeremonyId(ceremony), binding, CeremonyKind.REGISTRATION).isFailure(),
-          "the ceremony was consumed once");
       assertTrue(keys.addIfNotRemovedSince(key(), keys.removalEpoch()).isSuccess(),
           "a ceremony started after the upgrade registers");
     }
+  }
+
+  private static CeremonyError failure(Result<CeremonyRecord, CeremonyError> result) {
+    if (result instanceof Result.Failure<CeremonyRecord, CeremonyError> f) {
+      return f.error();
+    }
+    return fail("the ceremony of " + RELEASE + " must not be consumed: " + result);
   }
 
   private static WebAuthnCredentialRecord key() {

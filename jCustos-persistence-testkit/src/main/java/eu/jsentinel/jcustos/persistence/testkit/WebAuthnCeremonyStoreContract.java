@@ -54,7 +54,8 @@ import static org.junit.jupiter.api.Assertions.fail;
  * challenges and ids are fresh; a failing store fails closed. Since 00.87.00 (WA-CAP) also: a
  * passwordless ceremony and one of a known account are kept under purposes of their own and
  * never accepted for each other, and with two bounded stores a full passwordless budget does not
- * refuse the ceremonies of a known account.
+ * refuse the ceremonies of a known account. Since 00.87.00 (SC052) the binding includes the
+ * origin the adapter reported: the same binding key from another origin is another binding.
  *
  * <p>A binding implements {@link #newTokenStore(int)}: a fresh, empty store that lets one owner
  * (one binding) hold at most the given number of open ceremonies. A binding that can also bound
@@ -210,15 +211,21 @@ public interface WebAuthnCeremonyStoreContract {
         .isSuccess(), "the holder's own finish still works");
   }
 
-  /** The binding compares the binding key, not the origin the adapter reported. */
+  /**
+   * The binding compares the binding key, the scope and the origin the adapter reported (since
+   * 00.87.00, SC052, CWE-346): the same key from another origin is another binding and leaves
+   * the ceremony usable for its own origin.
+   */
   @Test
-  @DisplayName("the same binding key from another reported origin is the same binding")
+  @DisplayName("the same binding key from another reported origin is another binding (SC052)")
   default void bindingIsTheKey() {
     WebAuthnCeremonyStore store = ceremonies(Clock.fixed(T0, ZoneOffset.UTC), 8);
     OpenedCeremony opened = opened(store, SESSION, secondFactor());
     CeremonyBinding sameKey = CeremonyBinding.of(SESSION.bindingKey(), "https://elsewhere.example");
-    assertTrue(store.consume(TenantId.DEFAULT, opened.id(), sameKey, CeremonyKind.SECOND_FACTOR)
-        .isSuccess(), "the origin is the ceremony service's check, not the store's");
+    error(store.consume(TenantId.DEFAULT, opened.id(), sameKey, CeremonyKind.SECOND_FACTOR),
+        CeremonyError.BindingMismatch.class);
+    assertTrue(store.consume(TenantId.DEFAULT, opened.id(), SESSION, CeremonyKind.SECOND_FACTOR)
+        .isSuccess(), "the refused presentation did not consume the ceremony");
   }
 
   /** An unknown id is refused. */

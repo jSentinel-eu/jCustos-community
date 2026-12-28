@@ -779,6 +779,37 @@ deploy.
 | Docs | Javadoc of `DefaultWebAuthnCeremonyService`, `FreshProofCheck`, `OtherSecondFactors`, `WebAuthnRestHandler`; `docs/dx/5-minute-setup-vaadin.md`, `docs/dx/5-minute-setup-rest.md`, `FEATURES.md`, the skill templates. |
 | Tests | `DefaultWebAuthnCeremonyServiceTest` (+8, `HeldFactorProof`): the first key with the password; with a key the password is refused and a key proof opens; TOTP and a recovery code count, an enrolment link does not; an old key proof is not fresh; revoked keys and keys of another account are no held factor; a configured `otherSecondFactors` source; failing sources (failure, exception, failing key store) fail closed; a method-blind check refuses a further key but opens a first one. `WebAuthnRestRegistrationHttpTest` (+1): a second key from a password session gets `401`, after a step-up with the first key over HTTP it is registered. `TotpServiceBuildingBlocksTest` (+1): `OtherSecondFactors.totp` per account and tenant, failing and `null`-answering stores are undecided. `SecurityKeyManagementPanelBrowserlessTest.addTwoKeys_withTwoKeyGuidance` now confirms with the first key before the second; the registration helpers of the webauthn tests record a key proof for a further key. |
 
+### `TokenDigestRecord.verifierDigest()` returns a copy (SC050, CWE-495, CWE-374)
+
+| Area | Change |
+|---|---|
+| `TokenDigestRecord` | The record accessor `verifierDigest()` is overridden and returns a fresh copy of the digest, like `copyVerifierDigest()`, the single-use token records (`TokenMaterial`, `BasicSingleUseToken`, `TokenFormat.MintedToken`, `RecoveryCodeRecord`, `EnrolmentLinkRecord`) and `ResetLink` already do. Until now the compiler-generated accessor handed out the internal array: code in the same process that zeroed the result after use - the pattern jCustos applies to every digest copy - or wrote into it changed the stored digest of a password-reset link in `InMemoryResetTokenStore`, which hands out the stored instance. A zeroed digest made the link unusable; a digest written in made a verifier of the caller's choice match. No shipped caller used the accessor. `equals` compares the digest with `MessageDigest.isEqual`, as the verification path does. |
+| `ResetTokenStoreContract` (testkit) | New case: zeroing the digest array read from a found record leaves the stored record unchanged. |
+| Docs | Javadoc of `TokenDigestRecord` (copy on construction and on every read) and of both accessors. |
+| Tests | `TokenDigestRecordTest` (+3): the accessor returns a fresh array; zeroing it keeps the record verifiable; writing another token's digest into it does not make that token's verifier match. `InMemoryResetTokenStoreTest` (+1): zeroing the digest of a found record leaves the stored record verifiable. The contract case runs for the in-memory and the Eclipse Store reset-token stores. Without the change the four core cases fail. |
+
+### Remember-me: a failing audit sink is logged with its exception class only (SC051, CWE-117, CWE-532; addition to SL019, SL052 and SL210)
+
+| Area | Change |
+|---|---|
+| Cause | SL052, SL210 and SL019 of this release had already scrubbed the user names and subject ids of the WARN lines in `MassCredentialStatusChange`, `PasswordChangeService`, `PasswordResetService` and `StoreBackedRememberMeService`, and reduced the exception text of the credential lines to the class. One line still carried the message of a failing audit sink, scrubbed to one line but complete: `authentication/remember-me-replay-not-audited` and `authentication/remember-me-account-inactive-not-audited`. A sink may repeat the event, the subject id included, or its own data in that message. |
+| `StoreBackedRememberMeService` | The two lines name the exception class only, as every other audit-sink failure since SB23 and ER33-D1. The line of a failing token store (`authentication/remember-me-account-inactive-revoke-failed`) keeps the scrubbed message (SL210-D1). |
+| `MassCredentialStatusChange` | The WARN line of a failing audit sink during an emergency status change starts with the key `credential/mass-change-audit-failed:`, like its neighbours; the rest of the line is unchanged. |
+| Tests | `RememberMeReplayLogScrubTest.failingSinkLineIsOneLine` now asserts the exception class and the absence of the sink's message (`sink down`, `secret=s3cr3t`); it fails without the change. `CredentialLogInjectionTest` covers the credential lines. |
+
+### A WebAuthn ceremony is bound to the origin of its adapter (SC052, CWE-346, decision SC052-D1)
+
+| Area | Change |
+|---|---|
+| Cause | With more than one configured origin, `DefaultWebAuthnCeremonyService` only checked that the binding's origin and the origin the browser signed were both in the configured set. An assertion signed on one configured origin - for example a public portal with an XSS flaw - finished a ceremony started through the adapter of another configured origin, such as an administration interface under the same RP ID; a ceremony started through one origin could also be finished through another with the same binding key and scope. A deployment with one origin per instance (Architecture 6.1) was not affected. |
+| `WebAuthnConfiguration.configuredOrigin(String)` (new, experimental) | The canonical form of the configured origin that a spelling names (`https://Example.org:443/` gives `https://example.org`), as `Result`; `allowsOrigin` delegates to it. |
+| Signed origin (gap A) | The ceremony service hands webauthn4j the canonical origin of the ceremony's binding as the only allowed origin - for registration, assertion and the dummy-key check alike. A response signed on another origin, configured or not, is refused as `webauthn/origin-rejected`. |
+| `CeremonyBinding` (gap B, decision SC052-D1, option a) | The origin is part of `digest()`: a new domain `jcustos/webauthn-binding/v3` over key, scope and origin, each preceded by its length; the separate digest of an unscoped binding is gone. New `withOrigin(String)` (experimental). The service replaces the reported origin with its canonical form before it opens or consumes a ceremony, so the spellings of one origin still name one binding. A finish through another origin is refused as `webauthn/binding-mismatch` and leaves the ceremony usable for its own origin. `maxPendingPerBinding` now counts per key, scope and origin. The stored form of `CeremonyRecord` is unchanged. |
+| `WebAuthnCeremonyStoreContract` (testkit) | `bindingIsTheKey` is reversed: the same binding key from another origin is another binding (`BindingMismatch`), and the ceremony stays usable. A store that compares the digest, as the shipped ones do, passes unchanged. |
+| Adapters | `WebAuthnRestHandler`, `EnrolmentEndpoints`, `SecurityKeyCeremonies` and the enterprise `AuthorizationEndpoint` report one configured origin each and need no change; the origin is still never taken from a request header. |
+| Docs | Javadoc of `CeremonyBinding`, `WebAuthnCeremonyStore`, `WebAuthnConfiguration`, `DefaultWebAuthnCeremonyService`, `WebAuthnRestHandler`, `SecurityKeyCeremonies`; `FEATURES.md`; Architecture WebAuthn 6.1. |
+| Tests | `DefaultWebAuthnCeremonyServiceTest` (+7, `OriginOfTheCeremony`, a service with the origins `https://portal.example.com` and `https://admin.example.com`): a passwordless and a second-factor assertion signed on the portal do not finish an admin ceremony (no sign-in audited, the key unchanged), a registration signed on the admin origin does not finish a portal ceremony; a ceremony started through the admin origin is refused through the portal and then finishes through the admin origin; both origins still work on their own, a non-canonical spelling still names its origin, a foreign origin stays refused. `WebAuthnConfigurationTest` (+1, `configuredOrigin`), `WebAuthnCeremonyTypesTest` (+1: the origin narrows the digest, no split of key, scope and origin collides). Without the change four of the seven service cases fail (the three of gap A and the one of gap B). `CeremonyRecordLayoutCompatibilityTest` (SC048, Eclipse Store): a registration ceremony written by 00.86.00 is now refused as `BindingMismatch` by its own binding; the legacy mapping of the removal epoch is checked on the record read below the binding check. |
+
 ### The abuse detection counts an IPv6 client for its /64 (SL033)
 
 | Area | Change |
@@ -2747,6 +2778,7 @@ maintainer's confirmation:
 | SC048-D1 (`0e921cec`) | Which shape has the removal epoch of the key store? | (a) One epoch per store, raised by `removeAllFor`, random start, stored in the ceremony (recommended, proposed) |
 | SC049-D1 (`3cf6a7a9`) | How does the ceremony service learn that an account holds a second factor? | (c) It reads the keys itself and asks `otherSecondFactors(...)` for the rest; method-aware fresh-proof check, fail closed (recommended, proposed) |
 | SC049-D2 (`e108e56e`) | How does an account that needs two keys register the second? | (a) After a step-up with the first key (recommended, proposed) |
+| SC052-D1 (`ff3856f8`) | Where is a WebAuthn ceremony bound to the origin of its adapter? | (a) The canonical origin is part of the binding digest; the stored form stays (recommended, proposed) |
 
 ## Upgrading
 
@@ -4590,6 +4622,23 @@ deploying, check:
   REST clients call the step-up endpoints). Configure `otherSecondFactors(OtherSecondFactors.totp(
   totpStore))` so that TOTP counts as a held factor. A custom `FreshProofCheck` must implement
   `hasFreshProof(..., Set<ProofMethod> accepted)`, otherwise every further key is refused.
+- **`TokenDigestRecord.verifierDigest()` returns a copy (SC050), behaviour change.** The accessor
+  now returns a fresh array on every call, like `copyVerifierDigest()`. Code that changed a
+  record through the returned array no longer does; `r.verifierDigest() == r.verifierDigest()`
+  is `false`.
+- **Remember-me audit-sink lines (SC051).** `authentication/remember-me-replay-not-audited` and
+  `authentication/remember-me-account-inactive-not-audited` name the exception class of the
+  failing sink only; log searches for its message find nothing there. The emergency-change
+  audit-failure line starts with `credential/mass-change-audit-failed:`.
+- **WebAuthn ceremonies are bound to their origin (SC052), behaviour change.** With several
+  configured origins, a ceremony is finished only through a binding of the origin it was started
+  with and only with a response signed on that origin; build one `WebAuthnRestHandler` or
+  `SecurityKeyCeremonies` per origin. An adapter built with one origin that serves browsers under
+  another configured host name now fails with `webauthn/origin-rejected`. The binding digest
+  changed: ceremonies open during the upgrade (at most `challengeTtl`, two minutes by default)
+  are refused and started again. A `WebAuthnCeremonyStore` of the application that runs
+  `WebAuthnCeremonyStoreContract` sees the reversed `bindingIsTheKey`; one that compares the
+  digest passes unchanged.
 - **Restored sessions (SC097).** With session persistence or replication, configure
   `.sessions(s -> s.storeBacked(...))`; without a store a restored session of a logged-out subject
   ends only at its next checked request on the node that holds it. For 24 hours after a logout

@@ -36,6 +36,8 @@ import java.util.Set;
  * @param kind          what the challenge was issued for
  * @param challenge     32 random bytes
  * @param bindingDigest SHA-256 of the session or transaction key
+ * @param origin        the configured origin of the ceremony's binding in its canonical form -
+ *                      the only origin a browser response may be signed on (SC052, CWE-346)
  * @param expiresAt     end of validity
  * @param userHandle    the account, absent for passwordless sign-in
  * @param acceptedKeys  key class of a registration; {@code null} for an assertion
@@ -45,6 +47,7 @@ import java.util.Set;
 record PendingCeremony(CeremonyKind kind,
                        byte[] challenge,
                        byte[] bindingDigest,
+                       String origin,
                        Instant expiresAt,
                        Optional<UserHandle> userHandle,
                        AcceptedKeyClass acceptedKeys,
@@ -55,6 +58,7 @@ record PendingCeremony(CeremonyKind kind,
     Objects.requireNonNull(kind, "kind must not be null");
     Objects.requireNonNull(challenge, "challenge must not be null");
     Objects.requireNonNull(bindingDigest, "bindingDigest must not be null");
+    Objects.requireNonNull(origin, "origin must not be null");
     Objects.requireNonNull(expiresAt, "expiresAt must not be null");
     Objects.requireNonNull(userHandle, "userHandle must not be null");
     Objects.requireNonNull(userVerification, "userVerification must not be null");
@@ -70,6 +74,12 @@ record PendingCeremony(CeremonyKind kind,
   @Override
   public byte[] challenge() {
     return challenge.clone();
+  }
+
+  /** A fresh copy of the binding digest, like {@link #challenge()} (CWE-495, SC050). */
+  @Override
+  public byte[] bindingDigest() {
+    return bindingDigest.clone();
   }
 
   @Override

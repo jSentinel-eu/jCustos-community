@@ -368,7 +368,8 @@ public final class MassCredentialStatusChange implements HasLogger {
       // SL052 (CWE-117): the name is scrubbed like those of the neighbouring lines - neither
       // the store nor the audit sink vouches for it. SL210 (CWE-532): of the failure the class
       // only.
-      logger().warn("audit sink failed during emergency status change of {} ({} -> {}): {}",
+      logger().warn("credential/mass-change-audit-failed: audit sink failed during emergency"
+              + " status change of {} ({} -> {}): {}",
           LogFieldScrubber.scrub(event.username()), event.fromStatus(), event.toStatus(),
           auditFailure.getClass().getName());
       return false;

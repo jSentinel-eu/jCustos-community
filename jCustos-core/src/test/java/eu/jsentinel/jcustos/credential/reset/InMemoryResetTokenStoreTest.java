@@ -24,8 +24,14 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Arrays;
+
+import eu.jsentinel.jcustos.credential.token.SelectorVerifierToken;
+import eu.jsentinel.jcustos.credential.token.TokenDigestService;
+import eu.jsentinel.jcustos.credential.token.TokenVerificationResult;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -86,5 +92,22 @@ class InMemoryResetTokenStoreTest {
   @DisplayName("configuration rejects a non-positive capacity")
   void capacityValidation() {
     assertThrows(IllegalArgumentException.class, () -> new InMemoryResetTokenStore(0, Clock.systemUTC()));
+  }
+
+  @Test
+  @DisplayName("SC050: zeroing the digest of a found record does not change the stored record")
+  void zeroingFoundDigestDoesNotChangeStoredRecord() {
+    TokenDigestService service = new TokenDigestService();
+    SelectorVerifierToken token = service.generate();
+    InMemoryResetTokenStore store = new InMemoryResetTokenStore();
+    Instant now = Instant.now();
+    store.save(new ResetTokenRecord(service.digest(token), "synthetic-user", now,
+        now.plus(Duration.ofMinutes(15)), ResetTokenStatus.ISSUED, 1L));
+
+    Arrays.fill(store.findBySelector(token.selector()).orElseThrow().digest().verifierDigest(),
+        (byte) 0);
+
+    assertSame(TokenVerificationResult.Verified.INSTANCE,
+        service.verifyVerifier(token, store.findBySelector(token.selector()).orElseThrow().digest()));
   }
 }

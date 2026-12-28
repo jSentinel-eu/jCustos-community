@@ -70,7 +70,9 @@ import java.util.Optional;
  *   <li>{@link #consume} accepts a ceremony exactly once: in the tenant, binding and kind it
  *       was opened for, before its expiry. A presentation in another tenant, binding or kind is
  *       refused <em>without</em> consuming the ceremony, so a party that learned the id cannot
- *       burn the holder's ceremony; the claim itself is the store's atomic single-use step.</li>
+ *       burn the holder's ceremony; the claim itself is the store's atomic single-use step. The
+ *       binding is compared by its {@linkplain CeremonyBinding#digest() digest} - key, scope and,
+ *       since 00.87.00 (SC052), the origin.</li>
  *   <li>A store that throws is answered with {@link CeremonyError.Unavailable}: the ceremony
  *       fails closed.</li>
  * </ul>

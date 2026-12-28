@@ -115,7 +115,11 @@ import java.util.stream.Collectors;
  *       ({@link WebAuthnConfiguration#maxPendingPasswordlessCeremonies()}) apart from those of a
  *       known account ({@link WebAuthnConfiguration#maxPendingAccountCeremonies()}), so that
  *       anonymous starts cannot use up the room of the second factor and the step-up. The binding's origin must name
- *       one of the configured origins ({@link WebAuthnConfiguration#allowsOrigin(String)}).</li>
+ *       one of the configured origins ({@link WebAuthnConfiguration#allowsOrigin(String)}).
+ *       Since 00.87.00 (SC052, CWE-346) the ceremony is bound to that origin in its canonical
+ *       form ({@link WebAuthnConfiguration#configuredOrigin(String)}): it is finished only
+ *       through a binding of the same origin, and only with a browser response signed on it, so
+ *       with several configured origins one origin cannot finish the ceremony of another.</li>
  *   <li><strong>Keys</strong> live in the {@link WebAuthnCredentialStore}; the new signature
  *       counter is stored by compare-and-set (Architecture 6.3). A counter that went back
  *       suspends the key ({@link KeyStatus#SUSPENDED_COUNTER_REGRESSION}) and is audited.</li>
@@ -1164,6 +1168,17 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     return configuration.allowsOrigin(binding.origin());
   }
 
+  /**
+   * SC052 (CWE-346): the binding with the canonical form of the configured origin it names, so
+   * the origin enters the binding digest in one spelling. Called after {@link #originAllowed};
+   * a binding whose origin names no configured origin is kept as it is and matches no ceremony
+   * opened through a configured one.
+   */
+  private CeremonyBinding canonical(CeremonyBinding binding) {
+    return configuration.configuredOrigin(binding.origin())
+        .fold(binding::withOrigin, refusal -> binding);
+  }
+
   private Result<EffectiveSecurityKeyRule, CeremonyError> ruleOf(SubjectId subject,
                                                                  String sessionRef) {
     Result<EffectiveSecurityKeyRule, String> rule;
@@ -1188,7 +1203,8 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
   private Result<CeremonyOptions, CeremonyError> open(
       CeremonySpec spec, CeremonyBinding binding,
       Function<CeremonyRecord, String> optionsJson) {
-    Result<OpenedCeremony, CeremonyError> opened = ceremonyStore.open(tenant, binding, spec);
+    Result<OpenedCeremony, CeremonyError> opened =
+        ceremonyStore.open(tenant, canonical(binding), spec);
     if (opened instanceof Result.Failure<OpenedCeremony, CeremonyError> failure) {
       return Result.failure(failure.error());
     }
@@ -1206,8 +1222,9 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
                                                         CeremonyKind... kinds) {
     Result<CeremonyRecord, CeremonyError> last =
         Result.failure(new CeremonyError.ChallengeUnknownOrUsed());
+    CeremonyBinding bound = canonical(binding);
     for (CeremonyKind kind : kinds) {
-      last = ceremonyStore.consume(tenant, id, binding, kind);
+      last = ceremonyStore.consume(tenant, id, bound, kind);
       if (!(last instanceof Result.Failure<CeremonyRecord, CeremonyError> failure)
           || !(failure.error() instanceof CeremonyError.ChallengeUnknownOrUsed)) {
         return last;
@@ -1216,10 +1233,14 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     return last;
   }
 
-  /** The spike's view of a consumed ceremony record. */
-  private static PendingCeremony pending(CeremonyRecord record, CeremonyBinding binding) {
+  /**
+   * The spike's view of a consumed ceremony record, with the canonical origin of its binding as
+   * the only origin a response may be signed on (SC052).
+   */
+  private PendingCeremony pending(CeremonyRecord record, CeremonyBinding binding) {
+    CeremonyBinding bound = canonical(binding);
     return new PendingCeremony(record.kind().isRegistration() ? CeremonyKind.REGISTRATION : record.kind(),
-        record.challenge(), binding.digest(), record.expiresAt(), record.userHandle(),
+        record.challenge(), bound.digest(), bound.origin(), record.expiresAt(), record.userHandle(),
         record.acceptedKeys().orElse(null), record.userVerification(), record.credentialIds());
   }
 

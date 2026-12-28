@@ -35,8 +35,10 @@ import java.util.Objects;
  * <p><strong>Origin.</strong> The origin is configured - the one of the
  * {@code WebAuthnConfiguration} the service was built with, for example
  * {@code https://login.example.org} - and never derived from request headers such as
- * {@code Host} or {@code X-Forwarded-*} (Architecture 6.1). The service compares it with its
- * configured origins, and webauthn4j compares the origin the browser signed.</p>
+ * {@code Host} or {@code X-Forwarded-*} (Architecture 6.1). The service checks that it names
+ * one of its configured origins, binds the ceremony to it and, since 00.87.00 (SC052), accepts
+ * only a browser response signed on exactly this origin. An application served under several
+ * configured origins builds one instance per origin.</p>
  *
  * <p><strong>Binding.</strong> {@link #binding(String)} binds a ceremony to the HTTP session id,
  * the UI id and, for a second factor, the pending login (Architecture 6.10): a challenge issued

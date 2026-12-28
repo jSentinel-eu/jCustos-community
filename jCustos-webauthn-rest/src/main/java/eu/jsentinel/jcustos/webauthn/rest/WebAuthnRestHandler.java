@@ -181,8 +181,10 @@ import java.util.function.Function;
  *       the browser signed into the credential is checked independently (next point). A
  *       request the guard refuses gets its {@code 403} and is audited.</li>
  *   <li>Origin (Architecture 6.1): the origin of every ceremony is the configured one, never a
- *       request header; the ceremony service compares it, and the one the browser signed, with
- *       its configured origins.</li>
+ *       request header; the ceremony service checks that it names one of its configured
+ *       origins, binds the ceremony to it and, since 00.87.00 (SC052, CWE-346), accepts only a
+ *       browser response signed on exactly this origin. A deployment served under several
+ *       configured origins builds one handler per origin.</li>
  *   <li>Uniform answers (Architecture 6.7): every refused sign-in or step-up assertion - and
  *       every refused start of one - is answered {@code 401} with
  *       {@value CeremonyError#ASSERTION_REJECTED}; the precise reason is in the audit trail of the

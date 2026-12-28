@@ -675,6 +675,135 @@ class DefaultWebAuthnCeremonyServiceTest {
   }
 
   @Nested
+  @DisplayName("SC052: the ceremony is bound to the adapter's origin")
+  class OriginOfTheCeremony {
+
+    private static final String PORTAL = "https://portal.example.com";
+    private static final String ADMIN_ORIGIN = "https://admin.example.com";
+    private final CeremonyBinding portalSession =
+        new CeremonyBinding("session-portal", PORTAL, Optional.of("203.0.113.7"));
+    private final CeremonyBinding attackerAtAdmin =
+        new CeremonyBinding("tx-attacker", ADMIN_ORIGIN, Optional.of("198.51.100.9"));
+
+    private EmulatedBrowser portalBrowser;
+    private WebAuthnCredentialRecord key;
+
+    @BeforeEach
+    void twoOrigins() {
+      service = builder(credentials, WebAuthnConfiguration.builder(RP_ID, "Example")
+          .origin(PORTAL).origin(ADMIN_ORIGIN)
+          .attestationTrustAnchor(TestAttestationUtil.load3tierTestRootCACertificate()).build())
+          .build();
+      portalBrowser = new EmulatedBrowser(PORTAL, new PackedAuthenticator(new AAGUID(MODEL)));
+      key = register(ALICE, portalBrowser, portalSession);
+    }
+
+    private long storedVersion() {
+      return credentials.find(TenantId.DEFAULT, RP_ID, key.credentialId()).orElseThrow().version();
+    }
+
+    private String signedOn(String origin, CeremonyOptions options) {
+      return portalBrowser.get(options, portalBrowser.clientData(options, origin, null, null));
+    }
+
+    @Test
+    @DisplayName("(a) a passwordless assertion signed on the portal does not finish the admin ceremony")
+    void passwordlessSignedOnAnotherConfiguredOrigin() {
+      long before = storedVersion();
+      int succeeded = audit.of(SecurityKeySignInSucceeded.class).size();
+      CeremonyOptions options = success(service.startAuthentication(
+          new AuthenticationRequest.Passwordless(TenantId.DEFAULT, attackerAtAdmin)));
+
+      assertInstanceOf(CeremonyError.OriginRejected.class, failure(service.finishAuthentication(
+          options.id(), portalBrowser.get(options), attackerAtAdmin)));
+
+      assertEquals(succeeded, audit.of(SecurityKeySignInSucceeded.class).size(),
+          "no sign-in is audited");
+      assertEquals(before, storedVersion(), "the stored key, its counter included, is unchanged");
+    }
+
+    @Test
+    @DisplayName("(a) a second-factor assertion signed on the portal does not finish the admin ceremony")
+    void secondFactorSignedOnAnotherConfiguredOrigin() {
+      long before = storedVersion();
+      CeremonyBinding adminLogin = CeremonyBinding.of("login-admin", ADMIN_ORIGIN);
+      CeremonyOptions options = success(service.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, adminLogin)));
+
+      assertInstanceOf(CeremonyError.OriginRejected.class, failure(service.finishAuthentication(
+          options.id(), portalBrowser.get(options), adminLogin)));
+      assertEquals(before, storedVersion());
+    }
+
+    @Test
+    @DisplayName("(a) a registration signed on the admin origin does not finish a portal ceremony")
+    void registrationSignedOnAnotherConfiguredOrigin() {
+      EmulatedBrowser adminBrowser = new EmulatedBrowser(ADMIN_ORIGIN,
+          new PackedAuthenticator(new AAGUID(MODEL)));
+      CeremonyBinding bobAtPortal = CeremonyBinding.of("session-bob", PORTAL);
+      freshProof(BOB, bobAtPortal);
+      CeremonyOptions options = success(service.startRegistration(
+          RegistrationRequest.forAccount(TenantId.DEFAULT, BOB, BOB.value(), bobAtPortal)));
+
+      assertInstanceOf(CeremonyError.OriginRejected.class, failure(service.finishRegistration(
+          options.id(), adminBrowser.create(options), bobAtPortal)));
+      assertTrue(credentials.listFor(TenantId.DEFAULT, BOB, RP_ID).isEmpty(), "no key is stored");
+    }
+
+    @Test
+    @DisplayName("(b) a ceremony started through the admin origin is not finished through the portal, and stays usable")
+    void finishThroughAnotherOriginIsAnotherBinding() {
+      CeremonyBinding sameKeyAtPortal = attackerAtAdmin.withOrigin(PORTAL);
+      CeremonyOptions options = success(service.startAuthentication(
+          new AuthenticationRequest.Passwordless(TenantId.DEFAULT, attackerAtAdmin)));
+
+      assertInstanceOf(CeremonyError.BindingMismatch.class, failure(service.finishAuthentication(
+          options.id(), signedOn(PORTAL, options), sameKeyAtPortal)));
+
+      VerifiedAssertion assertion = success(service.finishAuthentication(options.id(),
+          signedOn(ADMIN_ORIGIN, options), attackerAtAdmin));
+      assertEquals(ALICE, assertion.subject(), "the refused finish did not consume the ceremony");
+    }
+
+    @Test
+    @DisplayName("(c) start, signature and finish on one origin succeed, for each configured origin")
+    void sameOriginStillSucceeds() {
+      CeremonyOptions atPortal = success(service.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, portalSession)));
+      assertEquals(ALICE, success(service.finishAuthentication(atPortal.id(),
+          portalBrowser.get(atPortal), portalSession)).subject());
+
+      CeremonyBinding adminLogin = CeremonyBinding.of("login-admin", ADMIN_ORIGIN);
+      CeremonyOptions atAdmin = success(service.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, adminLogin)));
+      assertEquals(ALICE, success(service.finishAuthentication(atAdmin.id(),
+          signedOn(ADMIN_ORIGIN, atAdmin), adminLogin)).subject());
+    }
+
+    @Test
+    @DisplayName("(c) another spelling of the binding's origin names the same binding (RF10)")
+    void canonicalSpellingStillMatches() {
+      CeremonyBinding spelt = CeremonyBinding.of("session-spelt", "https://Portal.Example.com:443/");
+      CeremonyOptions options = success(service.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, spelt)));
+      assertEquals(ALICE, success(service.finishAuthentication(options.id(),
+          portalBrowser.get(options), spelt.withOrigin(PORTAL))).subject());
+    }
+
+    @Test
+    @DisplayName("(d) a foreign signed origin and a binding origin outside the set stay refused")
+    void foreignOriginsStayRefused() {
+      CeremonyOptions options = success(service.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, portalSession)));
+      assertInstanceOf(CeremonyError.OriginRejected.class, failure(service.finishAuthentication(
+          options.id(), signedOn("https://evil.example.com", options), portalSession)));
+      assertInstanceOf(CeremonyError.OriginRejected.class, failure(service.startAuthentication(
+          new AuthenticationRequest.Passwordless(TenantId.DEFAULT,
+              CeremonyBinding.of("tx-evil", "https://evil.example.com")))));
+    }
+  }
+
+  @Nested
   @DisplayName("sign-in path, gate and counter (Architecture 5.9, 6.3, 6.6)")
   class Path {
 
@@ -1518,7 +1647,7 @@ class DefaultWebAuthnCeremonyServiceTest {
       byte[] challenge = Base64.getUrlDecoder().decode(
           stranger.tree(options).get("challenge").asString());
       PendingCeremony pending = new PendingCeremony(CeremonyKind.PASSWORDLESS, challenge,
-          SESSION.digest(), options.expiresAt(), Optional.empty(), null,
+          SESSION.digest(), SESSION.origin(), options.expiresAt(), Optional.empty(), null,
           UserVerification.REQUIRED, Set.of());
 
       Result<eu.jsentinel.jcustos.webauthn.VerifiedAssertion, CeremonyError> dummy =

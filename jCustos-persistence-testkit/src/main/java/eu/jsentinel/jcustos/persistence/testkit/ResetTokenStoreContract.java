@@ -29,12 +29,14 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -51,6 +53,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * not open is left alone, overlapping redemptions of siblings consume exactly one, and
  * redemptions overlapping with new requests never consume two links. A store that keeps the
  * interface's two-step default fails the race cases.</p>
+ *
+ * <p>Since 00.87.00 (SC050, CWE-495) also that zeroing the digest array read from a found record
+ * leaves the stored record unchanged.</p>
  *
  * @since 00.85.00
  */
@@ -311,5 +316,16 @@ public interface ResetTokenStoreContract {
         }
       }
     }
+  }
+
+  @Test
+  @DisplayName("zeroing the digest of a found record leaves the stored record unchanged (SC050)")
+  default void zeroingAFoundDigestLeavesTheStoredRecordUnchanged() {
+    ResetTokenStore store = newStore(ROOMY);
+    store.save(token("sc050", "alice", ResetTokenStatus.ISSUED));
+    Arrays.fill(store.findBySelector("sc050").orElseThrow().digest().verifierDigest(), (byte) 0);
+    assertArrayEquals(new byte[] {1, 2, 3},
+        store.findBySelector("sc050").orElseThrow().digest().copyVerifierDigest(),
+        "a caller that zeroes a read digest must not change the stored record");
   }
 }

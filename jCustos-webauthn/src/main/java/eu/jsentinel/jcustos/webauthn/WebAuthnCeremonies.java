@@ -110,7 +110,8 @@ import java.util.stream.Collectors;
  * webauthn4j:</p>
  *
  * <ul>
- *   <li>origin exactly one of the configured origins, never a cross-origin frame (6.1);</li>
+ *   <li>origin exactly the origin of the ceremony's binding, which must be one of the configured
+ *       origins (SC052), never a cross-origin frame (6.1);</li>
  *   <li>RP ID hash of the configured RP ID (6.1);</li>
  *   <li>user presence always, user verification when required, checked on the flags (6.2);</li>
  *   <li>signature counter: a counter that does not rise although the key counts is refused as
@@ -153,7 +154,6 @@ final class WebAuthnCeremonies implements HasLogger {
   private final SecureRandom random;
   private final ObjectConverter objectConverter;
   private final AttestedCredentialDataConverter attestedCredentialDataConverter;
-  private final Set<Origin> origins;
   private final Set<TrustAnchor> trustAnchors;
   private final WebAuthnManager anyKeyManager;
   /** COSE form of a public key whose private half was discarded (Architecture 6.7). */
@@ -181,7 +181,6 @@ final class WebAuthnCeremonies implements HasLogger {
     this.random = Objects.requireNonNull(random, "random must not be null");
     this.objectConverter = new ObjectConverter();
     this.attestedCredentialDataConverter = new AttestedCredentialDataConverter(objectConverter);
-    this.origins = configuration.origins().stream().map(Origin::new).collect(Collectors.toUnmodifiableSet());
     this.trustAnchors = configuration.attestationTrustAnchors().stream()
         .map(certificate -> new TrustAnchor(certificate, null))
         .collect(Collectors.toUnmodifiableSet());
@@ -547,9 +546,14 @@ final class WebAuthnCeremonies implements HasLogger {
   // ---------------------------------------------------------------------------------------
   // shared
 
+  /**
+   * SC052 (CWE-346): webauthn4j accepts the origin of the ceremony's binding only, not the whole
+   * configured set, so a response signed on another configured origin cannot finish the
+   * ceremony; the service has checked that the binding's origin is a configured one.
+   */
   private ServerProperty serverProperty(PendingCeremony ceremony) {
     return ServerProperty.builder()
-        .origins(origins)
+        .origins(Set.of(new Origin(ceremony.origin())))
         .rpId(configuration.rpId())
         .challenge(new DefaultChallenge(ceremony.challenge()))
         .build();

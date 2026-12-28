@@ -556,9 +556,10 @@ public final class StoreBackedRememberMeService implements HasLogger {
       String code = REASON_TOKEN_REPLAY.equals(reason)
           ? "authentication/remember-me-replay-not-audited"
           : "authentication/remember-me-account-inactive-not-audited";
-      // SL019 (CWE-117): the sink's message is foreign text and may echo the subject
+      // SC051 (CWE-117, CWE-532; SB23, ER33-D1): a failing audit sink is reported with its
+      // exception class only - its message may echo the event, the subject id included
       logger().warn("{}: the audit sink failed for the {} event: {}",
-          code, reason, LogFieldScrubber.scrubCause(sinkFailure));
+          code, reason, sinkFailure.getClass().getName());
     }
   }
 

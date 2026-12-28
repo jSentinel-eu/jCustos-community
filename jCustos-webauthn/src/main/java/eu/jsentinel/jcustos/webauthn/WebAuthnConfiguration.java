@@ -102,6 +102,9 @@ public record WebAuthnConfiguration(String rpId,
       WebAuthnCeremonyStore.defaultPasswordlessBudget(DEFAULT_MAX_PENDING_CEREMONIES);
 
   private static final Duration MAX_CHALLENGE_TTL = Duration.ofMinutes(10);
+  /** Failure of {@link #configuredOrigin(String)} for an origin outside the configured set. */
+  private static final String NO_CONFIGURED_ORIGIN =
+      "webauthn/origin-rejected: the origin names no configured origin";
   private static final Pattern DOMAIN = Pattern.compile(
       "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$");
   private static final Pattern NUMERIC_HOST = Pattern.compile("^[0-9.]+$");
@@ -184,23 +187,49 @@ public record WebAuthnConfiguration(String rpId,
    * {@code scheme://host[:port]} - a path, a query, a fragment, user information, a scheme other
    * than {@code https} or {@code http} - names no configured origin.</p>
    *
+   * <p>Since 00.87.00 (SC052) the ceremony service also binds each ceremony to the configured
+   * origin found here ({@link #configuredOrigin(String)}) and accepts only a browser response
+   * signed on exactly that origin; this method is the upper bound, not the whole check.</p>
+   *
    * @param origin the origin to look up; {@code null} names no configured origin
    * @return {@code true} if it names a configured origin
    * @since 00.86.00
    */
   public boolean allowsOrigin(String origin) {
+    return configuredOrigin(origin).isSuccess();
+  }
+
+  /**
+   * The canonical form of the configured {@linkplain #origins() origin} that {@code origin}
+   * names - after the canonicalisation described at {@link #allowsOrigin(String)}, so
+   * {@code https://Example.org:443/} yields the configured {@code https://example.org}. The
+   * ceremony service binds a ceremony to this form and compares it with the origin the browser
+   * signed (SC052, CWE-346).
+   *
+   * @param origin the origin to look up; {@code null} names no configured origin
+   * @return the configured origin in its canonical form, or a failure naming why
+   *     {@code origin} names none
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Result<String, String> configuredOrigin(String origin) {
     if (origin == null) {
-      return false;
+      return Result.failure(NO_CONFIGURED_ORIGIN);
     }
     if (origins.contains(origin)) {
-      return true;
+      return Result.success(origin);
     }
     Result<URI, String> parsed = parseOrigin(origin);
-    if (!parsed.isSuccess()) {
-      return false;
+    if (parsed instanceof Result.Failure<URI, String> failure) {
+      return Result.failure(failure.error());
     }
     Result<String, String> canonical = canonicalForm(parsed.getOrThrow());
-    return canonical.isSuccess() && origins.contains(canonical.getOrThrow());
+    if (canonical instanceof Result.Failure<String, String> failure) {
+      return Result.failure(failure.error());
+    }
+    return origins.contains(canonical.getOrThrow())
+        ? Result.success(canonical.getOrThrow())
+        : Result.failure(NO_CONFIGURED_ORIGIN);
   }
 
   /**

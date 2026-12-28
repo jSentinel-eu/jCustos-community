@@ -22,6 +22,7 @@
  */
 package eu.jsentinel.jcustos.credential.token;
 
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Objects;
 
@@ -29,8 +30,11 @@ import java.util.Objects;
  * Persisted half of a {@link SelectorVerifierToken}: the non-secret
  * selector plus the digest of the verifier.
  *
- * <p>Defensive-copies the digest on construction. {@link #toString()}
- * never exposes the digest bytes (CWE-522 / CWE-209).</p>
+ * <p>Defensive-copies the digest on construction and on every read:
+ * {@link #verifierDigest()} and {@link #copyVerifierDigest()} both return a
+ * fresh array, so a caller that zeroes or overwrites the result never changes
+ * the record (CWE-495, SC050). {@link #toString()} never exposes the digest
+ * bytes (CWE-522 / CWE-209).</p>
  */
 public record TokenDigestRecord(String selector, byte[] verifierDigest) {
 
@@ -47,7 +51,22 @@ public record TokenDigestRecord(String selector, byte[] verifierDigest) {
   }
 
   /**
-   * Returns a fresh copy of the digest bytes.
+   * Returns a fresh copy of the verifier digest; the record never hands out
+   * its internal array (CWE-495). Callers may zero the result after use.
+   *
+   * @return a fresh copy of the digest bytes
+   */
+  @Override
+  public byte[] verifierDigest() {
+    return verifierDigest.clone();
+  }
+
+  /**
+   * Returns a fresh copy of the verifier digest; the record never hands out
+   * its internal array (CWE-495). Callers may zero the result after use.
+   * Equivalent to {@link #verifierDigest()}.
+   *
+   * @return a fresh copy of the digest bytes
    */
   public byte[] copyVerifierDigest() {
     return verifierDigest.clone();
@@ -62,7 +81,7 @@ public record TokenDigestRecord(String selector, byte[] verifierDigest) {
       return false;
     }
     return selector.equals(that.selector)
-        && Arrays.equals(verifierDigest, that.verifierDigest);
+        && MessageDigest.isEqual(verifierDigest, that.verifierDigest);
   }
 
   @Override

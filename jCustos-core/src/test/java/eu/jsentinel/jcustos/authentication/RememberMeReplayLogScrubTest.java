@@ -44,7 +44,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * SL019 (CWE-117): the WARN line of a remember-me replay and the line of a failing audit sink
- * stay one line whatever the subject id or the sink's message carries. Real service over a real
+ * stay one line whatever the subject id or the sink's message carries. SC051 (CWE-532): the line
+ * of a failing audit sink names the exception class only, never the sink's message. Real service over a real
  * in-memory store, a clock the test moves, the module's simple logger on a captured
  * {@code System.err}. Synthetic data only.
  */
@@ -99,13 +100,14 @@ class RememberMeReplayLogScrubTest {
 
   @ParameterizedTest(name = "separator U+{0}")
   @ValueSource(strings = {"000A", "2028"})
-  @DisplayName("a sink that fails with a line break in its message gives one not-audited line")
+  @DisplayName("a sink that fails with a line break in its message gives one not-audited line without the message")
   void failingSinkLineIsOneLine(String hex) {
     String separator = String.valueOf((char) Integer.parseInt(hex, 16));
     JCustosAuditService broken = new JCustosAuditService() {
       @Override
       public void publish(AuditEvent event) {
-        throw new IllegalStateException("sink down" + separator + "2026-12-22 WARN forged");
+        throw new IllegalStateException("sink down" + separator + "2026-12-22 WARN forged"
+            + " secret=s3cr3t");
       }
 
       @Override
@@ -120,7 +122,10 @@ class RememberMeReplayLogScrubTest {
 
     List<String> lines = log.lines().filter(line -> line.contains(NOT_AUDITED_CODE)).toList();
     assertEquals(1, lines.size(), log);
-    assertTrue(lines.getFirst().contains("sink down"), lines.getFirst());
+    // SC051 (SB23, ER33-D1): the class of the sink's exception, never its message
+    assertTrue(lines.getFirst().contains(IllegalStateException.class.getName()), lines.getFirst());
+    assertFalse(lines.getFirst().contains("sink down"), lines.getFirst());
+    assertFalse(log.contains("secret=s3cr3t"), log);
     assertFalse(lines.getFirst().contains(separator));
     assertFalse(log.lines().anyMatch(l -> l.startsWith("2026-12-22 WARN forged")), log);
     assertTrue(service.validate(successor).isPresent(), "another subject keeps its token");
