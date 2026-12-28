@@ -144,7 +144,13 @@ decision mapper and a `SessionInvalidated` audit event with the reason
 `Revoked`. Save the record at login under a non-secret key —
 `SessionId.of(SessionRef.of(token))` — never under the token itself.
 Several nodes revoke by status, or switch on
-`RestSessionRevocation.requireRecord(true)`.
+`RestSessionRevocation.requireRecord(true)`. While the store cannot be
+read, the strict mode refuses every request with a session id (`401`,
+`SessionInvalidated(StoreUnavailable)`, since 00.87.00, SC084); the
+default mode lets them through without the revocation check. Choose
+either explicitly with
+`RestSessionRevocation.onStoreFailure(StoreFailurePolicy.REFUSE)` or
+`...PROCEED`.
 
 ## What the resolver has to supply (00.84.30, SB60)
 

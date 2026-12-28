@@ -87,6 +87,16 @@ Two notes on sessions:
   REST consider `RestSessionRevocation.requireRecord(true)`: a session id without a record is then
   refused on every node, and the application has to save the record before it hands out the
   token.
+- A session store that cannot be read (SC084, since 00.87.00): what a failing `findById` means is
+  the `StoreFailurePolicy` of `onStoreFailure(...)`. `PROCEED` skips the revocation check - a
+  revoked session is served until the store answers again, and for a REST resolver without
+  `SessionMetadata` the record's absolute lifetime is not checked either. `REFUSE` refuses the
+  request (REST: `401`, reason `session-store-unavailable`) or ends the Vaadin session, audited
+  as `SessionInvalidated(StoreUnavailable)`. `RestSessionRevocation.requireRecord(true)` implies
+  `REFUSE` unless a policy is set explicitly; the default mode and `VaadinSessionRevocation` keep
+  `PROCEED`. On several nodes that rely on revocation, set
+  `onStoreFailure(StoreFailurePolicy.REFUSE)` on both adapters and keep the store highly
+  available.
 - Session persistence and failover (SC097, since 00.87.00): a container that persists HTTP
   sessions across a restart, or replicates them, hands the Vaadin session back without a
   session-init event. Without a session store such a restored session is ended by a logout of

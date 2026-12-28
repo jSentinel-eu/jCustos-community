@@ -58,7 +58,8 @@ final class RestSessionLifetime {
    * @param request    the current request
    * @param revocation the outcome of the revocation check for the same request
    * @return the view to evaluate, or empty when neither the resolver nor the store knows the
-   *         session
+   *         session - also when the store failed and the store-failure policy let the request
+   *         proceed (SC084): the absolute lifetime of the record is then not checked
    */
   static Optional<SessionMetadata> metadata(RestSubjectResolver resolver,
                                             RestRequest request,

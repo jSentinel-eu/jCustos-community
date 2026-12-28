@@ -1074,6 +1074,17 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | Docs | Javadoc of `RestAuthorizationFilter`, `RestAuthenticationFilter`, `RestJCustosVersionFilter` and `SessionBootstrap`; `docs/dx/5-minute-setup-rest.md` (table of the resolver methods); `docs/skills/claude/jcustos-rest/SKILL.md`; `FEATURES.md`. |
 | Tests | `RestVersionDriftHttpTest` (9, new, loopback `HttpServer`, real `InMemoryJCustosVersionStore`): a drifted session is refused by a chain with only `RestAuthorizationFilter` and by one with only `RestAuthenticationFilter`; with `RestJCustosVersionFilter` in front exactly one `SessionStale`; a current session passes every chain; without a registered store nothing is checked. Without the change the two single-filter cases serve the drifted session. |
 
+### The strict revocation mode refuses while the session store is down (SC084, CWE-636, CWE-613, decisions SC084-D1, SC084-D2)
+
+| Area | Change |
+|---|---|
+| Cause | A `SessionStore` whose `findById` threw switched the REST revocation check off in every mode - also with `requireRecord(true)`, whose Javadoc and `docs/security/deployment/cluster.md` promise that a session id without a record is refused on every node. A revoked session's token was served for the length of the outage, and for a resolver without `SessionMetadata` the SB60 lifetime fallback to the record was lost with it. No setting refused instead. `VaadinSessionRevocation` behaved the same and wrote one WARN line per checked request. |
+| `StoreFailurePolicy` (`jCustos-core`, `eu.jsentinel.jcustos.session`), new API | Experimental enum, `@since 00.87.00`: `PROCEED` (skip the check, the request goes on) and `REFUSE` (refuse the request, audit `SessionInvalidated(StoreUnavailable)`). Shared by both adapters. |
+| `RestSessionRevocation` (`jCustos-rest`), behaviour change | New `onStoreFailure(StoreFailurePolicy)` and `storeFailurePolicy()`; `reset()` clears the explicit policy. Without an explicit policy the default mode keeps `PROCEED` (JS-SEC-131, unchanged) and `requireRecord(true)` implies `REFUSE` (SC084-D1); an explicit policy takes precedence. With `REFUSE` all three filters and `allow(...)` answer through the decision mapper with `Unauthenticated(session-store-unavailable)` (`DECISION_REASON_STORE_UNAVAILABLE`) - `401` with the configured challenge - and audit `SessionInvalidated` with `REASON_STORE_UNAVAILABLE` (`StoreUnavailable`), bundled per session reference by `RestRefusalAudit` (SC084-D2). The session's assurance is kept: the session is not known to have ended. The WARN line `rest/session-revocation-store-failed` names the policy applied and, with `PROCEED`, that the record-based lifetime check is skipped too. |
+| `VaadinSessionRevocation` (`jCustos-vaadin`), new API | `onStoreFailure(StoreFailurePolicy)` and `storeFailurePolicy()`, default `PROCEED` (unchanged). With `REFUSE` a client message, a push message, a download, an upload or a navigation of a session with a bound subject ends the session as a revocation does (subject dropped, `SessionInvalidated(StoreUnavailable)`, Vaadin session closed, HTTP session invalidated). The WARN line is written at most once per minute with the number of failures so far, instead of once per request. |
+| Docs | Javadoc of `RestSessionRevocation`, `RestSessionLifetime`, `VaadinSessionRevocation` and `SessionLifetimeListener`; `docs/security/deployment/cluster.md`; `docs/dx/5-minute-setup-rest.md`; `README.md` and `FEATURES.md` (revocation rows). |
+| Tests | `RestSessionRevocationStoreFailureTest` (10, new; a real `InMemorySessionStore` behind a JDK proxy that throws on demand, one case over a loopback `HttpServer`): the policy resolution; `requireRecord(true)` with the store answering is unchanged; with the store down `ACTIVE`, `REVOKED` and unknown ids are refused with `401` and the reason `session-store-unavailable`, through the authentication, authorisation and version filter; three refusals give one `SessionInvalidated(StoreUnavailable)` at once and a count of three after the flush; the assurance survives; `PROCEED` serves and counts the warning; the default mode is unchanged; a resolver without metadata is served past the absolute lifetime with `PROCEED` and refused with `REFUSE`. `VaadinSessionStoreFailurePipelineTest` (4, new): with `REFUSE` a client message and a push message end the session and the RPC does not run; with `PROCEED` ten client messages are served and the warning writes at most one line. Without the change the strict mode serves the revoked session while the store is down, and no Vaadin session can be ended. |
+
 ### A drifted REST session loses its step-up assurance (SC083, CWE-613)
 
 | Area | Change |
@@ -3097,6 +3108,8 @@ maintainer's confirmation:
 | SC076-D1 (`847e682a`) | Is an explicit `JwtSigner` per client (`PrivateKeyJwt.withSigner`) added now? | (b) Deferred; two providers fail closed with `oauth2/jwt-signer-ambiguous` (recommended, proposed) |
 | SC077-D1 (`2ba4bd02`) | Is a response without `token_type` or `issued_token_type` refused in future? | (c) Not in 00.87.00 (an absent field is accepted with one WARN, every explicit foreign or non-string value is refused); strict by default from 00.88.00 with an explicit opt-out (recommended, proposed) |
 | SC078-D1 (`7db5dda0`) | Which header does an unannotated method of a propagation wrapper see? | (c) None, except through `this` from an annotated method of the same generated wrapper instance (scope owner) (recommended, proposed) |
+| SC084-D1 (`027d5c99`) | Does the strict mode `requireRecord(true)` refuse a REST request while the `SessionStore` fails, without a further setting? | (a) Yes, `requireRecord(true)` implies `StoreFailurePolicy.REFUSE`; an explicit `onStoreFailure(...)` takes precedence (recommended, proposed) |
+| SC084-D2 (`5027163e`) | Which audit event does a request refused because of a failed `SessionStore` leave? | (a) `SessionInvalidated` with the reason `StoreUnavailable`, bundled per session reference by `RestRefusalAudit`; the assurance is kept (recommended, proposed) |
 | SC079-D1 (`184fd7c6`) | Where is the security-version drift of a REST session checked when no `RestJCustosVersionFilter` is in the chain? | (c) In `RestAuthorizationFilter` and `RestAuthenticationFilter` themselves, after revocation and lifetime; the version filter stays optional (recommended, proposed) |
 
 ## Upgrading
@@ -5137,3 +5150,12 @@ deploying, check:
   `TotpRestHandler.builder().clock(...)` and `WebAuthnRestHandler.builder(...).clock(...)` when it
   is not the system clock. Revoke with `record.revokedAt(now)`, never with
   `withStatus(SessionStatus.REVOKED)`.
+- **The strict REST revocation mode refuses while the session store is down (SC084, decision
+  SC084-D1), behaviour change.** With `RestSessionRevocation.requireRecord(true)` a
+  `SessionStore` that throws now refuses every request that carries a session id - `401`, reason
+  `session-store-unavailable`, audit `SessionInvalidated(StoreUnavailable)` - instead of serving
+  it without the revocation check. A deployment that prefers availability over a reliable
+  revocation during an outage sets `RestSessionRevocation.onStoreFailure(StoreFailurePolicy.PROCEED)`.
+  The default mode (`requireRecord(false)`) and `VaadinSessionRevocation` keep `PROCEED`; choose
+  `onStoreFailure(StoreFailurePolicy.REFUSE)` there for several nodes. SIEM rules on
+  `SessionInvalidated` see the new reason.

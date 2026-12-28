@@ -105,7 +105,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       security-version snapshot and a bound token credential;</li>
  *   <li>emits a {@link SessionExpired} audit event with an {@code IdleTimeout} or
  *       {@code AbsoluteLifetimeExceeded} reason, or {@code SessionInvalidated} with the
- *       reason {@code Revoked};</li>
+ *       reason {@code Revoked} - or {@code StoreUnavailable} when the session store could not
+ *       be read and {@code VaadinSessionRevocation.onStoreFailure(StoreFailurePolicy.REFUSE)}
+ *       is set (SC084, since 00.87.00);</li>
  *   <li>closes the Vaadin session and invalidates the HTTP session - on a navigation as well
  *       as on a client message, whatever the reason (SB63; until 00.84.30 a navigation closed
  *       the session for a revocation only and left it open, anonymous and with all its other
@@ -547,11 +549,20 @@ public class SessionLifetimeListener
   /**
    * Why a session ends: whose subject to drop and what to audit.
    *
-   * @param reason the {@link SessionExpired} reason, or {@code null} for a revoked session
+   * @param reason      the {@link SessionExpired} reason, or the {@code SessionInvalidated}
+   *                    reason when {@code invalidated}
+   * @param invalidated whether the store side ended the session - revoked, or the store could
+   *                    not be read under {@code StoreFailurePolicy.REFUSE} (SC084)
    */
-  private record Ending(String subjectId, String sessionId, String reason) {
-    boolean revoked() {
-      return reason == null;
+  private record Ending(String subjectId, String sessionId, String reason, boolean invalidated) {
+
+    /** A session past its lifetime, audited as {@link SessionExpired}. */
+    Ending(String subjectId, String sessionId, String reason) {
+      this(subjectId, sessionId, reason, false);
+    }
+
+    static Ending invalidated(String subjectId, String sessionId, String reason) {
+      return new Ending(subjectId, sessionId, reason, true);
     }
 
     /** SC058 (JS-SEC-117, CWE-532): the session id is the raw servlet id; only its reference. */
@@ -602,8 +613,10 @@ public class SessionLifetimeListener
     // resolver's id, else the record's, else the identity handle.
     Optional<VaadinSessionRevocation.Revoked> revoked = VaadinSessionRevocation.revocationOf(session);
     if (revoked.isPresent()) {
-      return Optional.of(new Ending(
-          VaadinSessionRevocation.auditSubjectId(revoked.get().recordSubjectId()), sessionId, null));
+      // SC084: also a store that could not be read under StoreFailurePolicy.REFUSE
+      return Optional.of(Ending.invalidated(
+          VaadinSessionRevocation.auditSubjectId(revoked.get().recordSubjectId()), sessionId,
+          revoked.get().reason()));
     }
 
     Instant createdAt = sessionCreatedAt(session);
@@ -649,8 +662,8 @@ public class SessionLifetimeListener
 
   private static void enforce(VaadinSession session, Ending ending) {
     SessionTermination.clearIdentity(session);
-    if (ending.revoked()) {
-      VaadinSessionRevocation.auditRevoked(ending.subjectId(), ending.sessionId());
+    if (ending.invalidated()) {
+      VaadinSessionRevocation.auditInvalidated(ending.subjectId(), ending.sessionId(), ending.reason());
     } else {
       audit(ending.subjectId(), ending.reason());
     }

@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.session.vaadin;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
 import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.audit.SessionRef;
@@ -29,6 +30,7 @@ import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SessionStore;
+import eu.jsentinel.jcustos.session.StoreFailurePolicy;
 import com.vaadin.flow.internal.CurrentInstance;
 import com.vaadin.flow.server.VaadinSession;
 import com.vaadin.flow.server.VaadinSessionState;
@@ -106,7 +108,22 @@ import static java.util.Objects.requireNonNull;
  * login.
  *
  * <p>Sessions the application never recorded are not affected: without a record under the
- * current session id or its reference there is nothing to revoke. The check only reads the
+ * current session id or its reference there is nothing to revoke.
+ *
+ * <p><strong>A store that cannot be read (SC084, CWE-636, since 00.87.00).</strong> What a
+ * {@link SessionStore#findById(SessionId)} that throws means is set by
+ * {@link #onStoreFailure(StoreFailurePolicy)}. The default is
+ * {@link StoreFailurePolicy#PROCEED}: an unreachable store must not log every user out, so the
+ * check is skipped and the lifetime and drift checks still run - a revocation triggered on
+ * another node is then not recognised until the store answers again (a revocation through
+ * {@link #revoke(SessionRecord)} ends the live session on its own node regardless of the
+ * store). With {@link StoreFailurePolicy#REFUSE} the checked request of a session with a
+ * bound subject ends that session, as a revocation does, and {@code SessionInvalidated} is
+ * audited with the reason {@value #REASON_STORE_UNAVAILABLE}. Either way the failure is
+ * logged at most once per {@link SafeAuditPublisher#WARNING_INTERVAL}, with the number of
+ * failures so far; until 00.87.00 it was one line per checked request.
+ *
+ * <p>The check only reads the
  * store. It never writes a record - not even the last-activity instant - because
  * {@link SessionStore} offers no atomic update, and a read-modify-write on the request path
  * could bring back a record an administrator removed in the same moment.
@@ -167,6 +184,15 @@ public final class VaadinSessionRevocation {
   public static final String REASON_LOGOUT_ALL_SESSIONS = "LogoutAllSessions";
 
   /**
+   * Audit reason of a session that was ended because the session store could not be read and
+   * the {@linkplain #storeFailurePolicy() policy} is {@link StoreFailurePolicy#REFUSE} (SC084).
+   * Not {@value #REASON_REVOKED}: whether the session was revoked is not known.
+   *
+   * @since 00.87.00
+   */
+  public static final String REASON_STORE_UNAVAILABLE = "StoreUnavailable";
+
+  /**
    * Session attribute that remembers under which HTTP session id the record of this session
    * was last found in the store. A record missing under that very id was removed, which is
    * how the default revoke of the session-management route works.
@@ -174,6 +200,17 @@ public final class VaadinSessionRevocation {
   static final String RECORD_SEEN_ATTRIBUTE = "eu.jsentinel.jcustos.session.recordSeenUnder";
 
   private static final AtomicReference<SessionStore> STORE = new AtomicReference<>();
+
+  /** SC084: what a store that throws means; {@link StoreFailurePolicy#PROCEED} by default. */
+  private static final AtomicReference<StoreFailurePolicy> STORE_FAILURE_POLICY =
+      new AtomicReference<>(StoreFailurePolicy.PROCEED);
+
+  /**
+   * SC084 (CWE-779): a store outage must not write one line per checked request; the line
+   * carries the number of failures so far instead.
+   */
+  static final RateLimitedWarning STORE_FAILURES =
+      new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
 
   /**
    * Publishes the {@code SessionInvalidated} of an ended session (SC088, since 00.87.00): a
@@ -271,6 +308,31 @@ public final class VaadinSessionRevocation {
   }
 
   /**
+   * Sets what a session store that throws means for the checked request (SC084, CWE-636,
+   * CWE-613). {@link StoreFailurePolicy#PROCEED} (the default): the revocation check is
+   * skipped and the session goes on. {@link StoreFailurePolicy#REFUSE}: the session is ended
+   * as a revoked one is, and audited with {@value #REASON_STORE_UNAVAILABLE}. Deployments with
+   * several nodes that rely on revocation choose {@code REFUSE}. The setting is process-wide,
+   * as the store is.
+   *
+   * @param policy the policy; {@code null} restores {@link StoreFailurePolicy#PROCEED}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static void onStoreFailure(StoreFailurePolicy policy) {
+    STORE_FAILURE_POLICY.set(policy == null ? StoreFailurePolicy.PROCEED : policy);
+  }
+
+  /**
+   * @return the policy in force when the session store throws
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static StoreFailurePolicy storeFailurePolicy() {
+    return STORE_FAILURE_POLICY.get();
+  }
+
+  /**
    * Test helper of this package: forgets the registered store and every tracked session.
    * Package-private since the exit review of 00.84.00 (XR09-5) - as a public method it let
    * any code switch the check off for the whole process. Tests elsewhere call
@@ -278,6 +340,7 @@ public final class VaadinSessionRevocation {
    */
   static void reset() {
     STORE.set(null);
+    STORE_FAILURE_POLICY.set(StoreFailurePolicy.PROCEED);
     LIVE.clear();
     synchronized (PENDING) {
       PENDING_SUBJECT_LOGOUTS.clear();
@@ -760,7 +823,8 @@ public final class VaadinSessionRevocation {
    * to the current thread with its lock held.
    *
    * @return the revocation when the record of the session says it was revoked - or when the
-   *     record this session was seen with has gone; empty otherwise
+   *     record this session was seen with has gone, or when the store failed and the policy is
+   *     {@link StoreFailurePolicy#REFUSE} (SC084); empty otherwise
    */
   static Optional<Revoked> revocationOf(VaadinSession session) {
     SessionStore store = STORE.get();
@@ -780,11 +844,7 @@ public final class VaadinSessionRevocation {
         record = store.findById(SessionId.of(sessionId));
       }
     } catch (RuntimeException storeFailure) {
-      // An unreachable store must not log every user out; lifetime and drift checks still run.
-      // JS-SEC-117 (CWE-532): the class only - the message can name the id the store was asked for.
-      HasLogger.staticLogger().warn("Session revocation check skipped, the SessionStore failed: {}",
-          storeFailure.getClass().getName());
-      return Optional.empty();
+      return storeFailed(storeFailure.getClass().getName());
     }
     if (record.isPresent()) {
       session.setAttribute(RECORD_SEEN_ATTRIBUTE, sessionId);
@@ -798,16 +858,59 @@ public final class VaadinSessionRevocation {
   }
 
   /**
+   * SC084 (CWE-636, CWE-613): the store failed for the current session. With
+   * {@link StoreFailurePolicy#PROCEED} an unreachable store must not log every user out, and
+   * the lifetime and drift checks still run; with {@link StoreFailurePolicy#REFUSE} the
+   * session ends. Logged at most once per interval, with the number of failures so far.
+   *
+   * @param failureType the class name of what the store threw - JS-SEC-117 (CWE-532): never
+   *                    its message, which can name the id the store was asked for
+   */
+  private static Optional<Revoked> storeFailed(String failureType) {
+    StoreFailurePolicy policy = STORE_FAILURE_POLICY.get();
+    STORE_FAILURES.occurred(count -> HasLogger.staticLogger().warn(policy == StoreFailurePolicy.REFUSE
+            ? "Session revocation check failed, the SessionStore threw {}; the session is ended "
+              + "(StoreFailurePolicy.REFUSE) - {} failure(s) so far"
+            : "Session revocation check skipped, the SessionStore threw {}; the session goes on "
+              + "(StoreFailurePolicy.PROCEED) - {} failure(s) so far",
+        failureType, count));
+    return policy == StoreFailurePolicy.REFUSE
+        ? Optional.of(new Revoked(null, REASON_STORE_UNAVAILABLE))
+        : Optional.empty();
+  }
+
+  /**
    * A revocation found by {@link #revocationOf(VaadinSession)}.
    *
    * @param recordSubjectId the subject id of the revoked session record; {@code null} when the
-   *                        record has gone since the session was seen with it
+   *                        record has gone since the session was seen with it, or when the
+   *                        store could not be read
+   * @param reason          the reason the {@code SessionInvalidated} is audited with:
+   *                        {@value #REASON_REVOKED}, or {@value #REASON_STORE_UNAVAILABLE}
    */
-  record Revoked(String recordSubjectId) {
+  record Revoked(String recordSubjectId, String reason) {
+
+    /** A revocation the store reports, audited with {@value #REASON_REVOKED}. */
+    Revoked(String recordSubjectId) {
+      this(recordSubjectId, REASON_REVOKED);
+    }
   }
 
   static void auditRevoked(String subjectId, String sessionId) {
     audit(subjectId, sessionId, REASON_REVOKED);
+  }
+
+  /**
+   * Audits {@code SessionInvalidated} with {@code reason} for a session the per-request check
+   * ends - a revoked one ({@value #REASON_REVOKED}) or one whose store could not be read
+   * ({@value #REASON_STORE_UNAVAILABLE}, SC084).
+   *
+   * @param subjectId the subject id to audit; {@code null} is audited as empty
+   * @param sessionId the raw session id; only its reference is audited
+   * @param reason    the audit reason; non-null
+   */
+  static void auditInvalidated(String subjectId, String sessionId, String reason) {
+    audit(subjectId, sessionId, requireNonNull(reason, "reason"));
   }
 
   /**
