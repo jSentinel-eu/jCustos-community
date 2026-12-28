@@ -158,10 +158,11 @@ interface, so a lambda answers `resolveSubject` and nothing else.
 | `.timeout(...)`, `.absoluteLifetime(...)`, `.policy(...)`, or `.storeBacked(...)` with the secure default | `resolveSessionMetadata` | no idle timeout; the absolute lifetime only from the `createdAt` of a record that `resolveSessionId` finds, otherwise none | `rest/session-lifetime-inert` |
 | no `.sessions(...)`, or an empty `.sessions(s -> {})` - the secure default (since 00.87.00, SC015) | `resolveSessionMetadata` | no lifetime check at all - a token is served for as long as the application accepts it | `rest/session-lifetime-inert` |
 | `.sessions(s -> s.lifetimeBoundByToken())` (since 00.87.00) | - | the tokens bound the lifetime; the REST filters check none | `rest/session-lifetime-delegated` (INFO) |
-| `.securityVersion(...)` | `resolveJCustosVersionContext`, plus a `RestJCustosVersionFilter` you put into the chain | no drift check — a role change does not reach existing sessions | `rest/security-version-inert` |
+| `.securityVersion(...)` | `resolveJCustosVersionContext`; since 00.87.00 (SC079) `RestAuthorizationFilter` and `RestAuthenticationFilter` check the drift themselves, a `RestJCustosVersionFilter` in front is optional | no drift check — a role change does not reach existing sessions | `rest/security-version-inert` |
 | `.storeBacked(...)` | `resolveSessionId` | no revocation | `rest/session-revocation-inert` |
 
-`rest/session-lifetime-inert` and `rest/security-version-inert` are a
+`rest/session-lifetime-inert`, `rest/security-version-inert` and, since
+00.87.00 (SC081), `rest/session-revocation-inert` are a
 WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS and an ERROR in PRODUCTION
 and STRICT, so STRICT does not start; the message names the resolver
 class and the missing method. Without `resolveSessionMetadata` the
@@ -526,7 +527,7 @@ PasswordResetService resets = ...;              // and every other credential se
 **A credential change revokes the session records, the step-up proofs and the enrolment links
 (SC045, SC046, SC047, 00.87.00).** With `.sessions(...)` the listener marks the subject's records
 in the session store `REVOKED`, so the session-store check refuses the session at its next request
-even on a route without `RestJCustosVersionFilter` (`failClosed()` still needs the version store).
+even without a version context (`failClosed()` still needs the version store).
 With `.stepUp(...)` it removes the subject's step-up assurances after every change, so a proof
 given with the old password or the revoked factor no longer satisfies a step-up. With
 `.enrolmentLinks(...)` it withdraws the open enrolment links when the account is disabled or

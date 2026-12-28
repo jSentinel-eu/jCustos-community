@@ -47,6 +47,8 @@ import java.net.http.HttpResponse;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Map;
 import java.util.Optional;
@@ -63,7 +65,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * (SL059). A real JDK {@link HttpServer} on loopback routes every request through the real
  * {@link RestAuthenticationFilter}; the session id comes from a request header.
  */
-@DisplayName("SL058/SL059: REST - a revocation in a sweeping store is refused on a fresh node")
+@DisplayName("SL058/SL059/SC080: REST - a revocation in a sweeping store is refused on a fresh node")
 class RestSweepingStoreRevocationHttpTest {
 
   private static final String SESSION_HEADER = "X-Session-Id";
@@ -138,6 +140,30 @@ class RestSweepingStoreRevocationHttpTest {
         "the REVOKED mark must outlive the first read");
   }
 
+  @Test
+  @DisplayName("SC080: retention 1 h, revoked two hours after the login - 401 on a fresh node until the lifetime ends")
+  void shortRetention_markOutlivesTheRetention() {
+    Instant login = Instant.parse("2026-12-28T08:00:00Z");
+    SettableClock clock = new SettableClock(login);
+    TimeoutSessionPolicy<Object> policy = new TimeoutSessionPolicy<>(
+        new TimeoutSessionPolicy.Config(Duration.ofMinutes(30), Duration.ofHours(8), false,
+            "/login"), clock, null);
+    store = new SweepingSessionStore(raw, policy, Duration.ofHours(1), clock, null);
+    raw.save(new SessionRecord(SessionId.of(STOLEN), CAROL, TenantId.DEFAULT, login, login,
+        JCustosVersion.INITIAL, SessionStatus.ACTIVE));
+    clock.now = login.plus(Duration.ofHours(2));
+    store.save(store.findById(SessionId.of(STOLEN)).orElseThrow().revokedAt(clock.now));
+
+    freshNode();
+
+    for (Duration later : new Duration[] {Duration.ofHours(3).plusSeconds(1),
+        Duration.ofHours(7).plusMinutes(59)}) {
+      clock.now = login.plus(later);
+      assertEquals(HttpStatus.UNAUTHORIZED.code(), send(STOLEN).statusCode(),
+          "until 00.86.00 the mark was purged one hour after the revocation: " + later);
+    }
+  }
+
   private void freshNode() {
     RestSessionRevocation.reset();
     RestSessionRevocation.useSessionStore(store);
@@ -191,6 +217,30 @@ class RestSweepingStoreRevocationHttpTest {
     @Override
     public void header(String name, String value) {
       // not needed
+    }
+  }
+
+  /** A clock the test sets. */
+  private static final class SettableClock extends Clock {
+    private volatile Instant now;
+
+    SettableClock(Instant now) {
+      this.now = now;
+    }
+
+    @Override
+    public ZoneId getZone() {
+      return ZoneOffset.UTC;
+    }
+
+    @Override
+    public Clock withZone(ZoneId zone) {
+      return this;
+    }
+
+    @Override
+    public Instant instant() {
+      return now;
     }
   }
 

@@ -17,10 +17,8 @@
 package eu.jsentinel.jcustos.rest;
 
 import eu.jsentinel.jcustos.audit.SessionRef;
-import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.session.JCustosVersionEnforcer;
-import eu.jsentinel.jcustos.session.JCustosVersionEnforcer.EnforcementOutcome;
 
 import java.util.Optional;
 
@@ -83,6 +81,21 @@ import static java.util.Objects.requireNonNull;
  * a resolver that binds the validated token would otherwise leave it on the
  * worker thread after the {@code 401}, and since this filter runs first, the
  * next request on the thread would start with it.
+ *
+ * <p>RF02, SC083 (CWE-613, CWE-770, since 00.87.00): a session refused as stale has ended - it is
+ * refused on every further request - and its assurance leaves the bounded store of the registered
+ * {@link RestAuthenticationAssurance} ({@link RestAuthenticationAssurance#forgetSessionOf}), as
+ * for a revoked or expired session. Until 00.86.00 the proofs of a drifted session stayed in the
+ * store until its age bound.
+ *
+ * <p>SC079 (CWE-613, since 00.87.00): {@link RestAuthorizationFilter} and
+ * {@link RestAuthenticationFilter} run the same drift check themselves whenever a
+ * {@code JCustosVersionStore} is registered with {@code JCustosServiceResolver} and the resolver
+ * supplies a version context, so a request chain without this filter no longer serves a drifted
+ * session. The filter remains supported - it checks routes the other two do not see, a public
+ * route or a handler called without them, and it refuses before the authorisation runs - but it
+ * is no longer required. A request this filter passes is checked once more by the next filter;
+ * a drift refused here never reaches it, so the {@code SessionStale} event is not doubled.
  *
  * <p>If the {@link RestSubjectResolver} does not surface a
  * {@link RestJCustosVersionContext} (the default), the drift check is
@@ -152,25 +165,11 @@ public final class RestJCustosVersionFilter {
     if (ctx.isEmpty()) {
       return true;
     }
-    RestJCustosVersionContext context = ctx.get();
-    // JS-SEC-117 (CWE-532, CWE-522): hash at the producer. The raw value - typically the bearer
-    // token - must not reach any audit sink; only LoggingAuditSink reduced it, the ring buffer,
-    // store-backed audit and the integrity chain kept it verbatim.
-    EnforcementOutcome outcome = enforcer.enforce(
-        context.subjectId(),
-        context.tenant(),
-        context.snapshot(),
-        sessionReference(context.sessionId()),
-        route);
-    if (outcome instanceof EnforcementOutcome.SessionStale) {
-      // JS-SEC-086: status and body come from the published mapper (body strategy included);
-      // the more specific challenge replaces the mapper's generic Bearer challenge.
-      RestDecisionContext.mapperOrDefault()
-          .apply(AuthorizationDecision.unauthenticated("session-stale"), response);
-      response.header(RestHeaders.WWW_AUTHENTICATE, SESSION_STALE_CHALLENGE);
-      return false;
-    }
-    return true;
+    // JS-SEC-117: the enforcer records the session reference, never the raw value. JS-SEC-086:
+    // the 401 renders through the published mapper. SC083 (RF02, CWE-770): a drifted session
+    // leaves the assurance store with it - the drift check the other two filters share.
+    return !RestVersionDrift.refuseIfStale(ctx.get(), enforcer, request, response,
+        RestDecisionContext.mapperOrDefault(), route);
   }
 
   /**

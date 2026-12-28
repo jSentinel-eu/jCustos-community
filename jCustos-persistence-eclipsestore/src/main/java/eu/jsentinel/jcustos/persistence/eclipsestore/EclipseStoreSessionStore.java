@@ -71,7 +71,10 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
   /**
    * How long a {@link SessionStatus#REVOKED} record is kept at the bound, counted from its
    * {@link SessionRecord#lastActivityAt()}: 30 days, the default terminal retention of
-   * {@link SweepingSessionStore}. Within it the record is never evicted for a new session.
+   * {@link SweepingSessionStore}. Within it the record is never evicted for a new session. The
+   * anchor is the instant of the revocation: every shipped revocation writes it with
+   * {@link SessionRecord#revokedAt(java.time.Instant)}, and the TOTP and WebAuthn step-up
+   * handlers take it from their configurable clock since 00.87.00 (SL059, SC080).
    */
   static final Duration REVOKED_RETENTION = SessionEvictionOrder.REVOKED_RETENTION;
 

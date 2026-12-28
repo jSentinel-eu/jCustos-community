@@ -120,12 +120,14 @@ class RestSessionRevocationBootstrapTest {
   }
 
   @Test
-  @DisplayName("XR08: a resolver that keeps the default resolveSessionId makes the wiring inert - reported as a WARNING")
+  @DisplayName("XR08, SC081: a resolver that keeps the default resolveSessionId makes the wiring inert - a WARNING in COMMUNITY_DEFAULTS")
   void resolverWithoutSessionIds_isReportedAsInert() {
     RestSubjectResolver withoutSessionIds = request -> Optional.of(
         new JCustosSubject("alice", "Alice", Set.of(new RoleName("USER")), Set.of()));
 
     JCustosRuntime runtime = bootstrap()
+        // SC081: the severity follows the mode - WARNING here, ERROR in PRODUCTION and STRICT
+        .mode(JCustosBootstrapMode.COMMUNITY_DEFAULTS)
         .subjectResolver(withoutSessionIds)
         .sessions(s -> s.storeBacked(store).timeout(Duration.ofMinutes(15)))
         .install();

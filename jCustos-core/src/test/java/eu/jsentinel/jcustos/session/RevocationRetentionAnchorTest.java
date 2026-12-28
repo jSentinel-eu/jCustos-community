@@ -105,7 +105,7 @@ class RevocationRetentionAnchorTest {
     f.store.save(again);
 
     assertEquals(T0.plus(Duration.ofHours(2)), f.raw.findById(SID).orElseThrow().lastActivityAt());
-    f.clock.now = T0.plus(Duration.ofHours(3)).plusSeconds(1);
+    f.clock.now = T0.plus(Duration.ofHours(8)).plusSeconds(1);
     assertTrue(f.store.findById(SID).isEmpty());
   }
 
@@ -210,8 +210,13 @@ class RevocationRetentionAnchorTest {
       assertEquals(SessionStatus.REVOKED, store.findById(SID).orElseThrow().status(),
           "the mark must outlive the retention counted from the login");
       assertEquals(1, store.findBySubject(TenantId.DEFAULT, ALICE).size());
+      // SC080: past the retention the mark stays until the absolute lifetime (8 h) is over
       clock.now = T0.plus(Duration.ofHours(3)).plusSeconds(1);
-      assertTrue(store.findById(SID).isEmpty(), "removed once the retention has passed");
+      assertEquals(SessionStatus.REVOKED, store.findById(SID).orElseThrow().status(),
+          "SC080: the mark must outlive the session it revokes");
+      clock.now = T0.plus(Duration.ofHours(8)).plusSeconds(1);
+      assertTrue(store.findById(SID).isEmpty(),
+          "removed once the retention and the absolute lifetime have passed");
       assertTrue(raw.findById(SID).isEmpty());
     }
   }

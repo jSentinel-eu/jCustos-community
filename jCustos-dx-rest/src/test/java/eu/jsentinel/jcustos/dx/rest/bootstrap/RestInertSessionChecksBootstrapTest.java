@@ -63,7 +63,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * registered, announced the secure default and reported nothing, in every mode. The real
  * bootstrap, real stores, no mocks.
  */
-@DisplayName("SB60, SC015 - the REST bootstrap reports a resolver that leaves lifetime or drift inert")
+@DisplayName("SB60, SC015, SC081 - the REST bootstrap reports a resolver that leaves lifetime or drift inert")
 class RestInertSessionChecksBootstrapTest {
 
   private static final String NO_TIMEOUT_POLICY = "sessions/no-timeout-policy";
@@ -320,6 +320,64 @@ class RestInertSessionChecksBootstrapTest {
     assertNone(runtime.warnings(), RestJCustosBootstrapImpl.CODE_SECURITY_VERSION_INERT);
   }
 
+  // ── SC081: the revocation check follows the same gate ──
+
+  @Test
+  @DisplayName("SC081 (1) STRICT: a resolver class with resolveSessionMetadata but without resolveSessionId refuses the start with rest/session-revocation-inert")
+  void revocationWithoutSessionIds_failsStrict() {
+    JCustosBootstrapException refused = assertThrows(JCustosBootstrapException.class,
+        () -> bootstrap(new MetadataOnlyResolver(), JCustosBootstrapMode.STRICT)
+            .denyByDefault(true)
+            .sessions(s -> s.storeBacked(new InMemorySessionStore()))
+            .install(),
+        "until 00.86.00 STRICT started with an inert revocation check");
+
+    JCustosBootstrapWarning inert =
+        single(refused.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_REVOCATION_INERT);
+    assertEquals(Severity.ERROR, inert.severity());
+    assertTrue(inert.message().contains(MetadataOnlyResolver.class.getName()), inert.message());
+    assertNone(refused.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT);
+  }
+
+  @Test
+  @DisplayName("SC081 (2) PRODUCTION: rest/session-revocation-inert is an ERROR")
+  void revocationWithoutSessionIds_isAnErrorInProduction() {
+    JCustosRuntime runtime = bootstrap(new MetadataOnlyResolver(), JCustosBootstrapMode.PRODUCTION)
+        .denyByDefault(true)
+        .sessions(s -> s.storeBacked(new InMemorySessionStore()))
+        .install();
+
+    assertEquals(Severity.ERROR,
+        single(runtime.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_REVOCATION_INERT).severity());
+  }
+
+  @Test
+  @DisplayName("SC081 (3) DEVELOPMENT and COMMUNITY_DEFAULTS: rest/session-revocation-inert stays a WARNING")
+  void revocationWithoutSessionIds_isAWarningInTheDevelopmentModes() {
+    for (JCustosBootstrapMode mode
+        : List.of(JCustosBootstrapMode.DEVELOPMENT, JCustosBootstrapMode.COMMUNITY_DEFAULTS)) {
+      resetGlobals();
+      JCustosRuntime runtime = bootstrap(new MetadataOnlyResolver(), mode)
+          .denyByDefault(true)
+          .sessions(s -> s.storeBacked(new InMemorySessionStore()))
+          .install();
+
+      assertEquals(Severity.WARNING, single(runtime.warnings(),
+          RestJCustosBootstrapImpl.CODE_SESSION_REVOCATION_INERT).severity(), mode.name());
+    }
+  }
+
+  @Test
+  @DisplayName("SC081 (4) control: STRICT starts with a resolver class that also overrides resolveSessionId")
+  void revocationWithSessionIds_startsStrict() {
+    JCustosRuntime runtime = bootstrap(new FullResolver(), JCustosBootstrapMode.STRICT)
+        .denyByDefault(true)
+        .sessions(s -> s.storeBacked(new InMemorySessionStore()))
+        .install();
+
+    assertNone(runtime.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_REVOCATION_INERT);
+  }
+
   // ── (d): the secure default ──
 
   @Test
@@ -374,6 +432,24 @@ class RestInertSessionChecksBootstrapTest {
     @Override
     public Optional<SessionId> resolveSessionId(RestRequest request) {
       return Optional.of(SessionId.of("session-row-4711"));
+    }
+  }
+
+  /**
+   * SC081: overrides resolveSubject and resolveSessionMetadata but keeps the default
+   * resolveSessionId - the only shape that escapes rest/session-lifetime-inert and reached a
+   * STRICT start with an inert revocation check.
+   */
+  private static final class MetadataOnlyResolver implements RestSubjectResolver {
+    @Override
+    public Optional<JCustosSubject> resolveSubject(RestRequest request) {
+      return Optional.of(alice());
+    }
+
+    @Override
+    public Optional<SessionMetadata> resolveSessionMetadata(RestRequest request) {
+      Instant now = Instant.now();
+      return Optional.of(new SessionMetadata("alice", now, now));
     }
   }
 

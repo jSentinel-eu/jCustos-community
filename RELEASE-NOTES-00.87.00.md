@@ -1064,6 +1064,54 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | Docs | Javadoc of `OutboundHeaderContext`, `PropagatingProxy`, `PropagateTokenProcessor`; `docs/dx/5-minute-setup-propagation.md` section 4; `FEATURES.md`. |
 | Tests | `PropagatingProxyNestedCallTest.nestedUnannotatedCall_sendsNoHeader` (two JDK `HttpServer`s, real store and `PassThroughStrategy`); `PropagateTokenProcessorUnannotatedNestedCallTest` (4, new, wrapper generated in-process): `this` delegation keeps the header, another wrapper instance and a foreign scope send none, the outer header is restored after a throw, a direct call sends none. |
 
+### The REST filters refuse a session whose security version drifted (SC079, CWE-613, decision SC079-D1)
+
+| Area | Change |
+|---|---|
+| Cause | Only `RestJCustosVersionFilter` compared a session's security version with the store. The bootstrap does not install it, `.securityVersion(...)` only registers the store, and the bootstrap diagnostic told the application to put the filter into the chain itself. A request chain of `RestAuthenticationFilter` and `RestAuthorizationFilter` alone served a session whose roles had been withdrawn until its token expired. |
+| `RestAuthorizationFilter`, `RestAuthenticationFilter` (`jCustos-rest`), behaviour change | When a `JCustosVersionStore` is registered with `JCustosServiceResolver` and the resolver supplies a `RestJCustosVersionContext`, both filters check the drift themselves: after the revocation and lifetime checks, before the role check. A drifted session is answered `401` with `WWW-Authenticate: SessionStale` through the published decision mapper and audited as `SessionStale`, as by `RestJCustosVersionFilter`. The resolver's context is asked first, so a chain without a version context pays no store lookup. A `RestJCustosVersionFilter` in front stays possible and optional; its refusal stops the chain, so a drift is audited once. |
+| Bootstrap (`jCustos-dx-rest`) | The message and fix of `rest/security-version-inert` no longer ask for a `RestJCustosVersionFilter`; the finding itself is unchanged. |
+| Docs | Javadoc of `RestAuthorizationFilter`, `RestAuthenticationFilter`, `RestJCustosVersionFilter` and `SessionBootstrap`; `docs/dx/5-minute-setup-rest.md` (table of the resolver methods); `docs/skills/claude/jcustos-rest/SKILL.md`; `FEATURES.md`. |
+| Tests | `RestVersionDriftHttpTest` (9, new, loopback `HttpServer`, real `InMemoryJCustosVersionStore`): a drifted session is refused by a chain with only `RestAuthorizationFilter` and by one with only `RestAuthenticationFilter`; with `RestJCustosVersionFilter` in front exactly one `SessionStale`; a current session passes every chain; without a registered store nothing is checked. Without the change the two single-filter cases serve the drifted session. |
+
+### A drifted REST session loses its step-up assurance (SC083, CWE-613)
+
+| Area | Change |
+|---|---|
+| Cause | `RestJCustosVersionFilter` refused a drifted session but left its entry in the assurance store: the bounded store held it until its age bound, and a proof given before the role change stayed attached to the session reference. |
+| `RestJCustosVersionFilter`, `RestAuthorizationFilter`, `RestAuthenticationFilter` | A refusal for drift calls `RestAuthenticationAssurance.forgetSessionOf(request)`, as the revocation and lifetime checks do since RF02. Without an installed assurance lookup nothing changes. |
+| Already covered | The removal of the assurances on a credential change (step 4 of the finding) is the `RevokingCredentialChangeListener.Builder.stepUp(StepUpService)` step of SC046. |
+| Tests | `RestVersionDriftHttpTest`: the version filter and both filters remove the assurance of a drifted session, a current session keeps it, a store without installed lookup is left alone. |
+
+### An inert session revocation stops STRICT (SC081, CWE-613, CWE-1188)
+
+| Area | Change |
+|---|---|
+| Cause | `.sessions(s -> s.storeBacked(store))` with a `RestSubjectResolver` that keeps the default `resolveSessionId` revokes nothing - the filters cannot name the session - but `rest/session-revocation-inert` was a WARNING in every mode, unlike its siblings `rest/session-lifetime-inert` and `rest/security-version-inert`. STRICT and PRODUCTION started with revocation switched off. |
+| `RestJCustosBootstrapImpl` (`jCustos-dx-rest`), behaviour change | `rest/session-revocation-inert` follows the same gate class as the other two inert session checks: a WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS, an ERROR in PRODUCTION and STRICT, so STRICT refuses the start. |
+| Docs | Javadoc of the diagnostic code and of `SessionBootstrap`; `docs/dx/5-minute-setup-rest.md`; `docs/skills/claude/jcustos-rest/SKILL.md`; `FEATURES.md` (diagnostics table). |
+| Tests | `RestInertSessionChecksBootstrapTest` (4 new cases): a resolver without `resolveSessionId` fails STRICT, is an ERROR in PRODUCTION and a WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS; a resolver with it starts STRICT. `RestSessionRevocationBootstrapTest.resolverWithoutSessionIds_isReportedAsInert` now names its mode. Without the change STRICT starts. |
+
+### A refusal by exception is audited (SC082, CWE-778)
+
+| Area | Change |
+|---|---|
+| Cause | A request refused because its decision could not be taken left no audit event: an evaluator that threw, a restriction that could not be resolved (two restrictions on one method, SB12) or a subject resolver that threw escaped `RestAuthorizationFilter` as an exception; the Vaadin `AuthorizationListener` did the same for a restriction that could not be resolved and for a failure while the access context was built. An attacker probing a misconfigured handler left no trace in the SIEM. |
+| `RestAuthorizationFilter` (`jCustos-rest`) | Such a failure is audited as `AccessDenied` with `Misconfigured:<exception class>` (route: the scrubbed request path; an anonymous refusal is bundled by `RestRefusalAudit`, SL206), then the exception reaches the caller unchanged. A failing audit sink does not replace the original exception. An exception of the handler after a granted decision is no refusal and leaves none. The restriction is now resolved inside the request scope, so an installed `RestOriginGuard` refuses a cross-origin request to a misconfigured handler with its `403` before the restriction is looked at. |
+| `AuthorizationListener` (`jCustos-vaadin`) | A restriction that cannot be resolved is handled like a failing evaluator (SC095): logged with a reference, audited as `Misconfigured:<exception class>` with the simple class name of the view as route, denied with a `NavigationCheckFailedException`. A failure while the access context is built is audited the same way and then rethrown. |
+| Docs | Javadoc of both classes; `docs/dx/5-minute-setup-vaadin.md` ("An access check that fails"); `FEATURES.md` (`AccessDenied` row). |
+| Tests | `RestAuthorizationFilterMisconfiguredAuditHttpTest` (8, new, loopback): a throwing evaluator, an ambiguous restriction, a throwing resolver, the subject id of a signed-in caller, a throwing handler without refusal, a throwing sink keeps the original exception, a reason without the exception message, a route scrubbed of `%0A`. `AuthorizationListenerMisconfiguredAuditBrowserlessTest` (3, new, production mode): two restrictions on a view, a throwing evaluator, an ordinary denial without `Misconfigured`. `RestAmbiguousRestrictionHttpTest` now also checks the audit. Without the change the refusals by exception leave no event. |
+
+### A revocation mark outlives the session it revokes (SC080, CWE-613; completes SL059)
+
+| Area | Change |
+|---|---|
+| Cause | SL059 anchored the retention of a `REVOKED` record at the revocation, but a retention shorter than the absolute lifetime still removed the mark while the token was valid, and a node that never saw the session served it again. The TOTP and WebAuthn step-up handlers read the system clock for the anchor, not the clock of the store and policy. |
+| `SweepingSessionStore` (`jCustos-core`), behaviour change | A `REVOKED` record is deleted only when the retention counted from the revocation has passed **and** the policy answers `AbsoluteLifetimeExceeded` for its `createdAt`; the mark is kept at least until `max(revocation + retention, login + absolute lifetime)`. A policy that judges no lifetime - one that inherits the default `evaluate` (SB28) or `NoopSessionPolicy` - keeps the retention alone, so the store stays bounded. `EXPIRED` records keep the retention alone. The warning `sessions/terminal-retention-below-lifetime` now says that `REVOKED` records are kept until the lifetime ends. |
+| `TotpRestHandler.Builder.clock(Clock)` (`jCustos-rest`), `WebAuthnRestHandler.Builder.clock(Clock)` (`jCustos-webauthn-rest`), new API | `@ExperimentalJCustosApi`, `@since 00.87.00`, default `Clock.systemUTC()`: the instant of the session end after a failed step-up (and, for WebAuthn, a foreign assurance) and, for WebAuthn, of the enrolment sessions. |
+| Docs | Javadoc of `SweepingSessionStore`, `RestSessionRevocation` and `EclipseStoreSessionStore.REVOKED_RETENTION`; `docs/security/deployment/cluster.md` (new bullet "A revocation outlives the session it revokes"); `FEATURES.md` (`SessionStore` row). |
+| Tests | `SweepingSessionStoreRevokedRetentionTest` (4, new): revoked two hours after the login with 1 h retention and 8 h lifetime, the mark stays until the lifetime ends; a late revocation keeps its retention; `EXPIRED` and a policy without lifetime keep the retention alone. `RestSweepingStoreRevocationHttpTest.shortRetention_markOutlivesTheRetention` (fresh node, `401` at 3 h and 7 h 59 min). `TotpRestStepUpRetentionHttpTest` (3, new) and `WebAuthnRestStepUpRetentionHttpTest` (3, new): the `REVOKED` record carries the instant of the handler clock (lockout and foreign assurance). `RevocationRetentionAnchorTest`, `SessionDurationOverflowTest` and `StoreBackedRegistryRevokeByStatusTest` follow the longer retention. Without the change the mark is gone after one hour. |
+
 ### The abuse detection counts an IPv6 client for its /64 (SL033)
 
 | Area | Change |
@@ -3049,6 +3097,7 @@ maintainer's confirmation:
 | SC076-D1 (`847e682a`) | Is an explicit `JwtSigner` per client (`PrivateKeyJwt.withSigner`) added now? | (b) Deferred; two providers fail closed with `oauth2/jwt-signer-ambiguous` (recommended, proposed) |
 | SC077-D1 (`2ba4bd02`) | Is a response without `token_type` or `issued_token_type` refused in future? | (c) Not in 00.87.00 (an absent field is accepted with one WARN, every explicit foreign or non-string value is refused); strict by default from 00.88.00 with an explicit opt-out (recommended, proposed) |
 | SC078-D1 (`7db5dda0`) | Which header does an unannotated method of a propagation wrapper see? | (c) None, except through `this` from an annotated method of the same generated wrapper instance (scope owner) (recommended, proposed) |
+| SC079-D1 (`184fd7c6`) | Where is the security-version drift of a REST session checked when no `RestJCustosVersionFilter` is in the chain? | (c) In `RestAuthorizationFilter` and `RestAuthenticationFilter` themselves, after revocation and lifetime; the version filter stays optional (recommended, proposed) |
 
 ## Upgrading
 
@@ -5063,3 +5112,28 @@ deploying, check:
   header of an enclosing annotated call of another gateway. Annotate a method that must send a
   token; delegation through `this` within a generated `<Type>Propagating` keeps working.
   Recompile consumers of the annotation processor.
+- **REST drift check in the filters (SC079, decision SC079-D1), behaviour change.** With a
+  registered `JCustosVersionStore` and a resolver that supplies `resolveJCustosVersionContext`,
+  `RestAuthorizationFilter` and `RestAuthenticationFilter` answer a drifted session with `401`
+  and `WWW-Authenticate: SessionStale` themselves; a chain without `RestJCustosVersionFilter`
+  no longer serves it. Clients must sign in again after a role change, as with the version
+  filter. The filter in front stays optional; it removes nothing.
+- **A drifted session loses its assurance (SC083).** After a `SessionStale` refusal a step-up
+  is needed again on the new session.
+- **`rest/session-revocation-inert` is an ERROR in PRODUCTION and STRICT (SC081), behaviour
+  change.** A `.storeBacked(...)` configuration with a resolver that keeps the default
+  `resolveSessionId` - every lambda resolver - no longer starts in STRICT. Override
+  `resolveSessionId` in a resolver class, or drop `.storeBacked(...)`.
+- **Refusals by exception are audited (SC082).** A REST or Vaadin request refused because a
+  restriction could not be resolved or evaluated, or a resolver threw, now leaves `AccessDenied`
+  with `Misconfigured:<exception class>`; the exception still reaches the caller. SIEM rules
+  counting `AccessDenied` see these events. A cross-origin request to a misconfigured REST
+  handler is answered by an installed `RestOriginGuard` with `403` before the restriction is
+  resolved.
+- **`REVOKED` records are kept until the absolute lifetime ends (SC080), behaviour change.**
+  `SweepingSessionStore` keeps a revoked record for at least
+  `max(revocation + retention, login + absolute lifetime)`; a store with a short retention holds
+  more records than before. Pass the clock of the store and policy to
+  `TotpRestHandler.builder().clock(...)` and `WebAuthnRestHandler.builder(...).clock(...)` when it
+  is not the system clock. Revoke with `record.revokedAt(now)`, never with
+  `withStatus(SessionStatus.REVOKED)`.

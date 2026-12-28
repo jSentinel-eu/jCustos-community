@@ -65,6 +65,20 @@ import java.util.function.Supplier;
  *       terminal now (SL059).</li>
  * </ul>
  *
+ * <p><strong>A {@code REVOKED} mark outlives the session (SC080, CWE-613, since 00.87.00).</strong>
+ * A revocation by status is only as good as the mark: a node that never saw the session finds no
+ * record once it is gone and serves the token again, unless
+ * {@code RestSessionRevocation.requireRecord(true)} is set. A {@code REVOKED} record is therefore
+ * deleted only when the retention counted from the revocation has passed <em>and</em> the
+ * session's absolute lifetime is over - the policy answers
+ * {@link SessionPolicyDecision.AbsoluteLifetimeExceeded} for its {@code createdAt}. The mark is
+ * kept at least until {@code max(revocation + retention, login + absolute lifetime)}; a token must
+ * not live longer than the absolute lifetime of the policy. Until 00.86.00 a retention shorter
+ * than the lifetime removed the mark while the token was still valid. A policy that does not
+ * judge lifetimes - one that inherits the default {@code evaluate} (SB28) or a
+ * {@link NoopSessionPolicy} - keeps the retention alone, so the store cannot grow without bound.
+ * {@code EXPIRED} records are no revocation and keep the retention alone as well.
+ *
  * <p><strong>Writes sweep too (SL053, CWE-770, since 00.87.00).</strong> Until 00.87.00 only
  * the read paths swept, and a record nobody read again - the session of a browser that went
  * away, in a wiring whose administration views read another reference of the store - stayed
@@ -149,6 +163,8 @@ public final class SweepingSessionStore implements SessionStore {
   /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
   private final SafeAuditPublisher audit = new SafeAuditPublisher(SweepingSessionStore.class);
   private final boolean recordIdleExpiry;
+  /** SC080: whether the policy judges the absolute lifetime that bounds a REVOKED mark. */
+  private final boolean lifetimeBoundsRevocation;
 
   /**
    * Decorates {@code delegate} with the {@link #DEFAULT_TERMINAL_RETENTION},
@@ -177,8 +193,10 @@ public final class SweepingSessionStore implements SessionStore {
    *                          keeps terminal records for good (SL058; until
    *                          00.87.00 every read of such a record threw). A value
    *                          shorter than the absolute lifetime of a
-   *                          {@link TimeoutSessionPolicy} is logged as the warning
-   *                          {@value #RETENTION_BELOW_LIFETIME} (SL059)
+   *                          {@link TimeoutSessionPolicy} is logged as
+   *                          {@value #RETENTION_BELOW_LIFETIME} (SL059); since 00.87.00
+   *                          (SC080) a {@code REVOKED} record is never removed before the
+   *                          absolute lifetime of its session is over, whatever the retention
    * @param clock             time source — fixed clocks make testing deterministic
    * @param auditService      audit sink, or {@code null} to resolve from
    *                          {@link JCustosServiceResolver} on each event
@@ -194,7 +212,10 @@ public final class SweepingSessionStore implements SessionStore {
                                JCustosAuditService auditService, boolean recordIdleExpiry) {
     this.delegate = Objects.requireNonNull(delegate, "delegate");
     this.policy = Objects.requireNonNull(policy, "policy");
-    if (SessionPolicies.inheritsDefaultEvaluate(policy)) {
+    boolean inheritsDefaultEvaluate = SessionPolicies.inheritsDefaultEvaluate(policy);
+    this.lifetimeBoundsRevocation = !inheritsDefaultEvaluate
+        && !(policy instanceof NoopSessionPolicy<?>);
+    if (inheritsDefaultEvaluate) {
       // SB28 (CWE-613): the sweep asks only evaluate(SessionMetadata); a policy that inherits
       // the default never expires a record, so say so once, when the store is built.
       HasLogger.staticLogger().warn(
@@ -328,18 +349,19 @@ public final class SweepingSessionStore implements SessionStore {
   }
 
   /**
-   * SL059 (CWE-613): a revocation by status lasts only as long as the retention. A retention
-   * shorter than the absolute lifetime lets a revoked session outlive its mark, so a node that
-   * never saw it serves it again. Logged once, when the store is built.
+   * SL059 (CWE-613): a retention shorter than the absolute lifetime. Since 00.87.00 (SC080) the
+   * store keeps a {@code REVOKED} record until the absolute lifetime of its session is over, so
+   * the mark no longer ends before the session; the retention of {@code EXPIRED} records and the
+   * size of the store follow the shorter value. Logged once, when the store is built.
    */
   private static void warnIfRetentionBelowLifetime(SessionPolicy<?> policy, Duration retention) {
     if (policy instanceof TimeoutSessionPolicy<?> timeout
         && retention.compareTo(timeout.config().absoluteLifetime()) < 0) {
-      HasLogger.staticLogger().warn("{}: SweepingSessionStore keeps REVOKED and EXPIRED records for"
-              + " {} only, but sessions live up to {}; a session revoked by status can outlive its"
-              + " mark, and a node that never saw it serves it again unless"
-              + " RestSessionRevocation.requireRecord(true) is set. Keep the retention at least as"
-              + " long as the absolute lifetime", RETENTION_BELOW_LIFETIME, retention,
+      HasLogger.staticLogger().warn("{}: SweepingSessionStore keeps terminal records for {} only,"
+              + " but sessions live up to {}; REVOKED records are kept until the absolute"
+              + " lifetime of their session is over (SC080), so the store holds them up to {}."
+              + " Keep the retention at least as long as the absolute lifetime",
+          RETENTION_BELOW_LIFETIME, retention, timeout.config().absoluteLifetime(),
           timeout.config().absoluteLifetime());
     }
   }
@@ -411,11 +433,28 @@ public final class SweepingSessionStore implements SessionStore {
     // lastActivityAt of a terminal record no longer advances.
     // SL058 (CWE-190, CWE-636): no Instant.plus - a retention beyond the time line, such as
     // ChronoUnit.FOREVER, keeps the record instead of failing every read of it.
-    if (SessionDurations.elapsedBeyond(record.lastActivityAt(), now, terminalRetention)) {
+    if (SessionDurations.elapsedBeyond(record.lastActivityAt(), now, terminalRetention)
+        && !revocationOutlivesTheSession(record, now)) {
       delegate.delete(record.sessionId());
       return Optional.empty();
     }
     return Optional.of(record);
+  }
+
+  /**
+   * SC080 (CWE-613): a {@code REVOKED} mark stays while the session's absolute lifetime is not
+   * over - a node that never saw the session would serve its token again without the mark. The
+   * policy is asked about the record's {@code createdAt} with the read instant as last activity,
+   * so only the absolute lifetime can end it.
+   */
+  private boolean revocationOutlivesTheSession(SessionRecord record, Instant now) {
+    if (record.status() != SessionStatus.REVOKED || !lifetimeBoundsRevocation) {
+      return false;
+    }
+    Instant lastActivity = now.isBefore(record.createdAt()) ? record.createdAt() : now;
+    SessionPolicyDecision decision = policy.evaluate(new SessionMetadata(
+        record.subjectId().value(), record.createdAt(), lastActivity));
+    return !(decision instanceof SessionPolicyDecision.AbsoluteLifetimeExceeded);
   }
 
   /**

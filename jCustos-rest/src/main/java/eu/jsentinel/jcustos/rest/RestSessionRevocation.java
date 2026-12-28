@@ -115,8 +115,9 @@ import static java.util.Objects.requireNonNull;
  * record is therefore not recognised as a revocation on a node the session never reached,
  * nor for a session that fell out of the memory. Deployments with several nodes, or with
  * more concurrent sessions than the bound, revoke by status ({@code REVOKED} is kept until
- * the retention sweep) or switch on {@link #requireRecord(boolean)}, which needs no
- * memory at all. {@code SubjectClearingLogoutService} over a
+ * the retention sweep; behind a {@code SweepingSessionStore} at least until
+ * {@code max(revocation + retention, login + absolute lifetime)} since 00.87.00, SC080) or
+ * switch on {@link #requireRecord(boolean)}, which needs no memory at all. {@code SubjectClearingLogoutService} over a
  * {@code StoreBackedSubjectSessionRegistry} on the same store revokes by status since
  * 00.84.30 (SB26, SB29): {@code LogoutScope.AllSessionsOfSubject} and
  * {@code unregister} keep the records as {@code REVOKED}, an existing {@code REVOKED} record

@@ -112,6 +112,14 @@ import static java.util.Objects.requireNonNull;
  * logged under. Until 00.87.00 the exception left the listener, and Vaadin's
  * {@code InternalServerError} showed its message or root cause in the page.
  * <p>
+ * <strong>A refusal by exception is audited (SC082, CWE-778, since 00.87.00):</strong> every
+ * navigation refused because its decision could not be taken leaves an {@code AccessDenied} with
+ * the reason {@code Misconfigured:<exception class>} and the simple class name of the navigation
+ * target as route - an evaluator that throws (SC095), a restriction that cannot be resolved (more
+ * than one restriction on a class), a subject lookup of the access context that fails (its
+ * exception still escapes afterwards). A {@link DeniedErrorNavigationException} thrown after an
+ * audited denial leaves no second event.
+ * <p>
  * <strong>Serialisation (ER42, CWE-579):</strong> the listener travels with the Vaadin session
  * (it is registered on every UI) and survives Java serialisation: its collaborators are
  * transient and rebuilt on deserialisation, so the listener does not keep a UI from being
@@ -205,8 +213,17 @@ public class AuthorizationListener
     // JS-SEC-154 (CWE-862): the restriction of the navigation target AND the restriction of
     // every layout in its chain apply. Only the target used to be scanned, so
     // `@RequiresRole("ADMIN")` on a parent layout protected none of its child routes.
-    List<RouteRestrictionResolver.Restriction> restrictions =
-        restrictionResolver.resolve(navigationTarget, layouts);
+    List<RouteRestrictionResolver.Restriction> restrictions;
+    try {
+      restrictions = restrictionResolver.resolve(navigationTarget, layouts);
+    } catch (RuntimeException resolveFailure) {
+      // SC082 (CWE-778): a restriction that cannot be resolved - more than one restriction on a
+      // class, a binding that names no evaluator - is a route-dependent check that failed: the
+      // navigation is denied with a reference and audited as Misconfigured, as SC095 does for an
+      // evaluator. Until 00.86.00 the exception escaped without an audit event.
+      failClosedOnCheckFailure(event, null, navigationTarget.getSimpleName(), resolveFailure);
+      return;
+    }
     if (restrictions.isEmpty()) {
       // JS-SEC-024 (CWE-862): no security annotation — allow-by-omission unless
       // deny-by-default is enabled (then fail closed unless @PublicRoute).
@@ -214,7 +231,16 @@ public class AuthorizationListener
       return;
     }
 
-    AccessContext context = contextFactory.create(event);
+    AccessContext context;
+    try {
+      context = contextFactory.create(event);
+    } catch (RuntimeException contextFailure) {
+      // SC082 (CWE-778): the subject lookup of the access context does not depend on the route
+      // and still escapes to the session's error handler (XR05) - but the refused navigation is
+      // audited first, as Misconfigured without a subject id
+      auditMisconfigured(null, navigationTarget.getSimpleName(), contextFailure);
+      throw contextFailure;
+    }
     EvaluatedDecision granted = null;
     for (RouteRestrictionResolver.Restriction restriction : restrictions) {
       EvaluatedDecision evaluated;
@@ -224,7 +250,9 @@ public class AuthorizationListener
         // SC095 (CWE-209, CWE-497): a route-dependent check that fails denies the navigation
         // (fail closed) - with a reference, never with the exception. Vaadin's router would
         // render InternalServerError with its message or root cause, in production mode too.
-        failClosedOnCheckFailure(event, context, checkFailure);
+        failClosedOnCheckFailure(event,
+            context.subject().map(JCustosSubject::subjectId).orElse(null),
+            context.resourceName(), checkFailure);
         return;
       }
 
@@ -281,20 +309,36 @@ public class AuthorizationListener
    * stays: when that error view is the navigation in progress, the navigation is aborted with
    * {@link DeniedErrorNavigationException}.
    * <p>
+   * SC082 (CWE-778, since 00.87.00): a restriction of the route that cannot be resolved - more
+   * than one restriction on a class, a binding that names no evaluator - takes the same path,
+   * without a subject id (none is resolved yet). Until 00.86.00 its exception escaped without an
+   * audit event.
+   * <p>
    * Failures that do not depend on the route - the subject store of
    * {@code SessionLifetimeListener}, the version store of {@code JCustosVersionEnforcerListener},
    * the subject lookup of the access context - are not caught here; they escape the router
-   * and reach the session's error handler, which shows a reference as well (XR05).
+   * and reach the session's error handler, which shows a reference as well (XR05). Since
+   * 00.87.00 (SC082) a failing subject lookup of the access context is audited as
+   * {@code Misconfigured:<exception class>} before it escapes.
    */
-  private void failClosedOnCheckFailure(BeforeEnterEvent event, AccessContext context,
+  private void failClosedOnCheckFailure(BeforeEnterEvent event, String subjectId, String route,
                                         RuntimeException failure) {
     String reference = ErrorReference.newReference();
     logger().error("Access check for {} failed, reference {}", event.getLocation().getPath(),
         reference, failure);
-    String subjectId = context.subject().map(JCustosSubject::subjectId).orElse(null);
-    AUDIT.publish(null, () -> new AccessDenied(Instant.now(Clock.systemUTC()), subjectId,
-        context.resourceName(), AuthorizationAuditReasons.misconfigured(failure)));
+    auditMisconfigured(subjectId, route, failure);
     VaadinAccessDecisionMapper.failClosed(event, new NavigationCheckFailedException(reference));
+  }
+
+  /**
+   * SC082 (CWE-778): the {@code AccessDenied} of a navigation whose decision could not be taken,
+   * with the reason {@code Misconfigured:<exception class>} - never the message - and the route
+   * every Vaadin decision records, the simple class name of the navigation target. A failing
+   * sink is reported by the publisher and never changes the navigation.
+   */
+  private static void auditMisconfigured(String subjectId, String route, RuntimeException failure) {
+    AUDIT.publish(null, () -> new AccessDenied(Instant.now(Clock.systemUTC()), subjectId,
+        route, AuthorizationAuditReasons.misconfigured(failure)));
   }
 
   /**

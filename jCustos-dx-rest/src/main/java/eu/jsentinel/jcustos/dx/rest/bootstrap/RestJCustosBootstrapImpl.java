@@ -53,8 +53,12 @@ final class RestJCustosBootstrapImpl
     implements RestJCustosBootstrap {
 
   /**
-   * WARNING: {@code .storeBacked(...)} wires the REST revocation check, but the subject
-   * resolver keeps the default {@code resolveSessionId}, so the check never finds a session.
+   * {@code .storeBacked(...)} wires the REST revocation check, but the subject resolver keeps
+   * the default {@code resolveSessionId}, so the check never finds a session. WARNING in
+   * DEVELOPMENT and COMMUNITY_DEFAULTS, ERROR in PRODUCTION and STRICT since 00.87.00 (SC081,
+   * CWE-613), like {@value #CODE_SESSION_LIFETIME_INERT} and
+   * {@value #CODE_SECURITY_VERSION_INERT}; until 00.86.00 a WARNING in every mode, and STRICT
+   * started with an inert revocation check.
    *
    * @since 00.84.00
    */
@@ -83,13 +87,23 @@ final class RestJCustosBootstrapImpl
 
   /**
    * SB60 (CWE-613): {@code .securityVersion(...)} is configured, but the subject resolver
-   * keeps the default {@code resolveJCustosVersionContext}, so {@code RestJCustosVersionFilter}
-   * passes every request. WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS, ERROR in PRODUCTION
+   * keeps the default {@code resolveJCustosVersionContext}, so neither
+   * {@code RestAuthorizationFilter} and {@code RestAuthenticationFilter} (which check the drift
+   * themselves since 00.87.00, SC079) nor {@code RestJCustosVersionFilter} find a version context,
+   * and every request passes. WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS, ERROR in PRODUCTION
    * and STRICT.
    *
    * @since 00.84.30
    */
   static final String CODE_SECURITY_VERSION_INERT = "rest/security-version-inert";
+
+  /**
+   * SC081 (CWE-613): the one gate of the three inert session checks
+   * ({@value #CODE_SESSION_REVOCATION_INERT}, {@value #CODE_SESSION_LIFETIME_INERT},
+   * {@value #CODE_SECURITY_VERSION_INERT}) - WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS,
+   * ERROR in PRODUCTION and STRICT (JS-SEC-056).
+   */
+  private static final GateClass INERT_SESSION_CHECK = GateClass.BROKEN;
 
   /**
    * CORS allows credentials, so browsers call the API with a cookie from other origins, and no
@@ -336,7 +350,9 @@ final class RestJCustosBootstrapImpl
    * {@link RestSubjectResolver#resolveSessionId}, whose default answers "no session". A
    * resolver that keeps the default leaves the check inert - every request passes, a
    * revoked session keeps working - although the bootstrap lists the wiring. That is
-   * reported as {@value #CODE_SESSION_REVOCATION_INERT} (WARNING) since 00.84.00.
+   * reported as {@value #CODE_SESSION_REVOCATION_INERT} since 00.84.00. SC081 (CWE-613, since
+   * 00.87.00): the severity follows the same gate as the two SB60 codes - ERROR in PRODUCTION
+   * and STRICT, so STRICT does not start; until 00.86.00 it was a WARNING in every mode.
    */
   private void publishSessionStore(List<RegisteredJCustosService> services,
                                    List<JCustosBootstrapWarning> warnings) {
@@ -350,8 +366,9 @@ final class RestJCustosBootstrapImpl
         ServiceSource.SESSION_REVOCATION.value(), false));
     registeredResolverClass(services)
         .filter(resolverClass -> !overrides(resolverClass, RESOLVE_SESSION_ID))
-        .ifPresent(resolverClass -> warnings.add(new JCustosBootstrapWarning(
-            Severity.WARNING,
+        // SC081 (CWE-613): the same gate as the other inert session checks, so the three codes
+        // cannot drift apart again - an inert revocation check refuses a STRICT start
+        .flatMap(resolverClass -> INERT_SESSION_CHECK.warningIn(state.mode(),
             CODE_SESSION_REVOCATION_INERT,
             "A session store is configured, but the RestSubjectResolver "
                 + resolverClass.getName() + " does not override resolveSessionId(...): the "
@@ -359,7 +376,8 @@ final class RestJCustosBootstrapImpl
                 + "session keeps working over REST.",
             "Override RestSubjectResolver.resolveSessionId(...) to return the SessionId the "
                 + "session record is saved under, or drop .storeBacked(...) if REST does not "
-                + "record sessions - REST then revokes no session.")));
+                + "record sessions - REST then revokes no session."))
+        .ifPresent(warnings::add);
   }
 
   /**
@@ -389,7 +407,7 @@ final class RestJCustosBootstrapImpl
       // missing-rest-subject-resolver / ambiguous-rest-subject-resolver already said so
       return;
     }
-    GateClass gate = GateClass.BROKEN;
+    GateClass gate = INERT_SESSION_CHECK;
     SessionState session = state.sessionState();
     boolean metadataMissing = !overrides(resolverClass, RESOLVE_SESSION_METADATA);
     if (session.lifetimeBoundByToken() && metadataMissing) {
@@ -433,12 +451,13 @@ final class RestJCustosBootstrapImpl
           CODE_SECURITY_VERSION_INERT,
           ".securityVersion(...) is configured, but the RestSubjectResolver "
               + resolverClass.getName() + " does not override "
-              + RESOLVE_JCUSTOS_VERSION_CONTEXT + "(...): RestJCustosVersionFilter finds no "
-              + "version context and passes every request, so a role change does not reach "
-              + "existing sessions.",
+              + RESOLVE_JCUSTOS_VERSION_CONTEXT + "(...): the REST filters find no version "
+              + "context and pass every request, so a role change does not reach existing "
+              + "sessions.",
           "Override RestSubjectResolver." + RESOLVE_JCUSTOS_VERSION_CONTEXT + "(...) in a "
-              + "resolver class (a lambda cannot) and put RestJCustosVersionFilter into the "
-              + "request chain yourself - the bootstrap does not install it; or drop "
+              + "resolver class (a lambda cannot); RestAuthorizationFilter and "
+              + "RestAuthenticationFilter then refuse a drifted session themselves, a "
+              + "RestJCustosVersionFilter in front of them is optional. Or drop "
               + ".securityVersion(...).")
           .ifPresent(warnings::add);
     }

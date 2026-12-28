@@ -47,14 +47,16 @@ import java.time.Duration;
  *       {@link #policy(SessionPolicy)}, the secure default of
  *       {@link #storeBacked(SessionStore)}) needs
  *       {@code resolveSessionMetadata}; {@link #securityVersion(JCustosVersionStore)}
- *       needs {@code resolveJCustosVersionContext} and a
- *       {@code RestJCustosVersionFilter} in the request chain; revocation
+ *       needs {@code resolveJCustosVersionContext} - since 00.87.00 (SC079)
+ *       {@code RestAuthorizationFilter} and {@code RestAuthenticationFilter}
+ *       refuse a drifted session themselves, a {@code RestJCustosVersionFilter}
+ *       in front of them is optional; revocation
  *       needs {@code resolveSessionId}. A lambda resolver overrides none of
  *       them. Since 00.84.30 the bootstrap reports a missing method as
  *       {@code rest/session-lifetime-inert} or
- *       {@code rest/security-version-inert} (WARNING in DEVELOPMENT and
- *       COMMUNITY_DEFAULTS, ERROR in PRODUCTION and STRICT), next to
- *       {@code rest/session-revocation-inert};
+ *       {@code rest/security-version-inert}, since 00.87.00 (SC081)
+ *       {@code rest/session-revocation-inert} as well (WARNING in DEVELOPMENT
+ *       and COMMUNITY_DEFAULTS, ERROR in PRODUCTION and STRICT);
  *       and a session whose record {@code resolveSessionId} finds is held to
  *       the absolute lifetime of the policy even without
  *       {@code resolveSessionMetadata}.</li>

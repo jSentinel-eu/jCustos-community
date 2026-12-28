@@ -94,9 +94,11 @@ import java.util.function.Supplier;
  *       logout request, {@link #endSession(SessionId)} for a session id it knows, and
  *       {@link #logoutListener()} on a {@code LogoutService} for a logout of all sessions of a
  *       subject;</li>
- *   <li>by {@link RestAuthenticationFilter} and {@link RestAuthorizationFilter} when they refuse
- *       a request because its session was revoked or its lifetime ran out - through the lookup
- *       registered with {@link #install()} ({@link #forgetSessionOf(RestRequest)});</li>
+ *   <li>by {@link RestAuthenticationFilter}, {@link RestAuthorizationFilter} and
+ *       {@link RestJCustosVersionFilter} when they refuse a request because its session was
+ *       revoked, its lifetime ran out or its security version drifted (the drift since 00.87.00,
+ *       SC083) - through the lookup registered with {@link #install()}
+ *       ({@link #forgetSessionOf(RestRequest)});</li>
  *   <li>by the store's age bound, for a session that simply stopped being used: a full store
  *       drops the assurances older than its maximum session lifetime before it refuses a new
  *       sign-in.</li>
@@ -295,8 +297,8 @@ public final class RestAuthenticationAssurance implements AuthenticationAssuranc
   /**
    * Removes the assurance of the session of {@code request} through the lookup registered with
    * {@link #install()}, when it is a {@code RestAuthenticationAssurance} - for code that ends a
-   * REST session without holding the lookup: the REST filters when they refuse a revoked or
-   * expired session, a logout handler (RF02). Without a registered lookup nothing happens.
+   * REST session without holding the lookup: the REST filters when they refuse a revoked,
+   * expired or drifted session (the drift since 00.87.00, SC083), a logout handler (RF02). Without a registered lookup nothing happens.
    * Never throws.
    *
    * @param request the request whose session ended; non-null

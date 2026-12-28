@@ -415,6 +415,15 @@ this release; their limits therefore add up across the nodes.
   record goes first, then the oldest `ACTIVE` one; a store full of revoked records refuses the new
   session with an exception. See the `SessionStore` Javadoc; `SessionStoreContract` checks it
   since 00.85.00 (SB89).
+- **A revocation outlives the session it revokes (SL059, SC080, 00.87.00).** A revocation anchors
+  its record at the instant of the revocation (`SessionRecord.revokedAt(now)`; the TOTP and
+  WebAuthn step-up handlers take that instant from their `clock(Clock)`). `SweepingSessionStore`
+  removes a `REVOKED` record only when the retention counted from the revocation and the absolute
+  lifetime of the session have both passed, so the mark is kept at least until
+  `max(revocation + retention, login + absolute lifetime)`. A token must not live longer than the
+  absolute lifetime of the policy; a node that never saw the session otherwise serves it again
+  once the mark is gone, unless `RestSessionRevocation.requireRecord(true)` is set. Give the
+  handlers, the store and the policy one clock.
 - **Lockouts follow from counter, last failure and the caller's limits.** The store keeps a
   counter and a last-failure instant per key, as `LegacyLoginAttemptStore` does; a lockout restored from them
   survives a restart of the store as well.

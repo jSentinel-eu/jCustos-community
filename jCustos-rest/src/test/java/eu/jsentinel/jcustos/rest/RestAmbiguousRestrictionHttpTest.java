@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.rest;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.svenruppert.dependencies.core.net.HttpStatus;
+import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresRole;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
@@ -38,6 +39,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -58,13 +60,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RestAmbiguousRestrictionHttpTest {
 
   private final AtomicInteger handled = new AtomicInteger();
+  private final RecordingAuditSink audit = new RecordingAuditSink();
   private final HttpClient client = HttpClient.newHttpClient();
   private HttpServer server;
   private String base;
 
   @BeforeEach
   void start() throws IOException {
-    JCustosServiceResolver.setJCustosAuditService(new RecordingAuditSink());
+    JCustosServiceResolver.setJCustosAuditService(audit);
     server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
     server.createContext("/api/documents", this::route);
     server.start();
@@ -109,6 +112,15 @@ class RestAmbiguousRestrictionHttpTest {
       assertEquals(HttpStatus.INTERNAL_SERVER_ERROR.code(), read.statusCode());
     }
     assertEquals(0, handled.get(), "no request may reach the handler");
+    // SC082 (CWE-778): every refused request is audited as Misconfigured. The scan fails before
+    // the subject is resolved, so the refusals are anonymous and bundled per reason and client
+    // address (SL206): sum refusalCount() instead of counting events.
+    RestRefusalAudit.flushAll();
+    List<AccessDenied> denied = audit.all(AccessDenied.class);
+    assertTrue(denied.stream().allMatch(
+        event -> "Misconfigured:java.lang.IllegalStateException".equals(event.reason())), denied::toString);
+    assertEquals(4, denied.stream().mapToInt(AccessDenied::refusalCount).sum(),
+        "events: " + audit.events());
   }
 
   // ── the application side: a router that wires each endpoint with its handler class ──

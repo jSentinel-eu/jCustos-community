@@ -62,6 +62,14 @@ import java.util.concurrent.ConcurrentHashMap;
  * store of the registered {@link RestAuthenticationAssurance}
  * ({@link RestAuthenticationAssurance#forgetSessionOf(RestRequest)}).
  * <p>
+ * SC079 (CWE-613, since 00.87.00, decision SC079-D1): when a {@code JCustosVersionStore} is
+ * registered with {@code JCustosServiceResolver} and the resolver supplies a
+ * {@link RestJCustosVersionContext}, a session whose security version drifted is refused after
+ * the lifetime check with {@code 401} and {@code WWW-Authenticate: SessionStale}, audited as
+ * {@code SessionStale}, and its assurance is removed (SC083) - as by
+ * {@link RestJCustosVersionFilter}, which is no longer required in front of this filter. Until
+ * 00.86.00 this filter did not check the version.
+ * <p>
  * SB60 (CWE-613): the lifetime is checked against
  * {@link RestSubjectResolver#resolveSessionMetadata(RestRequest)}. A resolver that reports
  * none used to switch the check off; since 00.84.30 the record the revocation check found
@@ -141,6 +149,14 @@ public final class RestAuthenticationFilter {
             .apply(AuthorizationDecision.unauthenticated("session-expired"), response);
         return;
       }
+    }
+    // SC079 (CWE-613, decision SC079-D1): with a registered JCustosVersionStore and a version
+    // context from the resolver, a drifted session is refused here as well - a request chain
+    // without RestJCustosVersionFilter no longer serves it. RestVersionDrift wrote the 401, the
+    // SessionStale event and removed the session's assurance (SC083).
+    if (RestVersionDrift.refuseIfStale(subjectResolver, request, response,
+        RestDecisionContext.mapperOrDefault(), null)) {
+      return;
     }
     handler.handle(request, response);
   }

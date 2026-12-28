@@ -255,7 +255,13 @@ Do this before anything else, and stop when it fails:
   appears without `.sessions(...)`, because the secure default policy
   applies; an application whose tokens expire on their own declares
   `.sessions(s -> s.lifetimeBoundByToken())` instead (INFO
-  `rest/session-lifetime-delegated`).
+  `rest/session-lifetime-delegated`). Since 00.87.00 (SC081) a resolver
+  without `resolveSessionId` next to `.storeBacked(...)` is reported as
+  `rest/session-revocation-inert` with the same severity, so STRICT
+  refuses to start. Since 00.87.00 (SC079) `RestAuthorizationFilter` and
+  `RestAuthenticationFilter` refuse a drifted session themselves; the
+  `RestJCustosVersionFilter` of the router stays, it is no longer the
+  only place the drift is checked.
 - **Record activity only for an accepted request (SB33, SB39, 00.84.30).**
   `resolveSessionMetadata` only reads: it returns `lastActivityAt` as it
   stood before the request and asks the registered `SessionPolicy` about

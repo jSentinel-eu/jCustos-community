@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.rest;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
@@ -48,6 +49,7 @@ import java.util.SequencedMap;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /**
  * Authorizes a REST request before the protected handler is executed.
@@ -121,6 +123,24 @@ import java.util.function.BooleanSupplier;
  * {@code StepUpRequired} and {@code AccessGranted} of a resolved subject stay one event per
  * request. SL207 (CWE-117): the route of every event is the request path scrubbed by
  * {@link RestAccessContextFactory} and bounded, the spelling of every REST producer.
+ *
+ * <p>SC079 (CWE-613, since 00.87.00, decision SC079-D1): when a {@code JCustosVersionStore} is
+ * registered with {@link JCustosServiceResolver} and the resolver supplies a
+ * {@link RestJCustosVersionContext}, a request to a restricted handler whose session drifted -
+ * its security version was raised after the login - is refused after the lifetime check with
+ * {@code 401} and {@code WWW-Authenticate: SessionStale}, audited as {@code SessionStale}, and
+ * its assurance is removed (SC083). Until 00.86.00 only {@link RestJCustosVersionFilter} checked
+ * the version, and a request chain without it served the session until its token expired.
+ *
+ * <p>SC082 (CWE-778, since 00.87.00): a request whose decision cannot be taken - an ambiguous or
+ * repeated restriction, an evaluator that cannot be instantiated, is of the wrong type or throws,
+ * a subject resolver or a session check that throws - is audited as {@code AccessDenied} with the
+ * reason {@code Misconfigured:<exception class>} (route: the scrubbed request path), and the
+ * exception then reaches the caller unchanged, as before. Until 00.86.00 such a refusal left no
+ * audit event. An exception of the handler after a {@code Granted} decision is no refusal and
+ * leaves none. Since the restriction is now resolved inside the request scope, an installed
+ * {@link RestOriginGuard} refuses a cross-origin request to a misconfigured handler with its
+ * {@code 403} before the restriction is looked at.
  */
 public final class RestAuthorizationFilter {
 
@@ -140,6 +160,12 @@ public final class RestAuthorizationFilter {
    * {@link #isRestricted(Method, Class)}; scan results are cached.
    */
   private static final JCustosAnnotationScanner SHARED_SCANNER = new JCustosAnnotationScanner();
+
+  /** SC082: the verdict of a request no restriction applies to and deny-by-default passes. */
+  private static final Verdict.Open OPEN = new Verdict.Open();
+
+  /** SC082: the verdict of a request a check refused and rendered itself. */
+  private static final Verdict.Rendered RENDERED = new Verdict.Rendered();
 
   /** SB28 (CWE-613): policy classes already reported for inheriting {@code evaluate}. */
   private static final Set<Class<?>> INHERITED_EVALUATE_WARNED = ConcurrentHashMap.newKeySet();
@@ -229,6 +255,9 @@ public final class RestAuthorizationFilter {
    * @param response       response
    * @param handler        protected handler
    * @param securedElement method or class carrying a security annotation
+   * @throws IllegalStateException if the restriction cannot be resolved or evaluated; the
+   *                               refusal is audited as {@code AccessDenied} with the reason
+   *                               {@code Misconfigured:<exception class>} first (SC082)
    */
   public void authorizeAndHandle(
       RestRequest request,
@@ -268,6 +297,9 @@ public final class RestAuthorizationFilter {
    *                       the handler class (JS-SEC-114)
    * @param operation      operation name
    * @param attributes     additional attributes
+   * @throws IllegalStateException if the restriction cannot be resolved or evaluated; the
+   *                               refusal is audited as {@code AccessDenied} with the reason
+   *                               {@code Misconfigured:<exception class>} first (SC082)
    */
   public void authorizeAndHandle(
       RestRequest request,
@@ -276,8 +308,11 @@ public final class RestAuthorizationFilter {
       AnnotatedElement securedElement,
       String operation,
       Map<String, Object> attributes) {
+    // SC082 (CWE-778): the scan runs inside the request scope, where a restriction that cannot
+    // be resolved is audited before its exception escapes
     authorize(request, response, handler,
-        scanner.scan(securedElement), () -> isPublicRoute(securedElement), operation, attributes);
+        () -> scanner.scan(securedElement), () -> isPublicRoute(securedElement), operation,
+        attributes);
   }
 
   /**
@@ -298,6 +333,9 @@ public final class RestAuthorizationFilter {
    * @param handlerClass  the class whose instance serves the request
    * @throws IllegalArgumentException if {@code handlerClass} does not inherit
    *                                  {@code handlerMethod}
+   * @throws IllegalStateException if the restriction cannot be resolved or evaluated; the
+   *                               refusal is audited as {@code AccessDenied} with the reason
+   *                               {@code Misconfigured:<exception class>} first (SC082)
    * @since 00.84.00
    */
   public void authorizeAndHandle(
@@ -331,6 +369,9 @@ public final class RestAuthorizationFilter {
    * @param attributes    additional attributes
    * @throws IllegalArgumentException if {@code handlerClass} does not inherit
    *                                  {@code handlerMethod}
+   * @throws IllegalStateException if the restriction cannot be resolved or evaluated; the
+   *                               refusal is audited as {@code AccessDenied} with the reason
+   *                               {@code Misconfigured:<exception class>} first (SC082)
    * @since 00.84.00
    */
   public void authorizeAndHandle(
@@ -341,8 +382,9 @@ public final class RestAuthorizationFilter {
       Class<?> handlerClass,
       String operation,
       Map<String, Object> attributes) {
+    // SC082 (CWE-778): see above - an ambiguous restriction (SB12, SB14) is audited as well
     authorize(request, response, handler,
-        scanner.scan(handlerMethod, handlerClass),
+        () -> scanner.scan(handlerMethod, handlerClass),
         () -> isPublicRoute(handlerMethod, handlerClass), operation, attributes);
   }
 
@@ -426,7 +468,7 @@ public final class RestAuthorizationFilter {
       RestRequest request,
       RestResponse response,
       RestHandler handler,
-      Optional<AnnotationAccessEvaluatorPair<Annotation>> pair,
+      Supplier<Optional<AnnotationAccessEvaluatorPair<Annotation>>> pair,
       BooleanSupplier publicRoute,
       String operation,
       Map<String, Object> attributes) {
@@ -443,7 +485,7 @@ public final class RestAuthorizationFilter {
       RestRequest request,
       RestResponse response,
       RestHandler handler,
-      Optional<AnnotationAccessEvaluatorPair<Annotation>> pair,
+      Supplier<Optional<AnnotationAccessEvaluatorPair<Annotation>>> pair,
       BooleanSupplier publicRoute,
       String operation,
       Map<String, Object> attributes) {
@@ -457,7 +499,7 @@ public final class RestAuthorizationFilter {
     // RestAuthenticationAssurance.currentRequest() sees the request inside resolveSubject as
     // well. The handler runs after the scope has closed, as before.
     boolean proceed = RestAuthenticationAssurance.withRequest(request,
-        () -> decideInScope(request, response, handler, pair, publicRoute, operation, attributes));
+        () -> decideInScope(request, response, pair, publicRoute, operation, attributes));
     if (proceed) {
       handler.handle(request, response);
     }
@@ -466,22 +508,64 @@ public final class RestAuthorizationFilter {
   /**
    * Decides the request and renders every refusal.
    *
+   * <p>SC082 (CWE-778, since 00.87.00): a decision that cannot be taken - a restriction that
+   * cannot be resolved (SB12, SB14), an evaluator that cannot be instantiated, is of the wrong
+   * type or throws, a subject resolver or a session check that throws - refuses the request
+   * with its exception, as before, and is audited first as {@code AccessDenied} with the reason
+   * {@code Misconfigured:<exception class>}, the key of the method path (SB13). Only the
+   * decision is guarded: the audit of a decision, the mapper and the handler run outside, so a
+   * handler that throws after {@code Granted} is no refusal and leaves no such event.
+   *
    * @return {@code true} when the handler is to run
    */
   private boolean decideInScope(
       RestRequest request,
       RestResponse response,
-      RestHandler handler,
-      Optional<AnnotationAccessEvaluatorPair<Annotation>> pair,
+      Supplier<Optional<AnnotationAccessEvaluatorPair<Annotation>>> pair,
       BooleanSupplier publicRoute,
       String operation,
       Map<String, Object> attributes) {
+    ResolvedSubject resolved = new ResolvedSubject();
+    Verdict verdict;
+    try {
+      verdict = decide(request, response, pair, publicRoute, operation, attributes, resolved);
+    } catch (RuntimeException refused) {
+      auditRefused(request, resolved.subjectId, refused);
+      throw refused;
+    }
+    return switch (verdict) {
+      case Verdict.Open ignored -> true;
+      case Verdict.Rendered ignored -> false;
+      case Verdict.DeniedByDefault denied -> {
+        audit(denied.decision(), denied.context(), denied.subject(), request);
+        decisionMapper().apply(denied.decision(), response);
+        yield false;
+      }
+      case Verdict.Decided decided -> render(decided, request, response);
+    };
+  }
+
+  /**
+   * Every step up to and including the decision (SC082): the scan, deny-by-default, the subject,
+   * the revocation, lifetime and drift checks, the role withholding, the access context and the
+   * evaluation. A check that refuses on its own renders and audits its refusal itself.
+   */
+  private Verdict decide(
+      RestRequest request,
+      RestResponse response,
+      Supplier<Optional<AnnotationAccessEvaluatorPair<Annotation>>> scan,
+      BooleanSupplier publicRoute,
+      String operation,
+      Map<String, Object> attributes,
+      ResolvedSubject resolved) {
+    Optional<AnnotationAccessEvaluatorPair<Annotation>> pair = scan.get();
     if (pair.isEmpty()) {
       // JS-SEC-024 (CWE-862): fail closed on an un-annotated handler when
       // deny-by-default is enabled, unless the element opts back in via
       // @PublicRoute. The default (allow-by-omission) keeps the handler public.
       if (JCustosServiceResolver.isDenyByDefault() && !publicRoute.getAsBoolean()) {
         Optional<JCustosSubject> denySubject = subjectResolver.resolveSubject(request);
+        resolved.remember(denySubject);
         AccessContext denyContext =
             contextFactory.create(request, denySubject, operation, attributes);
         // RF (exit-review): a missing subject is Unauthenticated (401 + a re-auth
@@ -489,15 +573,15 @@ public final class RestAuthorizationFilter {
         // client with an expired/absent token still triggers its standard re-auth
         // flow. Only a resolved-but-unauthorized subject maps to 403.
         // SC096: the one deny-by-default decision of every adapter
-        AuthorizationDecision denied = AuthorizationAuditReasons.denyByDefault(denySubject.isPresent());
-        audit(denied, denyContext, denySubject, request);
-        decisionMapper().apply(denied, response);
-        return false;
+        return new Verdict.DeniedByDefault(
+            AuthorizationAuditReasons.denyByDefault(denySubject.isPresent()),
+            denyContext, denySubject);
       }
-      return true;
+      return OPEN;
     }
 
     Optional<JCustosSubject> subject = subjectResolver.resolveSubject(request);
+    resolved.remember(subject);
 
     if (subject.isPresent()) {
       // JS-SEC-131 (CWE-613): a session whose record was revoked is refused before lifetime
@@ -507,7 +591,7 @@ public final class RestAuthorizationFilter {
       RestSessionRevocation.Check revocation = RestSessionRevocation.check(
           subjectResolver, request, response, subject.get(), decisionMapper(), auditService);
       if (revocation.refused()) {
-        return false;
+        return RENDERED;
       }
       // SB60 (CWE-613): without metadata from the resolver, the record the revocation check
       // found bounds the absolute lifetime; until 00.84.30 the lifetime check was skipped.
@@ -526,8 +610,16 @@ public final class RestAuthorizationFilter {
           // denials and left this one as plain text.
           decisionMapper().apply(
               AuthorizationDecision.unauthenticated("session-expired"), response);
-          return false;
+          return RENDERED;
         }
+      }
+      // SC079 (CWE-613, decision SC079-D1): with a registered JCustosVersionStore and a version
+      // context from the resolver, a drifted session is refused here as well - a request chain
+      // without RestJCustosVersionFilter no longer serves it. RestVersionDrift wrote the 401,
+      // the SessionStale event and removed the session's assurance (SC083).
+      if (RestVersionDrift.refuseIfStale(subjectResolver, request, response, decisionMapper(),
+          auditService)) {
+        return RENDERED;
       }
       // SC014 (CWE-863, CWE-308): the roles a resolver reports - from a token claim, a
       // directory or a cache - pass through the role withholding of .securityKeys(...) before
@@ -545,13 +637,18 @@ public final class RestAuthorizationFilter {
     // S10a (S5a-D2): the assurance lookup reaches the request being decided through the scope
     // decideInScope runs in
     Evaluated evaluated = evaluate(pair.get().evaluatorClass(), context, pair.get().annotation());
-    AuthorizationDecision decision = evaluated.decision();
-    audit(decision, context, subject, request);
+    return new Verdict.Decided(evaluated, context, subject);
+  }
+
+  /** Audits a taken decision and renders it; only a {@code Granted} decision reaches the handler. */
+  private boolean render(Verdict.Decided decided, RestRequest request, RestResponse response) {
+    AuthorizationDecision decision = decided.evaluated().decision();
+    audit(decision, decided.context(), decided.subject(), request);
     // The mapper renders the refusal, it does not decide it (SB86): only a Granted decision
     // can reach the handler, and the mapper may still veto it with false. B4 (00.86.00): a
     // step-up carries the hints its evaluator named (StepUpChallengeHints), e.g. acr_values.
     RestDecisionMapping mapper = decisionMapper();
-    boolean proceed = mapper.apply(decision, response, evaluated.stepUpHints());
+    boolean proceed = mapper.apply(decision, response, decided.evaluated().stepUpHints());
     boolean granted = decision instanceof AuthorizationDecision.Granted;
     if (!granted && proceed) {
       mapperAdmittedDenial.warn("decision mapper " + mapper.getClass().getName()
@@ -560,6 +657,62 @@ public final class RestAuthorizationFilter {
           + " it does not decide it");
     }
     return granted && proceed;
+  }
+
+  /**
+   * SC082 (CWE-778): the {@code AccessDenied} of a request whose decision could not be taken.
+   * The reason names the class of the exception only, never its message
+   * ({@link AuthorizationAuditReasons#misconfigured(Throwable)}); the route is the scrubbed,
+   * bounded request path (SL207), available when no access context could be built. A refusal
+   * without a resolved subject is bundled per reason and client address like every anonymous
+   * refusal (SL206). A failing sink never replaces the exception the caller receives.
+   */
+  private void auditRefused(RestRequest request, String subjectId, RuntimeException refused) {
+    String route = RestAuditRoutes.of(request);
+    String reason = AuthorizationAuditReasons.misconfigured(refused);
+    try {
+      if (subjectId == null) {
+        RestRefusalAudit.current().accessDenied(auditService, request, route, reason);
+        return;
+      }
+      JCustosAuditService sink = auditService != null
+          ? auditService
+          : JCustosServiceResolver.securityAuditService();
+      sink.publish(new AccessDenied(Instant.now(Clock.systemUTC()), subjectId, route, reason));
+    } catch (RuntimeException auditFailure) {
+      RestSessionRevocation.auditFailed(AccessDenied.class, auditFailure);
+    }
+  }
+
+  /** The subject id of the request once the resolver has answered (SC082); per call. */
+  private static final class ResolvedSubject {
+    private String subjectId;
+
+    void remember(Optional<JCustosSubject> subject) {
+      subjectId = subject == null ? null : subject.map(JCustosSubject::subjectId).orElse(null);
+    }
+  }
+
+  /** What {@link #decide} found (SC082). */
+  private sealed interface Verdict {
+
+    /** No restriction applies, deny-by-default refuses. */
+    record DeniedByDefault(AuthorizationDecision decision, AccessContext context,
+                           Optional<JCustosSubject> subject) implements Verdict {
+    }
+
+    /** The evaluator decided. */
+    record Decided(Evaluated evaluated, AccessContext context,
+                   Optional<JCustosSubject> subject) implements Verdict {
+    }
+
+    /** No restriction applies and deny-by-default does not refuse: the handler runs. */
+    record Open() implements Verdict {
+    }
+
+    /** A check refused the request and wrote its response and audit event itself. */
+    record Rendered() implements Verdict {
+    }
   }
 
   /**

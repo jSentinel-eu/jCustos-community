@@ -56,6 +56,7 @@ import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.util.json.BoundedJson;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -297,6 +298,8 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
   private final StepUpRequirement stepUpRequirement;
   private final TotpAdministration administration;
   private final RestAuthorizationFilter administrationFilter;
+  /** SC080: the time of a revocation - the anchor of the retention of its REVOKED mark. */
+  private final Clock clock;
 
   private TotpRestHandler(Builder builder) {
     this.tenant = builder.tenant;
@@ -315,6 +318,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
     this.stepUpRequirement = builder.stepUpRequirement;
     this.administration = builder.administration;
     this.administrationFilter = builder.administrationFilter;
+    this.clock = builder.clock;
   }
 
   /**
@@ -759,7 +763,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
       // SL059 (CWE-613): revokedAt anchors the retention of the REVOKED mark at the revocation;
       // withStatus kept the login instant, and a short retention purged the mark at once.
       store.get().findById(session).ifPresent(
-          record -> store.get().save(record.revokedAt(Instant.now())));
+          record -> store.get().save(record.revokedAt(Instant.now(clock))));
     } catch (RuntimeException storeFailure) {
       logger().warn("totp/session-end: the session could not be revoked ({})",
           storeFailure.getClass().getName());
@@ -1443,6 +1447,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
         StepUpRequirement.secondFactor(StepUpRequirement.DEFAULT_MAX_AGE);
     private TotpAdministration administration;
     private RestAuthorizationFilter administrationFilter;
+    private Clock clock = Clock.systemUTC();
 
     private Builder() {
     }
@@ -1642,6 +1647,23 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
       this.administration = Objects.requireNonNull(administration,
           "administration must not be null");
       this.administrationFilter = Objects.requireNonNull(filter, "filter must not be null");
+      return this;
+    }
+
+    /**
+     * SC080 (CWE-613): the clock of the session end after a failed step-up - the instant the
+     * {@code REVOKED} record is anchored at ({@link eu.jsentinel.jcustos.session.SessionRecord#revokedAt}),
+     * from which a {@code SweepingSessionStore} counts its retention. Pass the clock of the
+     * session store and policy so that a revocation and its retention are measured on one time
+     * line.
+     *
+     * @param clock the clock; non-null; default {@link Clock#systemUTC()}
+     * @return this builder
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Builder clock(Clock clock) {
+      this.clock = Objects.requireNonNull(clock, "clock must not be null");
       return this;
     }
 

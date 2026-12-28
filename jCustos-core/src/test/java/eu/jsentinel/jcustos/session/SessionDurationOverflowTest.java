@@ -97,7 +97,9 @@ class SessionDurationOverflowTest {
         new TimeoutSessionPolicy<>(TimeoutSessionPolicy.Config.defaults(), clock,
             NoopJCustosAuditService.INSTANCE),
         Duration.ofHours(1), clock, NoopJCustosAuditService.INSTANCE);
-    store.save(record("sid-revoked", SessionStatus.REVOKED));
+    // SC080: an EXPIRED record keeps the retention alone; a REVOKED one also waits for the
+    // absolute lifetime of its session (SweepingSessionStoreRevokedRetentionTest)
+    store.save(record("sid-revoked", SessionStatus.EXPIRED));
 
     clock.now = T0.plus(Duration.ofHours(1));
     assertTrue(store.findById(new SessionId("sid-revoked")).isPresent(), "exactly at the end");

@@ -212,7 +212,7 @@ class StoreBackedRegistryRevokeByStatusTest {
   }
 
   @Test
-  @DisplayName("the retention sweep of SweepingSessionStore removes the REVOKED record after the retention window, not before")
+  @DisplayName("the retention sweep of SweepingSessionStore removes the REVOKED record after the retention window and the absolute lifetime, not before")
   void retentionSweepRemovesTheRevokedRecord() {
     InMemorySessionStore inner = new InMemorySessionStore();
     MutableClock clock = new MutableClock(T0);
@@ -233,7 +233,13 @@ class StoreBackedRegistryRevokeByStatusTest {
     assertEquals(SessionStatus.REVOKED, record(store, OTHER).status(),
         "the REVOKED record stays until the retention window has passed");
 
+    // SC080: past the retention the mark stays while the session's absolute lifetime (400 days)
+    // is not over - a node that never saw the session would serve its token again
     clock.now = revokedAt.plus(retention).plusSeconds(1);
+    assertEquals(SessionStatus.REVOKED, record(store, OTHER).status(),
+        "the REVOKED record stays until the absolute lifetime has passed");
+
+    clock.now = T0.plus(Duration.ofDays(400)).plusSeconds(1);
     assertTrue(store.findById(new SessionId(OTHER)).isEmpty(),
         "the retention sweep removes the terminal record");
     assertTrue(inner.findById(new SessionId(OTHER)).isEmpty(), "and deletes it from the store");

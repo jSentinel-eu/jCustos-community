@@ -368,10 +368,13 @@ exception. An error type of a `RerouteToError` decision needs a public no-argume
 constructor: one that cannot be instantiated is answered with the generic denial ("Access
 denied"), and the reflection failure is logged at WARN. Until 00.87.00 Vaadin's
 `InternalServerError` showed the exception message, or the class names and modifiers of the
-error type, in the page. Failures outside the evaluator are not caught by the listener: a
-subject store that throws while the access context is built, in `SessionLifetimeListener` or in
-`JCustosVersionEnforcerListener` still goes to the session's error handler, without a
-`NavigationCheckFailedException` and without a `Misconfigured` audit.
+error type, in the page. Since 00.87.00 (SC082) a restriction that cannot be resolved - two
+restrictions on one view class, an `@JCustosAnnotation` that names no usable evaluator - is
+handled the same way, and a subject store that throws while the access context is built is
+audited as `AccessDenied` with `Misconfigured:<exception class>` (route: the simple class name of
+the view) before its exception goes on to the session's error handler. Failures in
+`SessionLifetimeListener` or in `JCustosVersionEnforcerListener` still go to the session's error
+handler, without a `NavigationCheckFailedException` and without a `Misconfigured` audit.
 
 **Exceptions while a view is entered (00.87.00, SL213).** An exception from a view's
 constructor, its `beforeEnter`, its `setParameter` or a `BeforeEnterListener` does not reach the

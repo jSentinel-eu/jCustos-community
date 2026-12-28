@@ -458,6 +458,8 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
   private final EnrolmentEndpoints enrolmentEndpoints;
   private final AdministrationEndpoints administrationEndpoints;
   private final RestAuthorizationFilter administrationFilter;
+  /** SC080: the time of a revocation - the anchor of the retention of its REVOKED mark. */
+  private final Clock clock;
 
   private WebAuthnRestHandler(Builder builder) {
     this.ceremonies = builder.ceremonies;
@@ -481,13 +483,14 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     this.enrolmentEndpoints = builder.enrolment == null || builder.accounts == null
         ? null
         : new EnrolmentEndpoints(builder.ceremonies, builder.enrolment, builder.accounts,
-            builder.tenant, builder.origin, new EnrolmentSessions(builder.random, Clock.systemUTC(),
+            builder.tenant, builder.origin, new EnrolmentSessions(builder.random, builder.clock,
                 Duration.ofMinutes(ENROLMENT_SESSION_TTL_MINUTES),
                 MAX_ENROLMENT_SESSIONS));
     this.administrationEndpoints = builder.administration == null
         ? null
         : new AdministrationEndpoints(builder.administration, builder.tenant);
     this.administrationFilter = builder.administrationFilter;
+    this.clock = builder.clock;
   }
 
   /**
@@ -1298,7 +1301,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       // SL059 (CWE-613): revokedAt anchors the retention of the REVOKED mark at the revocation;
       // withStatus kept the login instant, and a short retention purged the mark at once.
       store.get().findById(session).ifPresent(
-          record -> store.get().save(record.revokedAt(Instant.now())));
+          record -> store.get().save(record.revokedAt(Instant.now(clock))));
     } catch (RuntimeException storeFailure) {
       logger().warn("webauthn/session-end: the session could not be revoked ({})",
           storeFailure.getClass().getName());
@@ -1722,6 +1725,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     private EnrolmentLinkRedemption enrolment;
     private SecurityKeyAdministration administration;
     private RestAuthorizationFilter administrationFilter;
+    private Clock clock = Clock.systemUTC();
 
     private Builder(WebAuthnCeremonyService ceremonies, String origin) {
       this.ceremonies = Objects.requireNonNull(ceremonies, "ceremonies must not be null");
@@ -1949,6 +1953,24 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       this.administration = Objects.requireNonNull(administration,
           "administration must not be null");
       this.administrationFilter = Objects.requireNonNull(filter, "filter must not be null");
+      return this;
+    }
+
+    /**
+     * SC080 (CWE-613): the clock of the session end after a failed step-up or a foreign
+     * assurance - the instant the {@code REVOKED} record is anchored at
+     * ({@link eu.jsentinel.jcustos.session.SessionRecord#revokedAt}), from which a
+     * {@code SweepingSessionStore} counts its retention - and of the enrolment sessions. Pass
+     * the clock of the session store and policy so that a revocation and its retention are
+     * measured on one time line.
+     *
+     * @param clock the clock; non-null; default {@link Clock#systemUTC()}
+     * @return this builder
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Builder clock(Clock clock) {
+      this.clock = Objects.requireNonNull(clock, "clock must not be null");
       return this;
     }
 
