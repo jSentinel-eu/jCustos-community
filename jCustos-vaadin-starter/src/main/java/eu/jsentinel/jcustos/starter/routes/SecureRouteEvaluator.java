@@ -17,8 +17,10 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.permissions.HasPermissions;
+import eu.jsentinel.jcustos.authorization.api.permissions.PermissionMatcher;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.HasRoles;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleMatcher;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.policy.api.Policy;
@@ -40,6 +42,14 @@ import java.util.Set;
  * Evaluator backing {@link SecureRoute}. Combines role, permission and
  * policy checks with the most-restrictive-wins precedence documented
  * on {@link SecureRoute}.
+ *
+ * <p>SC063 (CWE-863, since 00.87.00): {@code roles} and {@code permissions} are matched as
+ * {@code @RequiresRole}, {@code @RequiresPermission} and {@code JCustosEnforcer} match them -
+ * roles through the {@link eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy}
+ * registered in {@link JCustosServiceResolver#roleHierarchy()}, looked up at every evaluation,
+ * permissions with terminal wildcards ({@link PermissionMatcher}). Up to 00.86.00 both were
+ * compared exactly, so a {@code SUPER_ADMIN} inheriting {@code ADMIN} or a holder of
+ * {@code admin:*} was refused a route the annotation evaluators admit.
  *
  * <p>SB16 (CWE-639): the policy is evaluated with the route's access context
  * only - no {@code ResourceRef} and no resolved resource attributes. A
@@ -260,22 +270,27 @@ public final class SecureRouteEvaluator implements AuthorizationEvaluator<Secure
             : reason), Optional.empty());
   }
 
-  // Roles: any-of
+  // Roles: any-of, through the registered role hierarchy (SC063, CWE-863) - the matching of
+  // @RequiresRole and JCustosEnforcer; the hierarchy is looked up at every navigation
   private static AuthorizationDecision evaluateRoles(JCustosSubject subject, String[] roles) {
     Set<RoleName> subjectRoles = subject instanceof HasRoles hr
         ? copy(hr.roleNames()) : Collections.emptySet();
-    boolean any = Arrays.stream(roles).anyMatch(r -> subjectRoles.contains(new RoleName(r)));
+    List<RoleName> required = Arrays.stream(roles).map(RoleName::new).toList();
+    boolean any = RoleMatcher.containsAnyImplied(subjectRoles, required,
+        JCustosServiceResolver.roleHierarchy());
     return any
         ? new AuthorizationDecision.Granted()
         : new AuthorizationDecision.Forbidden(
             "Subject lacks any of the required roles: " + Arrays.toString(roles));
   }
 
-  // Permissions: all-of
+  // Permissions: all-of, with terminal wildcards (SC063, CWE-863) - the matching of
+  // @RequiresPermission and JCustosEnforcer: "doc:*" covers "doc:read", not "docs:read"
   private static AuthorizationDecision evaluatePermissions(JCustosSubject subject, String[] perms) {
     Set<PermissionName> subjectPerms = subject instanceof HasPermissions hp
         ? copy(hp.permissionNames()) : Collections.emptySet();
-    boolean missing = Arrays.stream(perms).anyMatch(p -> !subjectPerms.contains(new PermissionName(p)));
+    List<PermissionName> required = Arrays.stream(perms).map(PermissionName::new).toList();
+    boolean missing = !PermissionMatcher.containsAll(subjectPerms, required);
     return missing
         ? new AuthorizationDecision.Forbidden(
             "Subject lacks one or more required permissions: " + Arrays.toString(perms))

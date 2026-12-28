@@ -23,8 +23,12 @@ import java.lang.annotation.Target;
  * <p>
  * Semantics (most-restrictive-wins):
  * <ul>
- *   <li>{@code roles}: any-of — at least one role must be present.</li>
- *   <li>{@code permissions}: all-of — every permission must be present.</li>
+ *   <li>{@code roles}: any-of — at least one required role must be held
+ *       or implied by a held role under the registered {@code RoleHierarchy}
+ *       (since 00.87.00, SC063).</li>
+ *   <li>{@code permissions}: all-of — every required permission must be held
+ *       or covered by a held terminal wildcard such as {@code doc:*}
+ *       (since 00.87.00, SC063).</li>
  *   <li>{@code policy}: single policy that must evaluate as
  *       {@code Granted}.</li>
  *   <li>If multiple of the three are set, the route is granted only when
@@ -33,6 +37,9 @@ import java.lang.annotation.Target;
  *       {@code Unauthenticated} &gt; {@code Forbidden} &gt;
  *       {@code StepUpRequired} &gt; {@code Granted}.</li>
  * </ul>
+ * Roles and permissions are matched as {@code @RequiresRole},
+ * {@code @RequiresPermission} and {@code JCustosEnforcer} match them, so one
+ * requirement gets one answer at every enforcement point.
  *
  * @since 00.72.00
  */

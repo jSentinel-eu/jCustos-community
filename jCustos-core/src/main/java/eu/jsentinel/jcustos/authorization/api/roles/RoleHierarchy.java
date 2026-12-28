@@ -35,7 +35,17 @@ import java.util.Set;
  *
  * <p>Implementations must be thread-safe and side-effect-free —
  * {@link #impliedRoles(RoleName)} runs on every role-based admission
- * check.
+ * check. Since 00.87.00 that holds for every enforcement point that checks a
+ * role: {@code @RequiresRole} and its siblings, {@code JCustosEnforcer},
+ * {@code PermissionGuard}, the policy predicates of {@code SubjectPredicates}
+ * (and with them {@code JCustosPolicies.ownerOrAdmin} and
+ * {@code anyRoleOrPermission}), {@code OperationVisibilityService}, the
+ * secured Vaadin components through {@code SecuredVisibility} and the Vaadin
+ * starter's {@code @SecureRoute(roles = ...)} (ER35, SL023, SL025, SC063). The
+ * registered hierarchy is looked up at every check, so one registered after a
+ * policy or component was built is honoured. {@code hasRoleExactly} of
+ * {@code PermissionGuard} and {@code SubjectPredicates} keep the literal
+ * comparison.
  */
 @ExperimentalJCustosApi
 public interface RoleHierarchy {

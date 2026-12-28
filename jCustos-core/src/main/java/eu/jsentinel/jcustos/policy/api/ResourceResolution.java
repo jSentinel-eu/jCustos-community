@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.policy.api;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -247,7 +248,8 @@ public sealed interface ResourceResolution
    *
    * <p>Fails closed: a registry that throws or answers {@code null} counts as "not found"; a
    * reference that passed the tenant check but whose attributes cannot be read is
-   * {@link Unresolved} with {@link #REASON_NOT_FOUND} (cf. ER32). The WARN line of a failure
+   * {@link Unresolved} with {@link #REASON_NOT_FOUND} (cf. ER32) - also when the registry
+   * answered "no resolver" for the tenant question and then threw for the attributes (SC064). The WARN line of a failure
    * names its class only and carries the request-supplied resource id and type scrubbed of line
    * and field separators and bounded ({@link LogFieldScrubber#scrubAndBound(String)}; RF02,
    * CWE-532, CWE-117).
@@ -275,8 +277,16 @@ public sealed interface ResourceResolution
         // Stored (matching), NotDeclared, NoResolver: the attributes decide
       }
     }
-    Optional<Map<String, Object>> attributes = attributesOf(ref, registry);
-    if (attributes == null || attributes.isEmpty()) {
+    Result<Optional<Map<String, Object>>, String> lookup = attributesOf(ref, registry);
+    if (lookup.isFailure()) {
+      // SC064 (CWE-636, CWE-755): a registry that failed - or broke its contract with null -
+      // cannot vouch for the reference, even when it answered "no resolver" for the tenant: an
+      // application registry may keep its resolvers out of find(..). Not found, never the
+      // reference of a type without a resolver, which reaches the policy without attributes.
+      return new Unresolved(ref, stored, REASON_NOT_FOUND);
+    }
+    Optional<Map<String, Object>> attributes = lookup.getOrThrow();
+    if (attributes.isEmpty()) {
       return new Unresolved(ref, stored, stored instanceof StoredTenant.NoResolver
           ? REASON_NO_RESOLVER
           : REASON_NOT_FOUND);
@@ -299,17 +309,25 @@ public sealed interface ResourceResolution
     }
   }
 
-  private static Optional<Map<String, Object>> attributesOf(ResourceRef ref,
-                                                            ResourceResolverRegistry registry) {
+  /**
+   * The registry's answer for the attributes of {@code ref}; a failure when the registry threw or
+   * answered {@code null}, so the caller can tell a failing registry from a resource it does not
+   * know (SC064).
+   */
+  private static Result<Optional<Map<String, Object>>, String> attributesOf(
+      ResourceRef ref, ResourceResolverRegistry registry) {
     try {
-      return registry.resolveAttributes(ref);
+      Optional<Map<String, Object>> attributes = registry.resolveAttributes(ref);
+      return attributes == null
+          ? Result.failure(REASON_NOT_FOUND)
+          : Result.success(attributes);
     } catch (RuntimeException failure) {
       // c129/x06 (CWE-636): a failing resolver must not leave a deny rule without attributes
       HasLogger.staticLogger().warn("The attributes of resource '{}' of type '{}' could not be "
               + "resolved ({}); treating it as not found",
           LogFieldScrubber.scrubAndBound(ref.resourceId()),
           LogFieldScrubber.scrubAndBound(ref.resourceType()), failure.getClass().getName());
-      return Optional.empty();
+      return Result.failure(REASON_NOT_FOUND);
     }
   }
 }

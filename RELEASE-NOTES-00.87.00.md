@@ -848,6 +848,35 @@ deploy.
 
 SC053 describes the same gap as SL014: the attempt operations of `LoginAttemptStore` are abstract since this release, the former defaults are `LegacyLoginAttemptStore`, and `bruteforce/store-not-atomic` reports such a store (see the SL014 entry). No further change.
 
+### The subject-tenant attribute can no longer override the resolver's tenant (SC062, CWE-639, CWE-863)
+
+| Area | Change |
+|---|---|
+| `JCustosPolicies.sameTenant(..)`, `sameTenantAllowingDefault(..)`, every overload (`jCustos-core`), behaviour change | A new first deny rule compares the access attribute `subjectTenantId` (`SUBJECT_TENANT_KEY`, or the key passed in) with the tenant the registered `SubjectIdResolver.tenantFor(..)` answers for the signed-in subject. When the resolver answers a real tenant - neither `TenantId.DEFAULT` nor the reserved identifier - and the attribute names another one, the policy denies with the reason `subject tenant attribute contradicts the resolved subject tenant`, visible in `PolicyEvaluated`. Until now the attribute won whenever it was set and the resolver was not asked: an application that copied the tenant of the request (subdomain, header, path) into the attribute let a user of `acme` read a document stored under `globex` by calling `globex.example.com`, although its own resolver knew the user belonged to `acme`. The attribute can now only narrow the decision. A resolver answering `DEFAULT` - a lambda, the default of the DX bootstraps - counts as "tenant unknown", so the attribute decides as before (SB69 unchanged); without a resolver or without a bound subject nothing changes either. The resolver is asked only when the attribute is set. |
+| Docs | Javadoc of `sameTenant(..)` (subject side and the source the attribute must come from: the user directory, the session, a verified claim - never the request), its overloads and `sameTenantAllowingDefault(..)`, `fallsBackToDefault`, `TenantId` (a request tenant is no subject tenant) and `SubjectIdResolver.tenantFor` (a non-`DEFAULT` answer is authoritative); `FEATURES.md` (`SubjectIdResolver<U>`, `@RequiresPolicy`); the `SubjectIdResolverImpl` templates of the `jcustos-rest-hardening`, `jcustos-vaadin-hardening` and `jcustos-standalone-hardening` skills. `RELEASE-NOTES-00.84.00.md` stays as history. |
+| Tests | `JCustosPoliciesTest` (+6; real `InMemorySubjectStore`, real `SubjectIdResolver`, real `InMemoryResourceResolverRegistry` over a map): alice of `acme` with the attribute `globex` on the `globex` document is denied with the conflict reason by `sameTenant("p")`, by `sameTenant(.., STORED_REQUIRED)` and by `sameTenantAllowingDefault("p")` (before: granted), and with a `TenantId` attribute as well; an agreeing attribute still grants; a lambda resolver leaves the decision to the attribute (`RestTenantPolicyHttpTest` relies on it); without a resolver the attribute decides; without an attribute the resolver path is unchanged. |
+
+### `@SecureRoute` matches roles and permissions as the enforcer does (SC063, CWE-863)
+
+| Area | Change |
+|---|---|
+| `SecureRouteEvaluator` (`jCustos-vaadin-starter`), behaviour change | `@SecureRoute(roles = ...)` is matched with `RoleMatcher.containsAnyImplied` under the `RoleHierarchy` registered in `JCustosServiceResolver.roleHierarchy()`, looked up at every navigation (any-of, as before); `@SecureRoute(permissions = ...)` with `PermissionMatcher.containsAll` (all-of, as before; `admin:*` covers `admin:lockouts`, not `administrator:x`). Until now both compared exactly, so a `SUPER_ADMIN` inheriting `ADMIN` or a holder of `admin:*` was refused a route that `@RequiresRole`/`@RequiresPermission` on the same route admit. Roles and permissions stay AND-composed. |
+| Already delivered in this release | `PermissionGuard`, `SecuredVisibility` (and with it `SecuredButton`, `SecuredRouterLink`, `SecuredMenuItem`, `SecuredUi`, the TOTP, security-key, lockout and session administration views and the route `/session-management`) and `SubjectPredicates` (and with them `JCustosPolicies.ownerOrAdmin`/`anyRoleOrPermission`) follow the enforcement matchers since SL023 and SL025; `OperationVisibilityService` and `PermissionBasedAccessEvaluator` since ER35. SC063 closes the last exact matcher. |
+| `demo-vaadin-rest-client` | `ProjectRoleAccessEvaluator` uses `RoleMatcher.containsAnyImplied` with the registered hierarchy instead of the exact `containsAny`, because applications copy it. |
+| Docs | Javadoc of `SecureRoute`, `SecureRouteEvaluator` and `RoleHierarchy` (the list of enforcement points that run `impliedRoles`); `FEATURES.md` (`RoleHierarchy`, `PermissionMatcher`); `docs/dx/5-minute-setup-vaadin.md` (section "Guard a route"); `docs/skills/claude/jcustos-standalone/SKILL.md` (`PermissionGuard`). |
+| Tests | `SecureRouteEvaluatorTest` (+4): `roles = "ADMIN"` for `SUPER_ADMIN` under `StaticRoleHierarchy` and `permissions = {"admin:lockouts", "admin:sessions"}` for `admin:*` are granted (before: forbidden), a hierarchy registered after the first evaluation is honoured, and no over-admission: `ADMIN` does not imply `SUPER_ADMIN`, `adm:*` does not cover `admin:x`, `admin:*` does not cover `administrator:x`, a role without the permission stays forbidden. `SessionManagementAccessTest` (+1, `jCustos-dx-vaadin`): `admin:*` and an inherited `ADMIN` meet the requirement of `/session-management`. `ExactMatcherScanTest` (new, `jCustos-core`): no `src/main` of a `jCustos-*` or `demo-*` module compares roles or permissions literally, except the two `hasRoleExactly`/`hasPermissionExactly` pairs. |
+
+### A failing resolver or policy is refused, never granted (SC064, CWE-636, CWE-755; completes SC010)
+
+| Area | Change |
+|---|---|
+| Already delivered by SC010 | The core of the finding - a throwing `ResourceResolver` that left a `denyIf(..)` rule over resource attributes without attributes, so that a broader allow rule granted - is closed since SC010: `RequiresPolicyEvaluator` refuses such a reference with `Forbidden("resource-not-found")` before the policy runs (decision SC010-D2, option a, instead of the `resource-unresolvable` the finding proposed). |
+| `ResourceResolution.of(..)` (`jCustos-core`), behaviour change | A registry that answers "no resolver" for the tenant question - an application registry that keeps its resolvers out of `find(..)` - and then throws in `resolveAttributes`, or answers `null` there, is `Unresolved` with `resource-not-found`. Until now it counted as a type without a resolver and the policy ran with empty attributes: the remaining fail-open path of the finding. |
+| `RequiresPolicyEvaluator` (`jCustos-core`), behaviour change | A policy that throws while it is evaluated - a predicate over a backend that is down - or a name-only registry whose `evaluate(..)` throws or answers `null` is refused with the new reason `policy-evaluation-failed` (`REASON_EVALUATION_FAILED`, experimental): `Forbidden` from `evaluate(..)`, `Denied` from `evaluateDecision(..)` and `previewDecision(..)`, one `PolicyEvaluated(Denied)` event, and a WARN line with the policy name scrubbed and bounded and the exception class only (RF02). Until now the exception left the evaluator, against its "never throws" contract: the adapter answered `500` and nothing was audited. `JCustosEnforcer.requirePolicy(..)` answers it with `AccessDeniedException`, `@SecureRoute(policy = ...)` with `Forbidden`. |
+| `SecuredUi.requiresPolicy(..)` (`jCustos-vaadin-starter`) | A binding whose policy answers `policy-evaluation-failed` is hidden and disabled in every mode, also with `disableWhenDenied()`, and logs `secured-ui/policy-evaluation-failed` - the treatment a binding that threw on `SecuredVisibility.refreshAll(UI)` already had (SB64). A click on such a control is refused and now audited as `PolicyEvaluated(Denied)`. |
+| Docs | Javadoc of `RequiresPolicyEvaluator` (class, `evaluate`, `evaluateDecision`, the new constant) and `ResourceResolution.of`; `FEATURES.md` (`@RequiresPolicy`). |
+| Tests | `RequiresPolicyEvaluatorResolverFailureTest` (8, new; real `InMemoryResourceResolverRegistry` and `InMemoryPolicyRegistry`, a resolver over ids, a collecting audit sink): `boom-1` with deny rules over `ContextPredicates` and `ResourcePredicates` is `Forbidden(resource-not-found)` with one `Denied` event (c129: granted resp. thrown before SC010); the secret and the public control documents; the allow form; the policy is not consulted; an application registry that answers no resolver and then throws is refused (before: granted); a throwing policy and a name-only registry that throws or answers `null` are `Forbidden(policy-evaluation-failed)` with one `Denied` event (before: the exception escaped); `evaluateDecision` answers `Denied`. `JCustosEnforcerPolicyFailureTest` (2, new): the same through `JCustosEnforcer.requirePolicy(.., ResourceRef)` with a bound subject. `PolicyFailureLogHygieneTest.resolverFailureIsLoggedWithoutMessageAndScrubbedId` now asserts that the policy is not consulted (`Forbidden(resource-not-found)`); the WARN line is still clean. |
+
 ### The abuse detection counts an IPv6 client for its /64 (SL033)
 
 | Area | Change |
@@ -4705,3 +4734,25 @@ deploying, check:
   any other record as `Unavailable` and logs `totp/credential-identity-mismatch`. Treat the code
   as an alarm. A contract test class can implement `plantForeignValue(...)` to have
   `foreignValueUnderAnotherKeyIsNotReturned` run against its store.
+- **`sameTenant(..)`: the subject-tenant attribute must agree with the resolver (SC062),
+  behaviour change.** When your `SubjectIdResolver.tenantFor(..)` answers a real tenant, an
+  access attribute `subjectTenantId` that names another tenant is now denied with
+  `subject tenant attribute contradicts the resolved subject tenant`. Fill the attribute only
+  from a trusted source (user directory, session, verified claim), never from the subdomain, a
+  header or the path - those belong into the `ResourceRef`. If a person may act in one of
+  several tenants, check the membership yourself and either answer the active tenant of the
+  session from `tenantFor(..)`, or keep a resolver that answers `DEFAULT` and pass the checked
+  tenant in the attribute; a resolver that knows only the home tenant now refuses every other
+  membership.
+- **`@SecureRoute` honours wildcards and the role hierarchy (SC063), behaviour change.**
+  `@SecureRoute(roles = ...)` admits a role implied under the registered `RoleHierarchy`, and
+  `@SecureRoute(permissions = ...)` a terminal wildcard such as `admin:*` - as `@RequiresRole`,
+  `@RequiresPermission` and `JCustosEnforcer` always did. If you relied on the exact comparison,
+  for example to keep a `SUPER_ADMIN` away from a `roles = "ADMIN"` route, review the role and
+  permission grants or guard the route with a policy using `SubjectPredicates.hasRoleExactly`.
+- **A failing policy is a refusal (SC064), behaviour change.** A policy or a name-only
+  `PolicyRegistry` that throws during the evaluation no longer propagates the exception: the
+  request is refused with `policy-evaluation-failed` and audited as `Denied`. An application
+  registry whose `resolveAttributes` throws or answers `null` refuses the request with
+  `resource-not-found`, even when it reports no resolver for the tenant. A resolver that means
+  "unknown" - or rejects an id it cannot parse - returns `Optional.empty()` instead of throwing.

@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.demo.restclient.security;
 
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationEvaluator;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleMatcher;
 import eu.jsentinel.jcustos.autoservice.api.JCustosAutoService;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
@@ -27,7 +28,11 @@ import java.util.Arrays;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-/** Evaluator for the project-specific {@link VisibleForRoles} annotation. */
+/**
+ * Evaluator for the project-specific {@link VisibleForRoles} annotation: any of the required
+ * roles, held or implied under the registered role hierarchy - the matching of
+ * {@code @RequiresRole}.
+ */
 @JCustosAutoService(AuthorizationEvaluator.class)
 public final class ProjectRoleAccessEvaluator implements AuthorizationEvaluator<VisibleForRoles> {
 
@@ -39,9 +44,12 @@ public final class ProjectRoleAccessEvaluator implements AuthorizationEvaluator<
     Set<RoleName> required = Arrays.stream(annotation.value())
         .map(ProjectRole::roleName)
         .collect(Collectors.toUnmodifiableSet());
-    boolean granted = RoleMatcher.containsAny(
+    // SC063: through the registered role hierarchy, as @RequiresRole matches - applications
+    // copy this evaluator, and an exact comparison would refuse a role that inherits a required one
+    boolean granted = RoleMatcher.containsAnyImplied(
         context.subject().orElseThrow().roleNames(),
-        required);
+        required,
+        JCustosServiceResolver.roleHierarchy());
     return granted
         ? AuthorizationDecision.granted()
         : AuthorizationDecision.forbidden("Missing required role");

@@ -48,6 +48,15 @@ import java.util.Locale;
  * {@code JCustosPolicies.sameTenant(..)} and the resolver registry consult
  * before they trust the tenant of a reference.
  *
+ * <p>Nor is such a tenant the tenant of the <em>subject</em> (SC062,
+ * CWE-639, CWE-863). It must not be put under
+ * {@code JCustosPolicies.SUBJECT_TENANT_KEY} without having checked that the
+ * signed-in subject is a member of it; the subject's tenant comes from a
+ * trusted source - the user directory, the session, a verified token claim,
+ * or {@code SubjectIdResolver.tenantFor(..)}. Since 00.87.00
+ * {@code sameTenant(..)} denies a subject-tenant attribute that contradicts
+ * the real tenant the registered resolver answers.
+ *
  * <p>The {@code value} component is intentionally a free-form
  * {@code String} so applications can use whatever identifier shape
  * their persistence layer prefers (UUID, slug, opaque token). The

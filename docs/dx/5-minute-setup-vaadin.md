@@ -1290,6 +1290,13 @@ public final class AdminView extends VerticalLayout { /* ... */ }
 public final class EditorView extends VerticalLayout { /* ... */ }
 ```
 
+`roles` admits any of the listed roles, `permissions` requires all of them.
+Since 00.87.00 (SC063) both are matched as `@RequiresRole`,
+`@RequiresPermission` and `JCustosEnforcer` match them: a role implied under
+the registered `RoleHierarchy` counts, and so does a terminal wildcard such as
+`admin:*`. The same holds for `SubjectPredicates.hasAnyRole(..)` in the policy
+above (SL025).
+
 V00.73 evaluates the named policy through `PolicyRegistry`. An unknown
 policy returns `Forbidden` at runtime; in `STRICT` mode with
 `.discoverSecureRoutes(true)` the mismatch becomes a deterministic boot

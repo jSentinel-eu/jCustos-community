@@ -184,13 +184,14 @@ class PolicyFailureLogHygieneTest {
     String stderr = captureStdErr(() -> {
       AuthorizationDecision decision = new RequiresPolicyEvaluator().evaluate(
           ctxFor(new ResourceRef("document", FORGED_ID, TenantId.of("acme"))), "p");
-      assertInstanceOf(AuthorizationDecision.Forbidden.class, decision);
+      assertEquals(new AuthorizationDecision.Forbidden(
+          RequiresPolicyEvaluator.REASON_RESOURCE_NOT_FOUND), decision);
       return null;
     });
 
     assertCleanWarnLine(stderr);
     assertTrue(stderr.contains("42??FORGED?log?line"), "the id is logged scrubbed: " + stderr);
-    assertTrue(seen.get().resourceAttributes().isEmpty(), "the policy sees no attributes");
+    assertNull(seen.get(), "SC064: the policy is not consulted when the registry fails");
   }
 
   @Test

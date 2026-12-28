@@ -90,7 +90,10 @@ import java.util.Optional;
  *       {@link Policy#evaluate(PolicyContext)} decide. Only when {@code find(..)}
  *       does not answer is {@link PolicyRegistry#evaluate(String, PolicyContext)}
  *       called. If the policy is not registered, the registry returns a
- *       {@code Denied("unknown policy: ...")} — this evaluator never throws.</li>
+ *       {@code Denied("unknown policy: ...")} — this evaluator never throws.
+ *       SC064 (CWE-636, CWE-755): a policy that throws while it is evaluated,
+ *       or answers no decision, is refused with {@code Forbidden}
+ *       ({@link #REASON_EVALUATION_FAILED}) and audited as {@code Denied}.</li>
  *   <li>Publish a {@link PolicyEvaluated} audit event so consumers get
  *       per-policy visibility on top of the adapter's coarse
  *       access-level audit.</li>
@@ -136,6 +139,16 @@ public final class RequiresPolicyEvaluator
    */
   public static final String REASON_RESOURCE_NOT_FOUND = ResourceResolution.REASON_NOT_FOUND;
 
+  /**
+   * Reason carried by the {@code Forbidden} decision and the {@link PolicyEvaluated} audit event
+   * when the policy throws while it is evaluated, or answers no decision (SC064, CWE-636,
+   * CWE-755). Until 00.86.00 the exception left the evaluator, so the adapter answered with an
+   * error and no {@link PolicyEvaluated} event was written.
+   *
+   * @since 00.87.00
+   */
+  public static final String REASON_EVALUATION_FAILED = "policy-evaluation-failed";
+
   /** Creates a new evaluator instance. */
   public RequiresPolicyEvaluator() {
   }
@@ -166,7 +179,8 @@ public final class RequiresPolicyEvaluator
    * not opt in to anonymous evaluation; {@code Forbidden} with
    * {@link #REASON_RESOURCE_TENANT_MISMATCH} or {@link #REASON_RESOURCE_NOT_FOUND}
    * when the {@link ResourceRef} of the context does not denote a resource
-   * (SC010)
+   * (SC010); {@code Forbidden} with {@link #REASON_EVALUATION_FAILED} when the
+   * policy throws or answers no decision (SC064)
    * @since 00.84.30
    */
   public AuthorizationDecision evaluate(AccessContext context, String policyName) {
@@ -192,7 +206,8 @@ public final class RequiresPolicyEvaluator
    *     and the policy did not opt in to anonymous evaluation - which
    *     {@link #evaluate(AccessContext, String)} answers with {@code Unauthenticated} - and
    *     {@code Denied} with {@link #REASON_RESOURCE_TENANT_MISMATCH} or
-   *     {@link #REASON_RESOURCE_NOT_FOUND} for a reference that denotes no resource
+   *     {@link #REASON_RESOURCE_NOT_FOUND} for a reference that denotes no resource, and
+   *     {@code Denied} with {@link #REASON_EVALUATION_FAILED} for a policy that throws (SC064)
    * @since 00.87.00
    */
   @ExperimentalJCustosApi
@@ -292,16 +307,43 @@ public final class RequiresPolicyEvaluator
     PolicyContext policyContext = new PolicyContext(withResolution(context, resolution),
         policyName, resourceRef, policyAttributes(resolution));
 
-    // SL024: the instance read above decides - PolicyRegistry.evaluate(name, ctx) runs only for a
-    // registry whose find(..) does not answer (contract change of the experimental SPI, 00.87.00).
-    PolicyDecision policyDecision = policy != null
-        ? policy.evaluate(policyContext)
-        : registry.evaluate(policyName, policyContext);
+    PolicyDecision policyDecision = decide(policy, registry, policyName, policyContext);
 
     if (audit) {
       publish(policyDecision, policyContext);
     }
     return new Outcome(policyDecision, false);
+  }
+
+  /**
+   * Runs the policy. SL024: the instance read through {@code find(..)} decides -
+   * {@link PolicyRegistry#evaluate(String, PolicyContext)} runs only for a registry whose
+   * {@code find(..)} does not answer (contract change of the experimental SPI, 00.87.00).
+   *
+   * <p>SC064 (CWE-636, CWE-755): a policy that throws - a predicate over a backend that is down,
+   * a resolver asked again from a predicate - or answers {@code null} is a refusal with
+   * {@link #REASON_EVALUATION_FAILED}, never an exception out of the evaluator: the adapter
+   * would answer {@code 500} without a {@link PolicyEvaluated} event. The WARN line names the
+   * policy scrubbed and bounded and the failure by its class only (RF02, CWE-532, CWE-117).
+   */
+  private static PolicyDecision decide(Policy policy, PolicyRegistry registry, String policyName,
+                                       PolicyContext policyContext) {
+    try {
+      PolicyDecision decision = policy != null
+          ? policy.evaluate(policyContext)
+          : registry.evaluate(policyName, policyContext);
+      if (decision == null) {
+        HasLogger.staticLogger().warn("Policy '{}' answered no decision; the request is refused",
+            LogFieldScrubber.scrubAndBound(policyName));
+        return PolicyDecision.denied(REASON_EVALUATION_FAILED);
+      }
+      return decision;
+    } catch (RuntimeException failure) {
+      HasLogger.staticLogger().warn("Policy '{}' could not be evaluated ({}); the request is "
+              + "refused", LogFieldScrubber.scrubAndBound(policyName),
+          failure.getClass().getName());
+      return PolicyDecision.denied(REASON_EVALUATION_FAILED);
+    }
   }
 
   /**

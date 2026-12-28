@@ -16,6 +16,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
+import eu.jsentinel.jcustos.authorization.api.roles.StaticRoleHierarchy;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.policy.api.JCustosPolicies;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
@@ -212,5 +213,79 @@ class SecureRouteEvaluatorTest {
     AuthorizationDecision d = evaluator.evaluate(ctx(Optional.of(sub)),
         ann(new String[]{}, new String[]{"doc:read", "doc:write"}, ""));
     assertEquals(AuthorizationDecision.Granted.class, d.getClass());
+  }
+
+  // ── SC063: the matchers of @RequiresRole / @RequiresPermission ──────
+
+  private static void registerSuperAdminHierarchy() {
+    JCustosServiceResolver.setRoleHierarchy(StaticRoleHierarchy.builder()
+        .role(new RoleName("SUPER_ADMIN")).inheritsFrom(new RoleName("ADMIN"))
+        .build());
+  }
+
+  @Test
+  void sc063_roleImpliedThroughTheHierarchyIsGranted() {
+    registerSuperAdminHierarchy();
+    try {
+      JCustosSubject superAdmin = subject(Set.of(new RoleName("SUPER_ADMIN")), Set.of());
+      assertEquals(AuthorizationDecision.Granted.class, evaluator.evaluate(
+          ctx(Optional.of(superAdmin)), ann(new String[]{"ADMIN"}, new String[]{}, "")).getClass(),
+          "@RequiresRole(\"ADMIN\") admits SUPER_ADMIN - @SecureRoute used to refuse it");
+      JCustosSubject admin = subject(Set.of(new RoleName("ADMIN")), Set.of());
+      assertInstanceOf(AuthorizationDecision.Forbidden.class, evaluator.evaluate(
+          ctx(Optional.of(admin)), ann(new String[]{"SUPER_ADMIN"}, new String[]{}, "")),
+          "ADMIN does not imply SUPER_ADMIN");
+    } finally {
+      JCustosServiceResolver.resetAll();
+    }
+  }
+
+  @Test
+  void sc063_hierarchyRegisteredLaterIsHonoured() {
+    JCustosSubject superAdmin = subject(Set.of(new RoleName("SUPER_ADMIN")), Set.of());
+    SecureRoute adminOnly = ann(new String[]{"ADMIN"}, new String[]{}, "");
+    assertInstanceOf(AuthorizationDecision.Forbidden.class,
+        evaluator.evaluate(ctx(Optional.of(superAdmin)), adminOnly),
+        "without a hierarchy roles match exactly");
+    registerSuperAdminHierarchy();
+    try {
+      assertEquals(AuthorizationDecision.Granted.class,
+          evaluator.evaluate(ctx(Optional.of(superAdmin)), adminOnly).getClass());
+    } finally {
+      JCustosServiceResolver.resetAll();
+    }
+  }
+
+  @Test
+  void sc063_terminalWildcardCoversThePermission() {
+    JCustosSubject wild = subject(Set.of(new RoleName("OPERATOR")),
+        Set.of(new PermissionName("admin:*")));
+    assertEquals(AuthorizationDecision.Granted.class, evaluator.evaluate(ctx(Optional.of(wild)),
+            ann(new String[]{}, new String[]{"admin:lockouts", "admin:sessions"}, "")).getClass(),
+        "@RequiresPermission admits admin:* - @SecureRoute used to refuse it");
+  }
+
+  @Test
+  void sc063_noOverAdmission() {
+    registerSuperAdminHierarchy();
+    try {
+      JCustosSubject unrelated = subject(Set.of(new RoleName("USER")),
+          Set.of(new PermissionName("administrator:x"), new PermissionName("adm:*")));
+      assertInstanceOf(AuthorizationDecision.Forbidden.class, evaluator.evaluate(
+          ctx(Optional.of(unrelated)), ann(new String[]{"ADMIN"}, new String[]{}, "")));
+      assertInstanceOf(AuthorizationDecision.Forbidden.class, evaluator.evaluate(
+          ctx(Optional.of(unrelated)), ann(new String[]{}, new String[]{"admin:x"}, "")),
+          "adm:* does not cover admin:x");
+      JCustosSubject wild = subject(Set.of(), Set.of(new PermissionName("admin:*")));
+      assertInstanceOf(AuthorizationDecision.Forbidden.class, evaluator.evaluate(
+          ctx(Optional.of(wild)), ann(new String[]{}, new String[]{"administrator:x"}, "")),
+          "admin:* does not cover administrator:x");
+      JCustosSubject superAdmin = subject(Set.of(new RoleName("SUPER_ADMIN")), Set.of());
+      assertInstanceOf(AuthorizationDecision.Forbidden.class, evaluator.evaluate(
+          ctx(Optional.of(superAdmin)), ann(new String[]{"ADMIN"}, new String[]{"admin:lockouts"}, "")),
+          "roles and permissions stay AND-composed");
+    } finally {
+      JCustosServiceResolver.resetAll();
+    }
   }
 }

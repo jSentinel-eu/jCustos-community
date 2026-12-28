@@ -166,6 +166,14 @@ final class PolicyVisibility {
             "secured-ui/unknown-policy: policy={} — PolicyRegistry has no entry", policyName);
         denyVisible(component, mode);
       }
+      case EvaluationFailed -> {
+        // SC064: the evaluator answers a throwing policy with a denial instead of the
+        // exception; a binding that cannot be evaluated stays hidden and disabled in every
+        // mode, as SecuredBindingRegistry treats a failing refresh (SB64)
+        HasLogger.staticLogger().warn(
+            "secured-ui/policy-evaluation-failed: policy={} could not be evaluated", policyName);
+        denyVisible(component, SecuredVisibilityMode.HIDE);
+      }
       case StepUpRequired -> {
         HasLogger.staticLogger().debug(
             "secured-ui/step-up-required: policy={}", policyName);
@@ -226,6 +234,10 @@ final class PolicyVisibility {
     if (decision instanceof PolicyDecision.StepUpRequired stepUp) {
       return new Evaluation(Verdict.StepUpRequired, stepUp.requirement());
     }
+    if (decision instanceof PolicyDecision.Denied denied
+        && RequiresPolicyEvaluator.REASON_EVALUATION_FAILED.equals(denied.reason())) {
+      return new Evaluation(Verdict.EvaluationFailed, Optional.empty());
+    }
     return new Evaluation(Verdict.DeniedByPolicy, Optional.empty());
   }
 
@@ -271,6 +283,6 @@ final class PolicyVisibility {
   }
 
   private enum Verdict {
-    Allowed, DeniedNoSubject, DeniedByPolicy, UnknownPolicy, StepUpRequired
+    Allowed, DeniedNoSubject, DeniedByPolicy, UnknownPolicy, StepUpRequired, EvaluationFailed
   }
 }

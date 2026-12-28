@@ -181,6 +181,16 @@ public final class JCustosPolicies {
   /** Reason of the {@code Denied} decision when the two tenants differ or one is unknown. */
   static final String TENANT_MISMATCH_DENY_REASON =
       "subject and resource must share the same tenant";
+  /**
+   * Reason of the {@code Denied} decision of {@link #sameTenant(String)} and its overloads when
+   * the subject-tenant access attribute names another tenant than the registered
+   * {@link SubjectIdResolver#tenantFor(Object)} answers for the signed-in subject (SC062), so
+   * the conflict shows in the audit trail ({@code PolicyEvaluated}).
+   *
+   * @since 00.87.00
+   */
+  static final String SUBJECT_TENANT_CONFLICT_DENY_REASON =
+      "subject tenant attribute contradicts the resolved subject tenant";
 
   /**
    * How much evidence {@link #sameTenant(String, String, String, TenantEvidence)}
@@ -251,13 +261,26 @@ public final class JCustosPolicies {
    *   <li><em>Subject side:</em> the {@code subjectTenantKey} access
    *   attribute when the adapter or application set one; otherwise the
    *   tenant of the current subject through the registered
-   *   {@link SubjectIdResolver#tenantFor(Object)}.</li>
+   *   {@link SubjectIdResolver#tenantFor(Object)}. The attribute can only
+   *   narrow the decision, never widen it (SC062, CWE-639, CWE-863): when the
+   *   resolver answers a real tenant for the signed-in subject - neither
+   *   {@link TenantId#DEFAULT} nor the reserved identifier - and the
+   *   attribute names another one, the policy denies with the reason
+   *   {@code "subject tenant attribute contradicts the resolved subject tenant"}.
+   *   A resolver answering {@code DEFAULT} (a lambda, the DX bootstraps'
+   *   default) counts as "tenant unknown", and the attribute decides as
+   *   before.</li>
    * </ul>
-   * A tenant taken from the request - subdomain, header, the tenant of the
-   * signed-in subject - is only a claim about the resource. Multi-tenant
-   * applications register a {@code ResourceResolver} that implements
-   * {@code tenantOf}, or choose {@link TenantEvidence#STORED_REQUIRED} to deny
-   * whenever the stored tenant is not known.
+   * The subject-tenant attribute must carry the tenant of the
+   * <em>authenticated subject</em>, taken from a trusted source - the user
+   * directory, the session, a verified token claim. A tenant taken from the
+   * request - subdomain, header, path segment - is only a claim: it belongs
+   * into the {@link ResourceRef}, where it is a claim about the resource,
+   * never under {@code subjectTenantKey} unless the application has checked
+   * that the subject is a member of that tenant. Multi-tenant applications
+   * register a {@code ResourceResolver} that implements {@code tenantOf}, or
+   * choose {@link TenantEvidence#STORED_REQUIRED} to deny whenever the stored
+   * tenant is not known.
    *
    * <p>{@code @RequiresPolicy} resolves the attributes of a {@link ResourceRef}
    * in the access attributes (key {@link ResourceRef#ATTRIBUTE_KEY}); paths
@@ -290,7 +313,9 @@ public final class JCustosPolicies {
    * {@link ResourceRef} whose resolver does not declare a stored tenant (or has
    * no resolver) denies, and without a reference only the resolved
    * {@link PolicyContext#resourceAttributes()} count, never the access
-   * attributes.
+   * attributes. The subject side is the same in both cases: a subject-tenant
+   * attribute that contradicts the resolver's real tenant for the signed-in
+   * subject denies (SC062).
    *
    * <pre>
    * registry.register(JCustosPolicies.sameTenant("docs.same-tenant",
@@ -324,6 +349,10 @@ public final class JCustosPolicies {
    * installation. In a multi-tenant application it admits every subject whose
    * tenant could not be established to every resource described without a
    * tenant - use {@link #sameTenant(String)} there.
+   *
+   * <p>The check of the subject-tenant attribute against the registered
+   * {@link SubjectIdResolver} applies here too (SC062): an attribute that
+   * contradicts a real tenant the resolver answers denies.
    *
    * @param policyName non-blank policy name
    * @return ready-to-register policy
@@ -402,7 +431,11 @@ public final class JCustosPolicies {
           && (defaultMatches || !subjectTenant.get().equals(TenantId.DEFAULT))
           && subjectTenant.equals(resourceTenant);
     };
-    PolicyBuilder builder = Policy.named(policyName);
+    // SC062 (CWE-639, CWE-863): the attribute may narrow the subject side, never override the
+    // registered resolver - first rule, for the strict and the single-tenant variant alike
+    PolicyBuilder builder = Policy.named(policyName)
+        .denyIf(ctx -> subjectTenantContradicts(ctx, subjectTenantKey, defaultMatches),
+            SUBJECT_TENANT_CONFLICT_DENY_REASON);
     if (!defaultMatches) {
       builder = builder.denyIf(
           ctx -> fallsBackToDefault(ctx, subjectTenantKey, resourceTenantKey, evidence),
@@ -421,9 +454,12 @@ public final class JCustosPolicies {
    * the resource tenant is the stored tenant when the resolver of the
    * {@link ResourceRef} declares one, otherwise the tenant the reference
    * claims; the subject tenant comes from the registered
-   * {@link SubjectIdResolver} unless an explicit attribute overrides it.
-   * {@link TenantId#DEFAULT} on either side denies (SB69); single-tenant
-   * applications use {@link #sameTenantAllowingDefault(String)}.
+   * {@link SubjectIdResolver}; an explicit attribute takes its place only
+   * where the resolver knows no real tenant, and one that contradicts the
+   * resolver's real tenant denies (SC062). The attribute carries the tenant of
+   * the authenticated subject from a trusted source, never a tenant the
+   * request names. {@link TenantId#DEFAULT} on either side denies (SB69);
+   * single-tenant applications use {@link #sameTenantAllowingDefault(String)}.
    */
   public static Policy sameTenant(String policyName) {
     return sameTenant(policyName, SUBJECT_TENANT_KEY, RESOURCE_TENANT_KEY);
@@ -435,7 +471,10 @@ public final class JCustosPolicies {
    * and the current subject - never the resource resolver - so the policy
    * consults the resolver once per evaluation. A reference without a tenant
    * suffices: its stored tenant either equals {@code DEFAULT} or contradicts
-   * the reference, and both deny.
+   * the reference, and both deny. An explicit subject attribute with a real
+   * tenant is not looked at here; the subject side is guarded in addition by
+   * {@link #subjectTenantContradicts(PolicyContext, String, boolean)}, which
+   * runs first (SC062).
    */
   private static boolean fallsBackToDefault(PolicyContext ctx, String subjectTenantKey,
                                             String resourceTenantKey, TenantEvidence evidence) {
@@ -462,6 +501,28 @@ public final class JCustosPolicies {
       return tenant.equals(TenantId.DEFAULT);
     }
     return value instanceof String s && TenantId.isReserved(s);
+  }
+
+  /**
+   * Whether the subject-tenant attribute contradicts the tenant the registered
+   * {@link SubjectIdResolver} answers for the signed-in subject (SC062, CWE-639, CWE-863). The
+   * resolver is asked only when the attribute names a tenant. Its answer counts only when it is
+   * a real tenant: an empty answer, {@link TenantId#DEFAULT} and the reserved identifier mean
+   * "tenant unknown" - the answer of a lambda resolver and of the DX bootstraps' default - and
+   * leave the decision to the attribute, as before (SB69 stays untouched).
+   */
+  private static boolean subjectTenantContradicts(PolicyContext ctx, String subjectTenantKey,
+                                                  boolean defaultMatches) {
+    Optional<TenantId> explicit =
+        tenantAttribute(ctx.accessContext().attributes().get(subjectTenantKey), defaultMatches);
+    if (explicit.isEmpty()) {
+      return false;
+    }
+    return currentSubjectTenant()
+        .filter(resolved -> !resolved.equals(TenantId.DEFAULT)
+            && !TenantId.isReserved(resolved.value()))
+        .map(resolved -> !resolved.equals(explicit.get()))
+        .orElse(false);
   }
 
   static Optional<TenantId> subjectTenantOf(PolicyContext ctx, String subjectTenantKey,

@@ -18,6 +18,7 @@ import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.authorization.api.roles.StaticRoleHierarchy;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
 import eu.jsentinel.jcustos.components.SessionManagementScope;
@@ -108,6 +109,25 @@ class SessionManagementAccessTest {
     AuthorizationDecision decision = evaluator.evaluate(
         context(Optional.of(subject(Set.of(), Set.of(ADMIN_SESSIONS)))), null);
     assertInstanceOf(AuthorizationDecision.Granted.class, decision);
+  }
+
+  @Test
+  @DisplayName("SC063: a terminal wildcard and an inherited role meet the requirement, as on REST")
+  void wildcardAndHierarchyGranted() {
+    SessionManagementContext.publish(new InMemorySessionStore(), null, Requirement.permission(ADMIN_SESSIONS));
+    assertInstanceOf(AuthorizationDecision.Granted.class, evaluator.evaluate(
+            context(Optional.of(subject(Set.of(), Set.of(new PermissionName("admin:*"))))), null),
+        "@RequiresPermission(\"admin:sessions\") admits admin:* - the route must not refuse it");
+    assertInstanceOf(AuthorizationDecision.Forbidden.class, evaluator.evaluate(
+            context(Optional.of(subject(Set.of(), Set.of(new PermissionName("adm:*"))))), null),
+        "adm:* does not cover admin:sessions");
+
+    SessionManagementContext.reset();
+    JCustosServiceResolver.setRoleHierarchy(StaticRoleHierarchy.builder()
+        .role(new RoleName("SUPER_ADMIN")).inheritsFrom(ADMIN).build());
+    SessionManagementContext.publish(new InMemorySessionStore(), null, Requirement.role(ADMIN));
+    assertInstanceOf(AuthorizationDecision.Granted.class, evaluator.evaluate(
+        context(Optional.of(subject(Set.of(new RoleName("SUPER_ADMIN")), Set.of()))), null));
   }
 
   @Test

@@ -528,6 +528,93 @@ class JCustosPoliciesTest {
     assertEquals(1, store.lookups.size());
   }
 
+  // ── sameTenant: the subject-tenant attribute against the resolver (SC062) ──
+
+  private static PolicyContext ctxWithSubjectTenant(Object subjectTenant, ResourceRef ref) {
+    return ctxWithResource("alice", Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, subjectTenant), ref);
+  }
+
+  @Test
+  @DisplayName("SC062: an attribute contradicting the resolver's real tenant is denied by every variant")
+  void sameTenantDeniesSubjectAttributeContradictingResolver() {
+    registerDocuments(true);
+    bindSubjectWithTenant("alice", TenantId.of("acme"));
+    PolicyContext foreign = ctxWithSubjectTenant("globex",
+        new ResourceRef("document", "42", TenantId.of("globex")));
+
+    for (Policy p : new Policy[]{
+        JCustosPolicies.sameTenant("p"),
+        JCustosPolicies.sameTenant("p", JCustosPolicies.SUBJECT_TENANT_KEY,
+            JCustosPolicies.RESOURCE_TENANT_KEY, JCustosPolicies.TenantEvidence.STORED_REQUIRED),
+        JCustosPolicies.sameTenantAllowingDefault("p")}) {
+      PolicyDecision.Denied denied = assertInstanceOf(PolicyDecision.Denied.class,
+          p.evaluate(foreign),
+          "alice of acme names globex in the request - the attribute used to override the resolver");
+      assertEquals(JCustosPolicies.SUBJECT_TENANT_CONFLICT_DENY_REASON, denied.reason());
+    }
+    assertEquals("subject tenant attribute contradicts the resolved subject tenant",
+        JCustosPolicies.SUBJECT_TENANT_CONFLICT_DENY_REASON);
+  }
+
+  @Test
+  @DisplayName("SC062: an attribute agreeing with the resolver keeps granting")
+  void sameTenantAgreeingSubjectAttributeGrants() {
+    registerDocuments(true);
+    bindSubjectWithTenant("alice", TenantId.of("acme"));
+    PolicyContext own = ctxWithSubjectTenant("acme",
+        new ResourceRef("document", "7", TenantId.of("acme")));
+
+    assertInstanceOf(PolicyDecision.Allowed.class, JCustosPolicies.sameTenant("p").evaluate(own));
+    assertInstanceOf(PolicyDecision.Allowed.class,
+        JCustosPolicies.sameTenantAllowingDefault("p").evaluate(own));
+  }
+
+  @Test
+  @DisplayName("SC062: a TenantId attribute is checked like a String attribute")
+  void sameTenantDeniesContradictingTenantIdAttribute() {
+    registerDocuments(true);
+    bindSubjectWithTenant("alice", TenantId.of("acme"));
+    PolicyDecision.Denied denied = assertInstanceOf(PolicyDecision.Denied.class,
+        JCustosPolicies.sameTenant("p").evaluate(ctxWithSubjectTenant(TenantId.of("globex"),
+            new ResourceRef("document", "42", TenantId.of("globex")))));
+    assertEquals(JCustosPolicies.SUBJECT_TENANT_CONFLICT_DENY_REASON, denied.reason());
+  }
+
+  @Test
+  @DisplayName("SC062: a resolver answering DEFAULT leaves the decision to the attribute")
+  void sameTenantDefaultResolverKeepsAttribute() {
+    registerDocuments(true);
+    bindSubjectWithLambdaResolver("alice");
+
+    assertInstanceOf(PolicyDecision.Allowed.class, JCustosPolicies.sameTenant("p").evaluate(
+        ctxWithSubjectTenant("acme", new ResourceRef("document", "7", TenantId.of("acme")))),
+        "RestSecurity.bootstrap() and lambda resolvers rely on the attribute");
+    PolicyDecision.Denied foreign = assertInstanceOf(PolicyDecision.Denied.class,
+        JCustosPolicies.sameTenant("p").evaluate(ctxWithSubjectTenant("acme",
+            new ResourceRef("document", "42", TenantId.of("globex")))));
+    assertEquals(JCustosPolicies.TENANT_MISMATCH_DENY_REASON, foreign.reason());
+  }
+
+  @Test
+  @DisplayName("SC062: without a resolver and without a bound subject the attribute decides as before")
+  void sameTenantAttributeWithoutResolver() {
+    registerDocuments(true);
+    assertInstanceOf(PolicyDecision.Allowed.class, JCustosPolicies.sameTenant("p").evaluate(
+        ctxWithSubjectTenant("acme", new ResourceRef("document", "7", TenantId.of("acme")))));
+  }
+
+  @Test
+  @DisplayName("SC062: without an attribute the resolver path is unchanged")
+  void sameTenantResolverPathWithoutAttribute() {
+    registerDocuments(true);
+    bindSubjectWithTenant("alice", TenantId.of("acme"));
+    Policy p = JCustosPolicies.sameTenant("p");
+    assertInstanceOf(PolicyDecision.Denied.class, p.evaluate(ctxWithResource("alice", Map.of(),
+        new ResourceRef("document", "42", TenantId.of("globex")))));
+    assertInstanceOf(PolicyDecision.Allowed.class, p.evaluate(ctxWithResource("alice", Map.of(),
+        new ResourceRef("document", "7", TenantId.of("acme")))));
+  }
+
   @Test
   @DisplayName("SB69: sameTenantAllowingDefault keeps the key check")
   void sameTenantAllowingDefaultRejectsEqualKeys() {

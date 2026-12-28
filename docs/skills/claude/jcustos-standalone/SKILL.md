@@ -120,7 +120,10 @@ SecurityAuditReader())`, so the role table of the authorisation service
 decides who reads the audit, and a refusal is audited as `AccessDenied`. It
 shows the newest `Main.AUDIT_LIMIT` (50) events of the last hour, listed
 oldest first: the window bounds the query - never the whole history - and
-the reader keeps the end of it, so the event just written is always shown. Do not compare role names inline. A
+the reader keeps the end of it, so the event just written is always shown. Do not compare role names inline:
+`PermissionGuard.hasRole`/`hasPermission` match through the registered `RoleHierarchy` and with
+terminal wildcards (`admin:*`), as `JCustosEnforcer` and every other enforcement point do since
+00.87.00 (SL023, SC063); `hasRoleExactly`/`hasPermissionExactly` keep the literal comparison. A
 `PermissionGuard` denial names the subject that was checked, never the
 caller (RF03): checking another user records that user's id - through the
 `SubjectIdResolver` when the object is of the subject type - and a view

@@ -67,6 +67,14 @@ public interface SubjectIdResolver<U> {
    * {@code JCustosPolicies.sameTenantAllowingDefault(..)}, meant for
    * single-tenant installations, accepts it. A tenant identifier taken from a
    * claim or a request is built with {@link TenantId#ofExternal(String)}.
+   * <p>
+   * An answer other than {@code DEFAULT} is authoritative (SC062, CWE-639):
+   * since 00.87.00 {@code sameTenant(..)} denies when the subject-tenant access
+   * attribute ({@code JCustosPolicies.SUBJECT_TENANT_KEY}) names another
+   * tenant, with the reason
+   * {@code "subject tenant attribute contradicts the resolved subject tenant"}.
+   * An application that lets a person act in one of several tenants answers
+   * the active tenant of the session here, after checking the membership.
    *
    * @param subject typed user; never {@code null}
    * @return tenant scope, never {@code null}
