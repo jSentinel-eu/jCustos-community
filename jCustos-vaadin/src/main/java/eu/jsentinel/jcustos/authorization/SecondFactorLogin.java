@@ -100,9 +100,11 @@ import java.util.Set;
  * the pending login of the session is dropped and nothing is bound: a factor proved for one
  * account never completes the login of another. A ceremony that spans requests (a WebAuthn
  * challenge and its assertion) therefore binds its challenge to the state it started with and
- * passes that state on. An adapter whose check uses the factor up - a recovery code, a TOTP time
- * step - first asks {@link #stillPending(PendingSecondFactor)}, so that an expired or replaced
- * login does not consume it; a replaced one is dropped there as well.
+ * passes that state on. An adapter whose check has lasting or audited side effects - it uses the
+ * factor up (a recovery code, a TOTP time step), advances a security key's sign count or audits
+ * a successful key sign-in (SC098) - first asks {@link #stillPending(PendingSecondFactor)}, so
+ * that an expired or replaced login does not consume, change or audit anything; a replaced one
+ * is dropped there as well.
  *
  * <p><strong>Failed attempts.</strong>
  * {@link #recordFailure(PendingSecondFactor, ProofMethod, String)} counts a failed factor and
@@ -374,9 +376,11 @@ public final class SecondFactorLogin {
   /**
    * Answers whether {@code expected} is still the live pending login of the current session -
    * present, not expired, under the session id it was created with, and not replaced by another
-   * login. A factor adapter asks this before it checks a factor that is used up by the check -
-   * a recovery code, a TOTP time step - so that a login which can no longer complete does not
-   * consume it (RF06 of 00.86.00). No failure is counted and nothing is audited. When another
+   * login. A factor adapter asks this before it checks a factor whose check has lasting or
+   * audited side effects - a recovery code or a TOTP time step that is used up, a security key
+   * whose sign count advances and whose sign-in is audited - so that a login which can no
+   * longer complete consumes, changes and audits nothing (RF06 of 00.86.00; the security key
+   * since 00.87.00, SC098). No failure is counted and nothing is audited. When another
    * login replaced {@code expected}, the session's pending login is dropped, exactly as
    * {@link #complete} and {@link #recordFailure} drop it (fail closed); an invalid state found
    * on the read is removed, as on every read.

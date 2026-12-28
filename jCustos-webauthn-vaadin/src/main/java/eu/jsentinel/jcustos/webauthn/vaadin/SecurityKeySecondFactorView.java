@@ -72,14 +72,17 @@ public abstract class SecurityKeySecondFactorView extends SecondFactorView {
   }
 
   /**
-   * The security-key component for {@code pending}, wired to this view.
+   * The security-key component for {@code pending}, wired to this view. Before the ceremony
+   * starts and before the key's answer is checked it asks the view's
+   * {@code confirmStillPending} (SC098): an expired or replaced login checks no key, and the
+   * view refuses it as it does for TOTP and recovery codes.
    *
    * @param pending the pending login {@code factorComponent} received; non-null
    * @return the component
    */
   protected final Component securityKeyComponent(PendingSecondFactor pending) {
     return new SecurityKeySecondFactor(securityKeyCeremonies(), pending, this::completeLogin,
-        this::reportFailedFactor);
+        this::reportFailedFactor, this::confirmStillPending);
   }
 
   /**

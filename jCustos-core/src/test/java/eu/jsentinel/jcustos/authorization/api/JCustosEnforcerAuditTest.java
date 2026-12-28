@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.authorization.api;
 
 import eu.jsentinel.jcustos.audit.AccessDenied;
+import eu.jsentinel.jcustos.audit.StepUpChallenged;
 import eu.jsentinel.jcustos.audit.AccessGranted;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
@@ -114,6 +115,26 @@ class JCustosEnforcerAuditTest {
   @interface Broken {
   }
 
+  /** An evaluator that asks for a step-up (SC096). */
+  public static final class StepUpEvaluator implements AuthorizationEvaluator<NeedsStepUp> {
+    @Override
+    public AuthorizationDecision evaluate(AccessContext context, NeedsStepUp annotation) {
+      return AuthorizationDecision.stepUpRequired("fresh-proof", "TOTP");
+    }
+  }
+
+  @Retention(RetentionPolicy.RUNTIME)
+  @Target({ElementType.METHOD, ElementType.TYPE})
+  @JCustosAnnotation(StepUpEvaluator.class)
+  @interface NeedsStepUp {
+  }
+
+  static class StepUpOps {
+    @NeedsStepUp
+    public void transfer() {
+    }
+  }
+
   static class BrokenOps {
     @Broken
     public void run() {
@@ -191,7 +212,7 @@ class JCustosEnforcerAuditTest {
   }
 
   @Test
-  @DisplayName("enforce: the deny-by-default refusal is audited as DeniedByDefault:no-annotation")
+  @DisplayName("enforce: the deny-by-default refusal of a signed-in caller carries the REST key (SC096)")
   void denyByDefaultIsAudited() throws Exception {
     JCustosServiceResolver.setDenyByDefault(true);
     bind("ada", Set.of("ADMIN"), Set.of());
@@ -200,9 +221,40 @@ class JCustosEnforcerAuditTest {
     assertThrows(AccessDeniedException.class, () -> JCustosEnforcer.enforce(open, Unannotated.class));
 
     AccessDenied denied = single(AccessDenied.class);
-    assertEquals(MethodSecurityAudit.REASON_DENIED_BY_DEFAULT, denied.reason());
+    assertEquals("Forbidden:deny-by-default:no-security-annotation", denied.reason(),
+        "until 00.86.00 DeniedByDefault:no-annotation, a key no other adapter wrote");
     assertEquals(Unannotated.class.getName() + "#open", denied.route());
     assertEquals("id-ada", denied.subjectId());
+  }
+
+  @Test
+  @DisplayName("enforce: the deny-by-default refusal of an anonymous caller is Unauthenticated (SC096)")
+  void denyByDefaultAnonymousIsAudited() throws Exception {
+    JCustosServiceResolver.setDenyByDefault(true);
+    Method open = Unannotated.class.getMethod("open");
+
+    assertThrows(AccessDeniedException.class, () -> JCustosEnforcer.enforce(open, Unannotated.class));
+
+    AccessDenied denied = single(AccessDenied.class);
+    assertEquals("Unauthenticated:deny-by-default:no-security-annotation", denied.reason());
+    assertNull(denied.subjectId());
+  }
+
+  @Test
+  @DisplayName("enforce: a step-up decision publishes AccessDenied and StepUpChallenged, as REST and Vaadin do (SC096)")
+  void stepUpIsAuditedWithChallenge() throws Exception {
+    bind("ada", Set.of("ADMIN"), Set.of());
+    Method transfer = StepUpOps.class.getMethod("transfer");
+
+    assertThrows(AccessDeniedException.class, () -> JCustosEnforcer.enforce(transfer, StepUpOps.class));
+
+    assertEquals(2, audit.events.size(), audit.events.toString());
+    AccessDenied denied = assertInstanceOf(AccessDenied.class, audit.events.get(0));
+    assertEquals("StepUpRequired:TOTP:fresh-proof", denied.reason());
+    StepUpChallenged challenged = assertInstanceOf(StepUpChallenged.class, audit.events.get(1),
+        "until 00.86.00 the method path published no StepUpChallenged");
+    assertEquals("TOTP", challenged.method());
+    assertEquals("id-ada", challenged.subjectId());
   }
 
   @Test

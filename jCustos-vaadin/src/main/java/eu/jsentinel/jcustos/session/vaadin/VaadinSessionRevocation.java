@@ -33,10 +33,14 @@ import com.vaadin.flow.internal.CurrentInstance;
 import com.vaadin.flow.server.VaadinSession;
 import com.vaadin.flow.server.VaadinSessionState;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -120,6 +124,26 @@ import static java.util.Objects.requireNonNull;
  * audited with an empty subject id: there is nobody to name. Until this follow-up a session
  * ended without a resolver and without a record was audited with an empty id.
  *
+ * <p><strong>Sessions restored from a persisted or replicated HTTP session (SC097, CWE-613,
+ * since 00.87.00).</strong> A container that persists its sessions across a restart, or
+ * replicates them to another node, hands the {@code VaadinSession} back without a session-init
+ * event, so the restored session is not among the live sessions of this node, and
+ * {@link #terminate(SessionId, String)} and {@link #terminateAllOf(String, TenantId)} could not
+ * reach it: without a session store the logged-out subject went on working in it. Both calls
+ * now also note the revocation in a bounded list of this JVM, and the per-request check of
+ * {@code SessionLifetimeListener} looks at every session it does not track yet: one whose
+ * reference or whose subject (by the tenant rule of RF01) was revoked meanwhile is ended at
+ * its first checked request - client message, push message, download, upload or navigation -
+ * otherwise it is tracked from then on and every later revocation reaches it at once. A
+ * resolver that fails while a logout is noted ends the session (fail closed). An entry is
+ * kept for {@value #PENDING_RETENTION_HOURS} hours, longer than the default absolute lifetime
+ * of 12 hours; at most {@value #PENDING_LIMIT} entries are kept, the oldest are dropped first,
+ * with one warning. The list is not counted in the return value of
+ * {@link #terminateAllOf(String, TenantId)}. It holds no login time: a session of the same
+ * subject that was signed in after the logout on another node, and is restored here within the
+ * retention, is ended once as well (fail closed); the user signs in again. Across nodes, and
+ * for an immediate effect, {@code .sessions(s -> s.storeBacked(...))} remains the means.</p>
+ *
  * <p>The holder is process-wide. {@code VaadinSecurity.bootstrap()} publishes the store
  * whenever store-backed sessions are configured ({@code .sessions(s -> s.storeBacked(...))});
  * applications that wire the pieces by hand call {@link #useSessionStore(SessionStore)}
@@ -161,6 +185,23 @@ public final class VaadinSessionRevocation {
   /** Live sessions of this node; weak so a session the container dropped is not kept alive. */
   private static final Set<VaadinSession> LIVE =
       Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
+  /** SC097: how long a revocation of a session this node did not track is kept, in hours. */
+  static final long PENDING_RETENTION_HOURS = 24;
+  /** SC097: the most revocations of untracked sessions kept; the oldest are dropped first. */
+  static final int PENDING_LIMIT = 10_000;
+
+  /** SC097: a logout of every session of a subject; {@code tenant == null} is every tenant. */
+  private record PendingLogout(String subjectId, TenantId tenant) {
+  }
+
+  /** SC097: guards the two lists below; both keep insertion order, the oldest first. */
+  private static final Object PENDING = new Object();
+  private static final Map<PendingLogout, Instant> PENDING_SUBJECT_LOGOUTS = new LinkedHashMap<>();
+  private static final Map<String, Instant> PENDING_SESSION_REVOKES = new LinkedHashMap<>();
+  private static final AtomicBoolean PENDING_OVERFLOW_WARNED = new AtomicBoolean();
+  private static final AtomicReference<Clock> PENDING_CLOCK =
+      new AtomicReference<>(Clock.systemUTC());
 
   private VaadinSessionRevocation() {
     throw new AssertionError("no instances");
@@ -238,6 +279,138 @@ public final class VaadinSessionRevocation {
   static void reset() {
     STORE.set(null);
     LIVE.clear();
+    synchronized (PENDING) {
+      PENDING_SUBJECT_LOGOUTS.clear();
+      PENDING_SESSION_REVOKES.clear();
+    }
+    PENDING_OVERFLOW_WARNED.set(false);
+    PENDING_CLOCK.set(Clock.systemUTC());
+  }
+
+  /** Test seam (SC097): the clock the retention of the pending revocations runs on. */
+  static void usePendingClock(Clock clock) {
+    PENDING_CLOCK.set(clock == null ? Clock.systemUTC() : clock);
+  }
+
+  /** Test seam (SC097): the number of pending revocations of untracked sessions. */
+  static int pendingCount() {
+    synchronized (PENDING) {
+      pruneExpired(PENDING_CLOCK.get().instant());
+      return PENDING_SUBJECT_LOGOUTS.size() + PENDING_SESSION_REVOKES.size();
+    }
+  }
+
+  private static <K> void notePending(Map<K, Instant> pending, K key) {
+    Instant now = PENDING_CLOCK.get().instant();
+    synchronized (PENDING) {
+      pruneExpired(now);
+      pending.remove(key);
+      pending.put(key, now);
+      int size = PENDING_SUBJECT_LOGOUTS.size() + PENDING_SESSION_REVOKES.size();
+      if (size <= PENDING_LIMIT) {
+        return;
+      }
+      // the oldest entry of either list goes
+      Map<?, Instant> older = oldest(PENDING_SUBJECT_LOGOUTS).isBefore(oldest(PENDING_SESSION_REVOKES))
+          ? PENDING_SUBJECT_LOGOUTS : PENDING_SESSION_REVOKES;
+      older.remove(older.keySet().iterator().next());
+    }
+    if (PENDING_OVERFLOW_WARNED.compareAndSet(false, true)) {
+      HasLogger.staticLogger().warn("Session revocation: more than {} revocations of sessions this"
+          + " node does not track are pending; the oldest are dropped. A session restored from a"
+          + " persisted HTTP session after such a revocation is then not ended - configure"
+          + " .sessions(s -> s.storeBacked(...)).", PENDING_LIMIT);
+    }
+  }
+
+  private static Instant oldest(Map<?, Instant> pending) {
+    return pending.isEmpty() ? Instant.MAX : pending.values().iterator().next();
+  }
+
+  /** Drops the entries past their retention; the caller holds {@link #PENDING}. */
+  private static void pruneExpired(Instant now) {
+    Instant cutoff = now.minus(Duration.ofHours(PENDING_RETENTION_HOURS));
+    PENDING_SUBJECT_LOGOUTS.values().removeIf(at -> at.isBefore(cutoff));
+    PENDING_SESSION_REVOKES.values().removeIf(at -> at.isBefore(cutoff));
+  }
+
+  /**
+   * SC097 (CWE-613): called by {@code SessionLifetimeListener} on every checked request, under
+   * the lock of {@code locked}, with the session bound to the thread. A session this node
+   * tracks returns at once. A session it does not track - restored from a persisted or
+   * replicated HTTP session, without a session-init event - is ended when a revocation of its
+   * reference, or a logout of its subject, was noted meanwhile: the subject, the
+   * security-version snapshot and a bound token credential are cleared and
+   * {@code SessionInvalidated} is audited; the caller closes the session as for an expired
+   * one. Otherwise the session stays tracked from now on. The session is tracked before the
+   * pending lists are read, so a concurrent revocation either is noted before the read or
+   * reaches the session through the live sessions; it cannot fall between the two. A resolver that fails while a logout
+   * is noted ends the session (XR05, fail closed).
+   *
+   * @param locked the session, locked and bound to the thread; {@code null} is ignored
+   * @return {@code true} when the session was ended and the caller has to close it
+   */
+  static boolean adoptIfUntracked(VaadinSession locked) {
+    // a session without a service is no session of a running node (a bare instance): it can be
+    // neither revoked through access() nor restored by a container, so it is not adopted
+    if (locked == null || locked.getService() == null || LIVE.contains(locked)) {
+      return false;
+    }
+    // track first, then read the pending lists: a terminate or terminateAllOf on another thread
+    // either notes its entry before the read below, or snapshots LIVE after this call and
+    // reaches the session through access() - it can no longer fall between the two and miss it
+    track(locked);
+    String sessionId = SessionTermination.sessionIdOf(locked);
+    Optional<String> reason;
+    try {
+      reason = pendingEndingOf(sessionId);
+    } catch (RuntimeException checkFailure) {
+      // the class only - the message may carry what the failing component was asked about
+      HasLogger.staticLogger().warn("Session revocation: a session restored from the HTTP session"
+          + " could not be checked against the pending logouts ({}); the session is ended",
+          checkFailure.getClass().getName());
+      reason = Optional.of(REASON_LOGOUT_ALL_SESSIONS);
+    }
+    if (reason.isEmpty()) {
+      return false;
+    }
+    // stays tracked until the caller's close fires the session-destroy listener; a concurrent
+    // access() from terminateAllOf finds the session no longer OPEN and skips it
+    String subjectId = auditSubjectId(null);
+    SessionTermination.clearIdentity(locked);
+    audit(subjectId, sessionId, reason.get());
+    return true;
+  }
+
+  /** SC097: the reason a pending revocation ends the current, untracked session for. */
+  private static Optional<String> pendingEndingOf(String sessionId) {
+    List<PendingLogout> logouts;
+    synchronized (PENDING) {
+      pruneExpired(PENDING_CLOCK.get().instant());
+      if (sessionId != null && !sessionId.isBlank()
+          && PENDING_SESSION_REVOKES.containsKey(SessionRef.of(sessionId))) {
+        return Optional.of(REASON_REVOKED);
+      }
+      if (PENDING_SUBJECT_LOGOUTS.isEmpty()) {
+        return Optional.empty();
+      }
+      logouts = new ArrayList<>(PENDING_SUBJECT_LOGOUTS.keySet());
+    }
+    Optional<Object> subject = CurrentSubject.currentPropagatingFailures();
+    if (subject.isEmpty()) {
+      return Optional.empty();
+    }
+    // XR05: a failing or missing resolver is thrown to the caller, which ends the session
+    SubjectIdResolver<Object> resolver = JCustosServiceResolver.findSubjectIdResolver()
+        .orElseThrow(() -> new IllegalStateException("no SubjectIdResolver"));
+    String bound = resolver.resolve(subject.get()).value();
+    for (PendingLogout logout : logouts) {
+      if (logout.subjectId().equals(bound)
+          && (logout.tenant() == null || mayBelongTo(subject.get(), logout.tenant()))) {
+        return Optional.of(REASON_LOGOUT_ALL_SESSIONS);
+      }
+    }
+    return Optional.empty();
   }
 
   /**
@@ -301,11 +474,18 @@ public final class VaadinSessionRevocation {
    *                        shows it; audited when no resolver yields an id. May be
    *                        {@code null} or blank when there is no record: the identity
    *                        handle of the bound subject is audited then
-   * @return {@code true} when a live session was found and its termination scheduled
+   * <p>SC097 (since 00.87.00): a session this node does not track - restored from a persisted
+   * or replicated HTTP session after a restart or failover - is not found, but ended at its
+   * next checked request on this node; see the class comment.
+   *
+   * @return {@code true} when a live session was found and its termination scheduled; a
+   *     restored session that is ended later is not counted
    */
   public static boolean terminate(SessionId sessionId, String recordSubjectId) {
     requireNonNull(sessionId, "sessionId must not be null");
     String wanted = SessionRef.of(sessionId.value());
+    // SC097: a session restored later from the HTTP session is ended at its first request
+    notePending(PENDING_SESSION_REVOKES, wanted);
     boolean found = false;
     for (VaadinSession session : liveSessions()) {
       String liveId = SessionTermination.sessionIdOf(session);
@@ -370,6 +550,10 @@ public final class VaadinSessionRevocation {
    * <p>Other nodes are not reached. For them mark the session records
    * {@link SessionStatus#REVOKED}, for instance through {@link #revoke(SessionRecord)}.
    *
+   * <p>SC097 (since 00.87.00): a session this node restored from a persisted or replicated
+   * HTTP session after a restart or failover is not ended at once, but at its next checked
+   * request on this node; it is not counted in the return value. See the class comment.
+   *
    * @param subjectId the subject id as the registered {@link SubjectIdResolver} yields it;
    *                  non-null and not blank
    * @param tenant    the tenant of the subject, or {@code null} to end the subject's sessions
@@ -394,6 +578,8 @@ public final class VaadinSessionRevocation {
       throw new IllegalStateException("No SubjectIdResolver is registered; the sessions of a"
           + " subject cannot be identified. Register one, or revoke the session records instead.");
     }
+    // SC097: a session restored later from the HTTP session is ended at its first request
+    notePending(PENDING_SUBJECT_LOGOUTS, new PendingLogout(subjectId, tenant));
     int endedOrPending = 0;
     VaadinSession current = VaadinSession.getCurrent();
     if (current != null && current.hasLock() && endOwnSessionIfOf(current, subjectId, tenant)) {

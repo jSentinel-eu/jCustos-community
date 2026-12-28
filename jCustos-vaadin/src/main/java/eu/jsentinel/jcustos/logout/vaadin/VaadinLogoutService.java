@@ -49,6 +49,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -65,9 +66,8 @@ import java.util.function.Supplier;
  * <p>
  * Order of operations on {@link LogoutScope#CurrentSession}:
  * <ol>
- *   <li>{@link SessionPolicy#onLogout(SessionContext) SessionPolicy.onLogout}
- *       notification — emits {@code SESSION_INVALIDATED} audit when the
- *       configured policy wants it.</li>
+ *   <li>The subject and the session reference for the session policy read (the notification
+ *       itself is the last step).</li>
  *   <li>The assurance of the session - its password, security-key, TOTP and federated
  *       proofs - removed ({@link VaadinAuthenticationAssurance#forgetAtLogout()}, RF02 since
  *       00.86.00). Until then a logout that kept the Vaadin and the HTTP session open left the
@@ -87,9 +87,24 @@ import java.util.function.Supplier;
  *   <li>When the Vaadin session is kept open: every other UI of the session
  *       closed through {@link VaadinLogoutGateway#closeOtherUis(String)}
  *       (SB63, since 00.84.30).</li>
- *   <li>HTTP session invalidated (when configured).</li>
  *   <li>Vaadin session closed (when configured).</li>
+ *   <li>HTTP session invalidated (when configured).</li>
+ *   <li>{@link SessionPolicy#onLogout(SessionContext) SessionPolicy.onLogout}
+ *       notification — emits {@code SESSION_INVALIDATED} audit when the
+ *       configured policy wants it.</li>
  * </ol>
+ *
+ * <p><strong>Every step runs (SC099, since 00.87.00).</strong> Each step from the core logout
+ * on is guarded on its own: a subject store, a listener, a route supplier or a gateway that
+ * throws no longer skips the steps after it. When the core logout fails, the subject is
+ * removed once more from the store and from {@link CurrentSubject}. A failed step is logged
+ * under {@value #TEARDOWN_STEP_FAILED} with its name and the class of the exception, a logout
+ * with failed steps once more under {@value #TEARDOWN_INCOMPLETE}; the first failure is then
+ * rethrown, so the caller learns that the logout was incomplete, but only after the session
+ * was taken down. Until 00.87.00 the first exception ended the logout where it occurred -
+ * after {@code SESSION_INVALIDATED} had already been audited, which was then the first step -
+ * and the HTTP session was invalidated before the Vaadin session was closed, so an
+ * {@code invalidate()} that threw kept the Vaadin session open.</p>
  *
  * <p><strong>{@link LogoutScope#AllSessionsOfSubject} (SB26, CWE-613, since 00.84.30).</strong>
  * Until then the scope ended no session at all - not even the caller's - and still audited a
@@ -128,6 +143,11 @@ import java.util.function.Supplier;
  *       {@value #ALL_SESSIONS_NOTHING_ENDED} is logged, without the subject id. Sessions of
  *       other subjects, the caller's own included, do not count (RF01; until then any live
  *       session on this node suppressed the warning).</li>
+ *   <li><strong>Restored sessions (SC097, since 00.87.00):</strong> a session this node
+ *       restored from a persisted or replicated HTTP session after a restart or failover is not
+ *       ended at once and not counted, but ended at its next checked request on this node;
+ *       across nodes and for an immediate effect configure
+ *       {@code .sessions(s -> s.storeBacked(...))}.</li>
  *   <li><strong>Store found nothing:</strong> when a session store is registered but holds no
  *       active record of the subject in the tenant, while sessions were ended otherwise - for
  *       instance on this node - a warning with the key
@@ -182,6 +202,33 @@ public final class VaadinLogoutService<U> implements LogoutService {
    */
   public static final String ALL_SESSIONS_STORE_REVOKED_NOTHING =
       "logout/all-sessions-store-revoked-nothing";
+
+  /**
+   * Log key of a step of the {@link LogoutScope#CurrentSession} teardown that failed; the
+   * teardown went on (SC099).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String TEARDOWN_STEP_FAILED = "logout/teardown-step-failed";
+  /**
+   * Log key of a {@link LogoutScope#CurrentSession} logout that ran every step but in which at
+   * least one failed; the line names the failed steps, the first failure is then rethrown
+   * (SC099, decision SC099-D1).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String TEARDOWN_INCOMPLETE = "logout/teardown-incomplete";
+
+  private static final String STEP_CORE_LOGOUT = "core-logout";
+  private static final String STEP_DELETE_SUBJECT = "delete-subject";
+  private static final String STEP_TOKEN_CREDENTIAL = "token-credential";
+  private static final String STEP_FEDERATED_LOGIN = "federated-login";
+  private static final String STEP_REDIRECT = "redirect";
+  private static final String STEP_CLOSE_OTHER_UIS = "close-other-uis";
+  private static final String STEP_CLOSE_VAADIN_SESSION = "close-vaadin-session";
+  private static final String STEP_INVALIDATE_HTTP_SESSION = "invalidate-http-session";
 
   private final SubjectStore subjectStore;
   private final Class<U> subjectType;
@@ -384,31 +431,95 @@ public final class VaadinLogoutService<U> implements LogoutService {
     }
 
     if (scope == LogoutScope.CurrentSession) {
-      notifySessionPolicyOnLogout();
-      // RF02 (CWE-613): the proofs end with the login, before the subject is cleared - a session
-      // kept open must not hand them to the next login of the same subject
-      VaadinAuthenticationAssurance.forgetAtLogout();
+      logoutCurrentSession(subjectId);
+      return;
     }
 
     coreService.logout(subjectId, scope);
+  }
 
-    if (scope == LogoutScope.CurrentSession) {
-      clearBoundTokenCredential();
+  /**
+   * SC099 (CWE-460, CWE-613; sibling of SA47): the teardown of the caller's session runs to the
+   * end whatever one of its steps throws. Every step is guarded on its own, after the core
+   * logout in a {@code finally}; the first failure is rethrown once the teardown is complete,
+   * later ones are attached as suppressed. The Vaadin session is closed before the HTTP
+   * session is invalidated, so an {@code invalidate()} that throws can no longer keep the
+   * Vaadin session open, and {@code SessionInvalidated} is audited last - only once the
+   * session was actually taken down.
+   */
+  private void logoutCurrentSession(SubjectId subjectId) {
+    Optional<SessionContext<Object>> policyContext = sessionContextForPolicy();
+    // RF02 (CWE-613): the proofs end with the login, before the subject is cleared - a session
+    // kept open must not hand them to the next login of the same subject
+    VaadinAuthenticationAssurance.forgetAtLogout();
+    Teardown teardown = new Teardown();
+    try {
+      coreService.logout(subjectId, LogoutScope.CurrentSession);
+    } catch (RuntimeException coreFailure) {
+      teardown.failed(STEP_CORE_LOGOUT, coreFailure);
+      // the subject goes in any case: the store once more, then the request-scoped binding
+      teardown.step(STEP_DELETE_SUBJECT, () -> subjectStore.deleteCurrentSubject(subjectType));
+      CurrentSubject.clear();
+    } finally {
+      teardown.step(STEP_TOKEN_CREDENTIAL, this::clearBoundTokenCredential);
       // SB82 (CWE-863): the facts of a federated login end with the login
-      VaadinFederatedLogin.clear();
-      String route = targetRoute.get();
-      gateway.redirectTo(route);
+      teardown.step(STEP_FEDERATED_LOGIN, VaadinFederatedLogin::clear);
+      String[] route = new String[1];
+      teardown.step(STEP_REDIRECT, () -> {
+        route[0] = targetRoute.get();
+        gateway.redirectTo(route[0]);
+      });
       if (!closeVaadinSessionOnLogout) {
         // SB63 (CWE-613): the session lives on, so its other tabs must not keep their
         // restricted views operable without a subject
-        gateway.closeOtherUis(route);
-      }
-      if (invalidateHttpSessionOnLogout) {
-        gateway.invalidateHttpSession();
+        teardown.step(STEP_CLOSE_OTHER_UIS, () -> gateway.closeOtherUis(route[0]));
       }
       if (closeVaadinSessionOnLogout) {
-        gateway.closeVaadinSession();
+        teardown.step(STEP_CLOSE_VAADIN_SESSION, gateway::closeVaadinSession);
       }
+      if (invalidateHttpSessionOnLogout) {
+        teardown.step(STEP_INVALIDATE_HTTP_SESSION, gateway::invalidateHttpSession);
+      }
+      policyContext.ifPresent(this::notifySessionPolicyOnLogout);
+      teardown.finish();
+    }
+  }
+
+  /**
+   * SC099: collects the failed steps of a {@link LogoutScope#CurrentSession} teardown. A failed
+   * step is logged with its name and the class of the exception - never the message, which
+   * can carry the redirect target or data of the application - and never with the subject id.
+   */
+  private static final class Teardown {
+    private final List<String> failedSteps = new ArrayList<>();
+    private RuntimeException first;
+
+    void step(String name, Runnable action) {
+      try {
+        action.run();
+      } catch (RuntimeException stepFailure) {
+        failed(name, stepFailure);
+      }
+    }
+
+    void failed(String name, RuntimeException failure) {
+      HasLogger.staticLogger().warn("{}: the logout step {} failed ({}); the teardown goes on",
+          TEARDOWN_STEP_FAILED, name, failure.getClass().getName());
+      failedSteps.add(name);
+      if (first == null) {
+        first = failure;
+      } else if (first != failure) {
+        first.addSuppressed(failure);
+      }
+    }
+
+    void finish() {
+      if (first == null) {
+        return;
+      }
+      HasLogger.staticLogger().warn("{}: the logout of the current session completed every"
+          + " step, but these failed: {}", TEARDOWN_INCOMPLETE, failedSteps);
+      throw first;
     }
   }
 
@@ -540,7 +651,9 @@ public final class VaadinLogoutService<U> implements LogoutService {
               + " no active record of the subject in tenant {}, and no SubjectSessionRegistry"
               + " knew a session; only the {} LogoutListener(s) can have ended one. If the"
               + " subject has sessions, check that they are recorded under this tenant and"
-              + " subject id, or register a SubjectIdResolver",
+              + " subject id, or register a SubjectIdResolver. A session this node restored"
+              + " from a persisted or replicated HTTP session ends at its next checked request"
+              + " here (SC097); on other nodes only through REVOKED session records",
           ALL_SESSIONS_NOTHING_ENDED, storeTenant.value(), listeners.size());
     } else if (store.isPresent() && records.isEmpty() && failure == null) {
       // RF01 (CWE-778): sessions on this node ended, but the store - the only way to reach the
@@ -717,16 +830,31 @@ public final class VaadinLogoutService<U> implements LogoutService {
     }
   }
 
-  private void notifySessionPolicyOnLogout() {
+  /**
+   * SC099: the context of the {@code SessionPolicy.onLogout} notification, taken before the
+   * core logout clears the subject; the notification itself is sent once the teardown is
+   * done. Empty when the context cannot be read: a logout must never be blocked because the
+   * policy subsystem failed.
+   */
+  private Optional<SessionContext<Object>> sessionContextForPolicy() {
     try {
       Optional<U> currentSubject = subjectStore.currentSubject(subjectType);
-      SessionPolicy<Object> policy = JCustosServiceResolver.sessionPolicy();
       Instant now = Instant.now();
       // JS-SEC-084: carry the session so SessionInvalidated correlates with the login.
       // JS-SEC-117 (CWE-532, CWE-522): as its reference - the same value SessionCreated and
       // the login's rotation audit carry - never as the session cookie.
-      SessionContext<Object> sessionContext = new SessionContext<>(currentSubject.orElse(null),
-          SessionRef.ofNullable(gateway.currentSessionId()), now, now, null, Map.of());
+      return Optional.of(new SessionContext<>(currentSubject.orElse(null),
+          SessionRef.ofNullable(gateway.currentSessionId()), now, now, null, Map.of()));
+    } catch (RuntimeException readFailure) {
+      HasLogger.staticLogger().warn("{}: the session of the logout could not be read for the"
+          + " session policy ({})", TEARDOWN_STEP_FAILED, readFailure.getClass().getName());
+      return Optional.empty();
+    }
+  }
+
+  private void notifySessionPolicyOnLogout(SessionContext<Object> sessionContext) {
+    try {
+      SessionPolicy<Object> policy = JCustosServiceResolver.sessionPolicy();
       policy.onLogout(sessionContext);
     } catch (RuntimeException notifyFailure) {
       // never block the logout flow

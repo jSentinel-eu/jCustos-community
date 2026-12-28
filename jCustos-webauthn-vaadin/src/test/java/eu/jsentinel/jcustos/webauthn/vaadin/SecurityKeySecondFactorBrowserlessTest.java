@@ -48,6 +48,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import com.vaadin.flow.router.Route;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 
@@ -60,6 +67,7 @@ import static eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeyFixture.optionsOf;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -282,6 +290,113 @@ class SecurityKeySecondFactorBrowserlessTest extends BrowserlessTest {
         $view(Button.class).id(SecurityKeySecondFactor.BTN_USE_KEY_ID).getText());
     answer(useKey(), WebAuthnClientOutcome.ERROR_PREFIX + "cancelled");
     assertEquals("Die Bestätigung mit dem Sicherheitsschlüssel wurde abgebrochen.", message());
+  }
+
+  // ── SC098: an expired or replaced login checks no key (sibling of RF06) ──
+
+  private long aliceSignCount() {
+    return fixture.credentials.listFor(TenantId.DEFAULT, SubjectId.of("alice"),
+        SecurityKeyFixture.RP_ID).getFirst().signCount();
+  }
+
+  private static boolean bridgeWasCalled() {
+    return UI.getCurrent().getInternals().dumpPendingJavaScriptInvocations().stream()
+        .anyMatch(call -> call.getInvocation().getExpression().contains("window.jcustosWebAuthn.get("));
+  }
+
+  private static void waitUntilExpired(PendingSecondFactor pending) throws InterruptedException {
+    while (!Instant.now().isAfter(pending.expiresAt())) {
+      Thread.sleep(20);
+    }
+  }
+
+  @Test
+  @DisplayName("SC098: an expired login issues no challenge, advances no sign count and audits nothing")
+  void expiredLogin_checksNoKey() throws InterruptedException {
+    navigate(ShortLoginView.class);
+    test($view(TextField.class).id(LoginView.TF_USERNAME_ID)).setValue("alice");
+    test($view(PasswordField.class).id(LoginView.PF_PASSWORD_ID)).setValue(PASSWORD);
+    test($view(Button.class).id(LoginView.BTN_LOGIN_ID)).click();
+    TestViews.KeySecondFactorView view = (TestViews.KeySecondFactorView) UI.getCurrent().getCurrentView();
+    long signCount = aliceSignCount();
+    waitUntilExpired(SecondFactorLogin.pending().orElseThrow());
+    audit.clear();
+
+    test($view(Button.class).id(SecurityKeySecondFactor.BTN_USE_KEY_ID)).click();
+
+    assertFalse(bridgeWasCalled(), "no challenge for a dead login");
+    assertEquals(0, audit.all(SecurityKeySignInSucceeded.class).size(),
+        "until 00.87.00 the key was checked and SecurityKeySignInSucceeded audited");
+    assertEquals(0, audit.all(SecurityKeySignInFailed.class).size());
+    assertEquals(signCount, aliceSignCount(), "the sign count is unchanged");
+    assertEquals(List.of(SecondFactorLogin.NOT_PENDING), view.refusals);
+    assertFalse(view.navigated);
+    assertEquals(Optional.empty(), boundSubject());
+  }
+
+  @Test
+  @DisplayName("SC098: a login replaced while the key was asked does not check the answer")
+  void replacedLogin_checksNoAnswer() {
+    TestViews.KeySecondFactorView first = passwordStep();
+    PendingJavaScriptInvocation call = useKey();
+    long signCount = aliceSignCount();
+    passwordStep(); // another sign-in of the session replaces the pending login
+    audit.clear();
+
+    answerWithKey(call, aliceKey);
+
+    assertEquals(0, audit.all(SecurityKeySignInSucceeded.class).size(),
+        "until 00.87.00 the key was checked and SecurityKeySignInSucceeded audited");
+    assertEquals(signCount, aliceSignCount(), "the sign count is unchanged");
+    assertEquals(List.of(SecondFactorLogin.PENDING_MISMATCH), first.refusals);
+    assertFalse(first.navigated);
+    assertEquals(Optional.empty(), SecondFactorLogin.pending(), "the replacing login is dropped (fail closed)");
+    assertEquals(Optional.empty(), boundSubject());
+  }
+
+  @Test
+  @DisplayName("SC098: a component built with the four-argument constructor asks SecondFactorLogin itself")
+  void standaloneComponent_defaultCheck() throws InterruptedException {
+    navigate(ShortLoginView.class);
+    test($view(TextField.class).id(LoginView.TF_USERNAME_ID)).setValue("alice");
+    test($view(PasswordField.class).id(LoginView.PF_PASSWORD_ID)).setValue(PASSWORD);
+    test($view(Button.class).id(LoginView.BTN_LOGIN_ID)).click();
+    PendingSecondFactor pending = SecondFactorLogin.pending().orElseThrow();
+    List<Object> completed = new ArrayList<>();
+    SecurityKeySecondFactor component = new SecurityKeySecondFactor(fixture.ceremonies, pending,
+        proof -> completed.add(proof), (factor, code) -> completed.add(code));
+    UI.getCurrent().add(component);
+    waitUntilExpired(pending);
+    audit.clear();
+
+    component.start();
+
+    assertFalse(bridgeWasCalled(), "no challenge for a dead login");
+    assertEquals(0, audit.all(SecurityKeySignInSucceeded.class).size());
+    assertTrue(completed.isEmpty(), "neither complete nor reportFailure is called");
+    Span shown = $(Span.class, component).id(SecurityKeySecondFactor.MESSAGE_ID);
+    assertTrue(shown.isVisible());
+    assertEquals(SecurityKeyMessages.LOGIN_EXPIRED.fallback(), shown.getText());
+  }
+
+  @Test
+  @DisplayName("SC098: the five-argument constructor refuses a null check")
+  void nullStillPending_isRefused() {
+    passwordStep();
+    PendingSecondFactor pending = SecondFactorLogin.pending().orElseThrow();
+    NullPointerException refused = assertThrows(NullPointerException.class,
+        () -> new SecurityKeySecondFactor(fixture.ceremonies, pending, proof -> null,
+            (factor, code) -> null, null));
+    assertEquals("stillPending must not be null", refused.getMessage());
+  }
+
+  /** A login view whose pending second factor expires after one second (SC098). */
+  @Route("test/sc098-short-login")
+  public static class ShortLoginView extends TestViews.KeyLoginView {
+    @Override
+    protected Duration secondFactorTimeout() {
+      return Duration.ofSeconds(1);
+    }
   }
 
   @Test

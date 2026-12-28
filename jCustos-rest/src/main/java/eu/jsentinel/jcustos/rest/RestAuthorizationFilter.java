@@ -17,13 +17,11 @@
 package eu.jsentinel.jcustos.rest;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
-import eu.jsentinel.jcustos.audit.AccessDenied;
-import eu.jsentinel.jcustos.audit.AccessGranted;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
-import eu.jsentinel.jcustos.audit.StepUpChallenged;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
+import eu.jsentinel.jcustos.authorization.api.AuthorizationAuditReasons;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationEvaluator;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
@@ -490,9 +488,8 @@ public final class RestAuthorizationFilter {
         // signal), not Forbidden (403) — matching every annotated endpoint, so a
         // client with an expired/absent token still triggers its standard re-auth
         // flow. Only a resolved-but-unauthorized subject maps to 403.
-        AuthorizationDecision denied = denySubject.isPresent()
-            ? AuthorizationDecision.forbidden("deny-by-default:no-security-annotation")
-            : AuthorizationDecision.unauthenticated("deny-by-default:no-security-annotation");
+        // SC096: the one deny-by-default decision of every adapter
+        AuthorizationDecision denied = AuthorizationAuditReasons.denyByDefault(denySubject.isPresent());
         audit(denied, denyContext, denySubject, request);
         decisionMapper().apply(denied, response);
         return false;
@@ -606,7 +603,7 @@ public final class RestAuthorizationFilter {
       // bundled per reason and client address instead of one event per request. Events of a
       // resolved subject stay one per request, so their attribution is not lost.
       RestRefusalAudit.current().accessDenied(auditService, request, route,
-          "Unauthenticated:" + (unauth.reason() == null ? "" : unauth.reason()));
+          AuthorizationAuditReasons.reasonOf(unauth));
       return;
     }
     JCustosAuditService sink = auditService != null
@@ -614,37 +611,15 @@ public final class RestAuthorizationFilter {
         : JCustosServiceResolver.securityAuditService();
     Instant now = Instant.now(Clock.systemUTC());
 
-    AuditEvent event = switch (decision) {
-      case AuthorizationDecision.Granted ignored -> new AccessGranted(now, subjectId, route);
-      case AuthorizationDecision.Unauthenticated unauth ->
-          new AccessDenied(now, subjectId, route,
-              "Unauthenticated:" + (unauth.reason() == null ? "" : unauth.reason()));
-      case AuthorizationDecision.Forbidden forbidden ->
-          new AccessDenied(now, subjectId, route,
-              "Forbidden:" + (forbidden.reason() == null ? "" : forbidden.reason()));
-      case AuthorizationDecision.StepUpRequired stepUp ->
-          new AccessDenied(now, subjectId, route,
-              "StepUpRequired:" + stepUp.method()
-                  + (stepUp.reason().isEmpty() ? "" : ":" + stepUp.reason()));
-    };
-
-    try {
-      sink.publish(event);
-    } catch (RuntimeException auditFailure) {
-      // never block authorisation because the audit sink failed - but say so
-      RestSessionRevocation.auditFailed(event.getClass(), auditFailure);
-    }
-
-    // Emit a structured StepUpChallenged event alongside the coarse
-    // AccessDenied so audit consumers can pivot on method/reason
-    // without parsing the AccessDenied.reason string.
-    if (decision instanceof AuthorizationDecision.StepUpRequired stepUp) {
+    // SC096: AccessGranted or AccessDenied with the shared reason key, and for a step-up a
+    // structured StepUpChallenged after it, so audit consumers can pivot on method/reason
+    // without parsing the AccessDenied.reason string
+    for (AuditEvent event : AuthorizationAuditReasons.eventsOf(decision, subjectId, route, now)) {
       try {
-        sink.publish(new StepUpChallenged(
-            now, subjectId, route, stepUp.method(), stepUp.reason()));
+        sink.publish(event);
       } catch (RuntimeException auditFailure) {
         // never block authorisation because the audit sink failed - but say so
-        RestSessionRevocation.auditFailed(StepUpChallenged.class, auditFailure);
+        RestSessionRevocation.auditFailed(event.getClass(), auditFailure);
       }
     }
   }

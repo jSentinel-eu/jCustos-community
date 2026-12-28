@@ -87,6 +87,16 @@ Two notes on sessions:
   REST consider `RestSessionRevocation.requireRecord(true)`: a session id without a record is then
   refused on every node, and the application has to save the record before it hands out the
   token.
+- Session persistence and failover (SC097, since 00.87.00): a container that persists HTTP
+  sessions across a restart, or replicates them, hands the Vaadin session back without a
+  session-init event. Without a session store such a restored session is ended by a logout of
+  all sessions or a revocation only at its next checked request on the node that holds it (a
+  bounded list of that JVM, 24 hours); logouts on other nodes reach it only through `REVOKED`
+  records. The list holds no login time: for 24 hours after a logout of all sessions of a
+  subject on a node, a session of that subject that was signed in later on another node and is
+  restored on the first node by a failover is ended there once as well (fail closed); the user
+  signs in again. With session persistence or replication always configure
+  `.sessions(s -> s.storeBacked(...))`.
 
 ## The login throttle on several nodes
 

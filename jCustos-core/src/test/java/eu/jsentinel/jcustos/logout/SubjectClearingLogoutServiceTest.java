@@ -190,7 +190,30 @@ class SubjectClearingLogoutServiceTest {
 
   // ── Fixtures ──────────────────────────────────────────────────
 
-  static final class RecordingSubjectStore implements SubjectStore {
+  @Test
+  @DisplayName("SC099: a failing subject store no longer skips the listeners and the audit; its exception follows")
+  void currentSession_storeFails_listenersAndAuditStillRun() {
+    RecordingAudit audit = new RecordingAudit();
+    SubjectStore failing = new RecordingSubjectStore() {
+      @Override public <T> void deleteCurrentSubject(Class<T> subjectType) {
+        throw new IllegalStateException("synthetic transient store failure");
+      }
+    };
+    SubjectClearingLogoutService<String> service = new SubjectClearingLogoutService<>(
+        failing, String.class, new InMemorySubjectSessionRegistry(), audit);
+    List<String> notified = new ArrayList<>();
+    service.addListener((subjectId, sessionId, scope) -> notified.add(subjectId.value()));
+
+    IllegalStateException thrown = assertThrows(IllegalStateException.class,
+        () -> service.logout(SubjectId.of("alice"), LogoutScope.CurrentSession));
+
+    assertEquals("synthetic transient store failure", thrown.getMessage(), "the store's own exception");
+    assertEquals(List.of("alice"), notified, "until 00.87.00 the listener was never called");
+    assertEquals(1, audit.events.size(), audit.events.toString());
+    assertEquals("alice", ((LogoutPerformed) audit.events.get(0)).subjectId());
+  }
+
+  static class RecordingSubjectStore implements SubjectStore {
     Class<?> deletedFor;
 
     @Override public <T> Optional<T> currentSubject(Class<T> subjectType) {

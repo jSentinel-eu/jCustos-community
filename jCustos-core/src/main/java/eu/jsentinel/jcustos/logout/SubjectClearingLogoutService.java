@@ -86,7 +86,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@value #ALL_SESSIONS_WITHOUT_REGISTRY} is logged once per service instance. A
  * {@link LogoutScope#CurrentSession} logout is unchanged: one notification and one
  * {@code LogoutPerformed} with {@code null} ({@code LogoutIncomplete} when a listener throws,
- * SL057). In a Vaadin application use
+ * SL057). When the subject store throws while it removes the subject of a
+ * {@code CurrentSession} logout, the listeners and the audit still run and the store's
+ * exception is thrown after them, logged as {@value #SUBJECT_STORE_FAILED} (SC099, since
+ * 00.87.00); until then the failure skipped both. In a Vaadin application use
  * {@code VaadinLogoutService}, which ends the sessions of the subject itself.
  *
  * <p><strong>Tenants (SL055, since 00.87.00).</strong>
@@ -134,6 +137,16 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
    */
   @ExperimentalJCustosApi
   public static final int MAX_INCOMPLETE_SUBJECTS = 10_000;
+
+  /**
+   * Key of the warning logged when the subject store fails to remove the subject of a
+   * {@link LogoutScope#CurrentSession} logout (SC099, CWE-755). The listeners and the audit
+   * still run; the store's exception is thrown afterwards.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String SUBJECT_STORE_FAILED = "logout/subject-store-failed";
 
   private final SubjectStore subjectStore;
   private final Class<U> subjectType;
@@ -276,8 +289,19 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
 
     // Clear the subject from the local SubjectStore — only meaningful
     // when we're logging out the current thread's session.
+    // SC099 (CWE-755, CWE-613): a failing store no longer skips the listeners and the audit -
+    // a listener may revoke a backend token; the failure reaches the caller afterwards.
+    RuntimeException storeFailure = null;
     if (scope == LogoutScope.CurrentSession) {
-      subjectStore.deleteCurrentSubject(subjectType);
+      try {
+        subjectStore.deleteCurrentSubject(subjectType);
+      } catch (RuntimeException failure) {
+        storeFailure = failure;
+        // the class only: the message may carry what the store saw
+        HasLogger.staticLogger().warn("{}: the subject store could not remove the subject ({});"
+            + " the logout listeners are notified anyway", SUBJECT_STORE_FAILED,
+            failure.getClass().getName());
+      }
     }
 
     // Fan-out and audit one event per session. For CurrentSession
@@ -303,6 +327,9 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
           rememberIncomplete(principal, sessionId);
         }
       }
+    }
+    if (storeFailure != null) {
+      throw storeFailure;
     }
     return new LogoutOutcome(ended, failed, listenerFailures);
   }

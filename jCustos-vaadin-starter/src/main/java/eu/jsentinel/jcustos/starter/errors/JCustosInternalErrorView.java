@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.starter.errors;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authorization.NavigationCheckFailedException;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.Tag;
@@ -140,14 +141,24 @@ public class JCustosInternalErrorView extends InternalServerError implements Has
   }
 
   /**
-   * Logs the exception under a fresh reference and shows the reference only.
+   * Logs the exception under a fresh reference and shows the reference only. A
+   * {@link NavigationCheckFailedException} of the authorisation listener (SC095) already
+   * carries the reference its failure was logged under; that reference is shown instead of a
+   * new one, and only a WARN line names it again.
    *
    * @return {@code 500}
    */
   @Override
   public int setErrorParameter(BeforeEnterEvent event, ErrorParameter<Exception> parameter) {
-    String reference = JCustosErrorHandler.newReference();
     Exception exception = parameter == null ? null : parameter.getException();
+    if (exception instanceof NavigationCheckFailedException checkFailed) {
+      // SC095: the authorisation listener logged the failure under this reference already
+      logger().warn("Navigation check failed, reference {}", checkFailed.reference());
+      getElement().removeAllChildren();
+      getElement().setText(JCustosErrorHandler.referenceText(event.getUI(), checkFailed.reference()));
+      return HttpStatus.INTERNAL_SERVER_ERROR.code();
+    }
+    String reference = JCustosErrorHandler.newReference();
     if (exception == null) {
       logger().error("Unhandled navigation error, reference {}", reference);
     } else {

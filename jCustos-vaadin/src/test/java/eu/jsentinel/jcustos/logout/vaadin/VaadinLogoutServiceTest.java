@@ -493,6 +493,160 @@ class VaadinLogoutServiceTest {
 
   // ── Fixtures ──────────────────────────────────────────────────
 
+  // ── SC099: every step of the CurrentSession teardown runs ──
+
+  /** One ordered log of store, listener, gateway, audit and policy calls (SC099). */
+  private final List<String> order = new ArrayList<>();
+
+  private void recordOrderOfAuditAndPolicy() {
+    JCustosServiceResolver.setJCustosAuditService(new eu.jsentinel.jcustos.audit.JCustosAuditService() {
+      @Override public void publish(eu.jsentinel.jcustos.audit.AuditEvent event) {
+        order.add("audit:" + event.getClass().getSimpleName());
+      }
+
+      @Override public List<eu.jsentinel.jcustos.audit.AuditEvent> query(
+          eu.jsentinel.jcustos.audit.AuditQuery query) {
+        return List.of();
+      }
+    });
+    JCustosServiceResolver.setSessionPolicy(new RecordingSessionPolicy<String>() {
+      @Override
+      public void onLogout(eu.jsentinel.jcustos.session.SessionContext<String> context) {
+        super.onLogout(context);
+        order.add("policy:onLogout");
+      }
+    });
+  }
+
+  /** A gateway that throws in the step named, and records every call. */
+  private class FailingGateway implements VaadinLogoutGateway {
+    private final String failing;
+    int closedVaadin;
+    int invalidatedHttp;
+    int closedOtherUis;
+
+    FailingGateway(String failing) {
+      this.failing = failing;
+    }
+
+    private void call(String step) {
+      order.add("gateway:" + step);
+      if (step.equals(failing)) {
+        throw new IllegalStateException("synthetic " + step + " failure /secret-target");
+      }
+    }
+
+    @Override public void redirectTo(String routePath) {
+      call("redirect");
+    }
+
+    @Override public void closeVaadinSession() {
+      closedVaadin++;
+      call("closeVaadin");
+    }
+
+    @Override public void invalidateHttpSession() {
+      invalidatedHttp++;
+      call("invalidateHttp");
+    }
+
+    @Override public void closeOtherUis(String routePath) {
+      closedOtherUis++;
+      call("closeOtherUis");
+    }
+  }
+
+  @Test
+  @DisplayName("SC099: a subject store that throws no longer skips the listeners, the audit or the teardown")
+  void currentSession_storeFails_teardownStillRuns() {
+    recordOrderOfAuditAndPolicy();
+    int[] deletes = new int[1];
+    SubjectStore failingStore = new SubjectStore() {
+      @Override public <T> Optional<T> currentSubject(Class<T> subjectType) {
+        return Optional.empty();
+      }
+
+      @Override public <T> void setCurrentSubject(T subject, Class<T> subjectType) {
+      }
+
+      @Override public <T> void deleteCurrentSubject(Class<T> subjectType) {
+        deletes[0]++;
+        order.add("store:delete");
+        throw new IllegalStateException("synthetic store failure");
+      }
+    };
+    RecordingGateway gateway = new RecordingGateway();
+    VaadinLogoutService<String> service = new VaadinLogoutService<>(failingStore, String.class,
+        gateway, "/login", true, true);
+    service.addListener((subjectId, sessionId, scope) -> order.add("listener"));
+
+    IllegalStateException thrown = assertThrows(IllegalStateException.class,
+        () -> service.logout(alice, LogoutScope.CurrentSession));
+
+    assertEquals("synthetic store failure", thrown.getMessage(), "the first failure reaches the caller");
+    assertEquals("/login", gateway.redirectTarget);
+    assertEquals(1, gateway.closedVaadin);
+    assertEquals(1, gateway.invalidatedHttp);
+    assertTrue(gateway.redirectAt < gateway.closedVaadinAt, "redirect first");
+    assertTrue(gateway.closedVaadinAt < gateway.invalidatedHttpAt,
+        "the Vaadin session is closed before the HTTP session is invalidated");
+    assertEquals(1, order.stream().filter("listener"::equals).count(), "the listener ran once: " + order);
+    assertTrue(order.contains("audit:LogoutPerformed"), "LogoutPerformed is audited: " + order);
+    assertEquals(2, deletes[0], "the store is asked once more after the core failed");
+    assertTrue(order.indexOf("audit:LogoutPerformed") < order.indexOf("policy:onLogout"),
+        "SessionInvalidated is audited after the teardown, not before it: " + order);
+  }
+
+  @Test
+  @DisplayName("SC099: a redirect that throws no longer keeps the sessions open")
+  void currentSession_redirectFails_teardownStillRuns() {
+    FailingGateway closing = new FailingGateway("redirect");
+    assertThrows(IllegalStateException.class,
+        () -> new VaadinLogoutService<>(new RecordingSubjectStore(), String.class, closing,
+            "/login", true, true).logout(alice, LogoutScope.CurrentSession));
+    assertEquals(1, closing.closedVaadin);
+    assertEquals(1, closing.invalidatedHttp);
+
+    FailingGateway keeping = new FailingGateway("redirect");
+    assertThrows(IllegalStateException.class,
+        () -> new VaadinLogoutService<>(new RecordingSubjectStore(), String.class, keeping,
+            "/login", false, true).logout(alice, LogoutScope.CurrentSession));
+    assertEquals(1, keeping.closedOtherUis, "the other tabs are closed although the redirect failed");
+    assertEquals(1, keeping.invalidatedHttp);
+  }
+
+  @Test
+  @DisplayName("SC099: an invalidation that throws can no longer keep the Vaadin session open")
+  void currentSession_invalidateFails_vaadinSessionStillClosed() {
+    recordOrderOfAuditAndPolicy();
+    FailingGateway gateway = new FailingGateway("invalidateHttp");
+
+    assertThrows(IllegalStateException.class,
+        () -> new VaadinLogoutService<>(new RecordingSubjectStore(), String.class, gateway,
+            "/login", true, true).logout(alice, LogoutScope.CurrentSession));
+
+    assertEquals(1, gateway.closedVaadin);
+    assertTrue(order.indexOf("gateway:closeVaadin") < order.indexOf("gateway:invalidateHttp"), "" + order);
+    assertEquals("policy:onLogout", order.getLast(), "the policy is told last: " + order);
+  }
+
+  @Test
+  @DisplayName("SC099: several failing steps - the first is thrown, the others are suppressed")
+  void currentSession_severalFailures_firstThrownOthersSuppressed() {
+    VaadinLogoutService<String> service = new VaadinLogoutService<>(new RecordingSubjectStore(),
+        String.class, new FailingGateway("closeVaadin") {
+          @Override public void redirectTo(String routePath) {
+            throw new UnsupportedOperationException("redirect");
+          }
+        }, "/login", true, true);
+
+    UnsupportedOperationException thrown = assertThrows(UnsupportedOperationException.class,
+        () -> service.logout(alice, LogoutScope.CurrentSession));
+
+    assertEquals(1, thrown.getSuppressed().length);
+    assertTrue(thrown.getSuppressed()[0] instanceof IllegalStateException);
+  }
+
   static final class RecordingSubjectStore implements SubjectStore {
     Class<?> deletedFor;
 
@@ -576,7 +730,7 @@ class VaadinLogoutServiceTest {
     }
   }
 
-  static final class RecordingSessionPolicy<U>
+  static class RecordingSessionPolicy<U>
       implements eu.jsentinel.jcustos.session.SessionPolicy<U> {
     int onLogoutCalls;
     eu.jsentinel.jcustos.session.SessionContext<U> lastContext;

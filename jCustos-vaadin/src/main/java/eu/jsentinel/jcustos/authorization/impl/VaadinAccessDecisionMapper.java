@@ -59,6 +59,13 @@ import java.util.Optional;
  * inside the restricted layout. The mapper does not set such a reroute; it aborts the
  * navigation with {@link DeniedErrorNavigationException}, and Vaadin falls back to its own
  * error handling without the application's error view and layouts.
+ * <p>
+ * <strong>No internals in the error view (SC095, CWE-209, CWE-497):</strong> an error type of a
+ * {@code RerouteToError} decision that cannot be instantiated - no accessible no-argument
+ * constructor, or one that throws - is answered with the generic denial, the error view for
+ * {@link SecurityException} with "Access denied". Until 00.87.00 the reflection failure was
+ * chained as the cause of the reroute's exception, or escaped the listener, and Vaadin's
+ * {@code InternalServerError} showed its class names and modifiers.
  */
 public final class VaadinAccessDecisionMapper implements HasLogger {
 
@@ -113,14 +120,27 @@ public final class VaadinAccessDecisionMapper implements HasLogger {
           Exception error;
           try {
             error = errorType.getDeclaredConstructor().newInstance();
-          } catch (ReflectiveOperationException e) {
-            error = new RuntimeException("Access denied", e);
+          } catch (ReflectiveOperationException | RuntimeException notInstantiable) {
+            // SC095 (CWE-209): never chain the reflection failure as the cause - Vaadin's
+            // InternalServerError shows the end of the cause chain, class names and modifiers
+            warnNotInstantiable(errorType, notInstantiable);
+            failClosed(event);
+            return;
           }
           abortIfErrorViewIsItself(event, error);
           event.rerouteToError(error, msg);
         } else {
           // probe with the instance BeforeEvent.rerouteToError(Class) creates as well
-          abortIfErrorViewIsItself(event, ReflectTools.createInstance(errorType));
+          Exception probe;
+          try {
+            probe = ReflectTools.createInstance(errorType);
+          } catch (RuntimeException notInstantiable) {
+            // SC095 (CWE-209): "Unable to create an instance of '<class>'" must not reach the page
+            warnNotInstantiable(errorType, notInstantiable);
+            failClosed(event);
+            return;
+          }
+          abortIfErrorViewIsItself(event, probe);
           event.rerouteToError(errorType);
         }
       }
@@ -266,6 +286,11 @@ public final class VaadinAccessDecisionMapper implements HasLogger {
     }
   }
 
+  private void warnNotInstantiable(Class<? extends Exception> errorType, Exception failure) {
+    logger().warn("The error type {} of an access denial cannot be instantiated ({}); using the "
+        + "generic denial instead", errorType.getName(), failure.getClass().getName(), failure);
+  }
+
   private void logSelfTarget(String route) {
     logger().warn("Access was denied, but the route '{}' the decision points to is the denied "
         + "view itself - rerouting to the error view instead", route);
@@ -287,12 +312,27 @@ public final class VaadinAccessDecisionMapper implements HasLogger {
    * @throws DeniedErrorNavigationException if the error view is the navigation in progress
    */
   static void failClosed(BeforeEvent event) {
+    failClosed(event, new SecurityException(ACCESS_DENIED_MESSAGE));
+  }
+
+  /**
+   * SC095 (CWE-209): the fallback of {@link #failClosed(BeforeEvent)} with a given
+   * {@link SecurityException} - the authorisation listener passes a
+   * {@link eu.jsentinel.jcustos.authorization.NavigationCheckFailedException} that carries
+   * only the reference of a logged check failure. Its message is the user-facing message of
+   * the reroute; it must carry no cause and nothing internal, because Vaadin's
+   * {@code InternalServerError} shows both.
+   *
+   * @param event the navigation event
+   * @param error the exception the error view is chosen for; non-null, without a cause
+   * @throws DeniedErrorNavigationException if the error view is the navigation in progress
+   */
+  static void failClosed(BeforeEvent event, SecurityException error) {
     if (event.hasForwardTarget()) {
       event.forwardTo((NavigationHandler) null, (NavigationState) null);
     }
-    SecurityException error = new SecurityException(ACCESS_DENIED_MESSAGE);
     abortIfErrorViewIsItself(event, error);
-    event.rerouteToError(error, ACCESS_DENIED_MESSAGE);
+    event.rerouteToError(error, error.getMessage());
   }
 
   /**

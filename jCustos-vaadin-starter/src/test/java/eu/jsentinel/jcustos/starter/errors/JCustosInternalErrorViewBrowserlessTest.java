@@ -16,7 +16,11 @@
  */
 package eu.jsentinel.jcustos.starter.errors;
 
+import eu.jsentinel.jcustos.authorization.annotations.JCustosAnnotation;
+import eu.jsentinel.jcustos.authorization.api.AccessEvaluator;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.authorization.navigation.AccessDecision;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.starter.profile.VaadinJCustosServiceInit.Options;
 import eu.jsentinel.jcustos.starter.profile.VaadinJCustosServiceInit.Part;
@@ -50,6 +54,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
 import java.nio.charset.StandardCharsets;
 import java.text.MessageFormat;
 import java.util.List;
@@ -171,6 +179,28 @@ class JCustosInternalErrorViewBrowserlessTest {
     assertInstanceOf(JCustosErrorHandler.class, ui.getSession().getErrorHandler());
   }
 
+  @ParameterizedTest(name = "productionMode={0}")
+  @ValueSource(booleans = {true, false})
+  @DisplayName("SC095: an access check that fails shows the reference the authorisation listener logged")
+  void failingAccessCheck_showsTheListenersReference(boolean productionMode) {
+    startVaadin(productionMode, Options.defaults(), false);
+
+    String log = capturingStdErr(() -> ui.navigate(CheckFailingView.ROUTE));
+
+    assertFalse(activeView() instanceof CheckFailingView, "the protected view is not rendered");
+    assertInstanceOf(JCustosAccessDeniedView.class, activeView(),
+        "the denial ends in the error view for SecurityException");
+    Matcher logged = Pattern.compile("Access check for " + CheckFailingView.ROUTE
+        + " failed, reference ([A-Z2-7]{16})").matcher(log);
+    assertTrue(logged.find(), "the listener logs the failure with a reference: " + log);
+    assertEquals(MessageFormat.format(JCustosErrorHandler.FALLBACK_MESSAGE, logged.group(1)),
+        activeView().getElement().getText(), "exactly the logged reference is shown");
+    for (String leak : LEAKS) {
+      assertFalse(pageText().contains(leak), "the page leaked '" + leak + "': " + pageText());
+    }
+    assertTrue(log.contains(LEAKY_MESSAGE), "the log keeps the message");
+  }
+
   // ── helpers ──
 
   private void assertReferencePage(String log, Class<? extends Component> failingView) {
@@ -192,7 +222,7 @@ class JCustosInternalErrorViewBrowserlessTest {
     System.setProperty(PRODUCTION_MODE_PROPERTY, Boolean.toString(productionMode));
     Routes routes = new Routes();
     routes.getRoutes().addAll(List.of(StartView.class, ConstructorFailingView.class,
-        BeforeEnterFailingView.class, ParameterFailingView.class));
+        BeforeEnterFailingView.class, ParameterFailingView.class, CheckFailingView.class));
     routes.getErrorRoutes().add(InternalServerError.class);
     if (ownErrorView) {
       routes.getErrorRoutes().add(ApplicationErrorView.class);
@@ -253,6 +283,26 @@ class JCustosInternalErrorViewBrowserlessTest {
     public void setParameter(BeforeEvent event, String parameter) {
       throw new IllegalStateException(LEAKY_MESSAGE);
     }
+  }
+
+  @Retention(RetentionPolicy.RUNTIME)
+  @Target(ElementType.TYPE)
+  @JCustosAnnotation(FailingEvaluator.class)
+  public @interface FailingCheck {
+  }
+
+  /** An evaluator whose policy backend is down (SC095). */
+  public static final class FailingEvaluator implements AccessEvaluator<FailingCheck> {
+    @Override
+    public AccessDecision evaluate(AccessContext context, FailingCheck annotation) {
+      throw new IllegalStateException(LEAKY_MESSAGE);
+    }
+  }
+
+  @Route(CheckFailingView.ROUTE)
+  @FailingCheck
+  public static class CheckFailingView extends Div {
+    static final String ROUTE = "sl213/check-failing";
   }
 
   /** The application's own error view for every exception. */

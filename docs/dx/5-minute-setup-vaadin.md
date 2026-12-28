@@ -139,7 +139,10 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
   `logout/all-sessions-nothing-ended`; live sessions of other users, the caller's own
   included, do not count. A call that ended sessions on this node, but found no record of the
   subject in the store's tenant, logs `logout/all-sessions-store-revoked-nothing`: its
-  sessions on other nodes are not reached. Until 00.84.30 the
+  sessions on other nodes are not reached. A session this node restored from a persisted or
+  replicated HTTP session after a restart or failover ends at its next checked request here,
+  not at once (SC097, since 00.87.00); with session persistence or replication configure
+  `.sessions(s -> s.storeBacked(...))`. Until 00.84.30 the
   scope ended no session and still audited a `LogoutPerformed` with `sessionId = null`; now
   each ended session is audited under its session reference: one `LogoutPerformed`, and for a
   session that was live on this node a `SessionInvalidated` (reason `Revoked` when reached
@@ -352,6 +355,23 @@ logged and never shown, so the handler cannot recurse. To show the reference dif
 dialog, with a support address - subclass it, override `showReference(UI, String)` and set the
 subclass with `event.getSource().addSessionInitListener(e -> e.getSession().setErrorHandler(new
 MyErrorHandler()))`.
+
+**An access check that fails (00.87.00, SC095).** An evaluator that cannot be instantiated or
+that throws - itself or a policy or resolver it consults - while `AuthorizationListener` checks
+a navigation no longer reaches the page:
+the listener logs `Access check for <path> failed, reference <reference>` at ERROR with the
+stack trace, audits `AccessDenied` with the reason `Misconfigured:<exception class>`, and denies
+the navigation with a `NavigationCheckFailedException` that carries only the reference. With
+the starter, `JCustosAccessDeniedView` shows the reference text below for it; without one,
+Vaadin's error view shows "Access check failed, reference <reference>" and nothing of the
+exception. An error type of a `RerouteToError` decision needs a public no-argument
+constructor: one that cannot be instantiated is answered with the generic denial ("Access
+denied"), and the reflection failure is logged at WARN. Until 00.87.00 Vaadin's
+`InternalServerError` showed the exception message, or the class names and modifiers of the
+error type, in the page. Failures outside the evaluator are not caught by the listener: a
+subject store that throws while the access context is built, in `SessionLifetimeListener` or in
+`JCustosVersionEnforcerListener` still goes to the session's error handler, without a
+`NavigationCheckFailedException` and without a `Misconfigured` audit.
 
 **Exceptions while a view is entered (00.87.00, SL213).** An exception from a view's
 constructor, its `beforeEnter`, its `setParameter` or a `BeforeEnterListener` does not reach the
@@ -854,6 +874,7 @@ the same message, and the precise reason is in the audit trail. Texts:
 | `jcustos.webauthn.error.throttled` | Too many attempts. Please try again later. | Zu viele Versuche. Bitte versuchen Sie es später erneut. |
 | `jcustos.webauthn.error.expired` | The confirmation took too long. Please try again. | Die Bestätigung hat zu lange gedauert. Bitte versuchen Sie es erneut. |
 | `jcustos.webauthn.error.unavailable` | Security keys cannot be checked at the moment. Please try again later. | Sicherheitsschlüssel können derzeit nicht geprüft werden. Bitte versuchen Sie es später erneut. |
+| `jcustos.webauthn.second-factor.login-expired` | The sign-in has expired. Please sign in again. | Die Anmeldung ist abgelaufen. Bitte melden Sie sich erneut an. |
 
 None takes a parameter; the keys are `SecurityKeyLoginSupport.KEY_PASSKEY`,
 `SecurityKeySecondFactor.KEY_USE_KEY` and the constants of `SecurityKeyMessages`.

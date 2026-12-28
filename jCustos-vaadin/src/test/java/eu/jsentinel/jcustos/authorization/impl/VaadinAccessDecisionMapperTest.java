@@ -163,18 +163,20 @@ class VaadinAccessDecisionMapperTest {
   }
 
   @Test
-  @DisplayName("RerouteToError with message: instantiation failure falls back to RuntimeException wrapper")
+  @DisplayName("SC095: RerouteToError with message: an error type that cannot be instantiated falls back to the generic denial, without a cause")
   void rerouteToErrorInstantiationFallback() {
     RecordingEvent event = new RecordingEvent();
 
     mapper.apply(new AccessDecision.RerouteToError(NoNoArgException.class, "boom"), event);
 
-    assertTrue(event.errorInstance instanceof RuntimeException,
-        "fallback path must still surface a RuntimeException");
+    assertTrue(event.errorInstance instanceof SecurityException,
+        "the generic denial is the error view for SecurityException");
     assertEquals("Access denied",
         ((Throwable) event.errorInstance).getMessage(),
         "fallback exception message must be 'Access denied'");
-    assertEquals("boom", event.errorMessage);
+    assertEquals(null, ((Throwable) event.errorInstance).getCause(),
+        "until 00.87.00 the NoSuchMethodException was chained and shown by InternalServerError");
+    assertEquals("Access denied", event.errorMessage);
   }
 
   @Test

@@ -2354,6 +2354,58 @@ deploy.
 | Demos and skill | The four `demo-jcustos-vaadin*` `SessionsView` and the template `SessionsView.java.tmpl` pass `DEFAULT_REQUIREMENT` and annotate with `SessionManagementView.PERMISSION`; `demo-vaadin` `AdminSessionsView` uses the constant. `jcustos-vaadin/SKILL.md`, `docs/dx/5-minute-setup-vaadin.md` (key table) and `FEATURES.md` describe the guard. |
 | Tests | `AdminViewDefaultGuardTest` (new): an anonymous visitor and an account without the permission see empty grids, unlock and revoke nothing, and each refusal - listing and action - is audited with the acting subject (or none); an operator with both permissions lists, unlocks and revokes; an explicit permission requirement guards the listing with one audit across refreshes; `Requirement.none()` still lists; a throwing rights lookup refuses; the annotation scanner sees the inherited permission on plain subclasses and the own rule of an annotated one. The existing view tests bind the permission in their set-up and filter refusals by target. Without the change the new tests fail: the default constructors list to everyone. |
 
+### A failing access check no longer writes its internals into the page (SC095, CWE-209, CWE-497)
+
+| Area | Change |
+|---|---|
+| Cause | An evaluator - its instantiation, the evaluator itself or a policy or resolver it consults - that threw while `AuthorizationListener` checked a navigation escaped the listener, and Vaadin's `InternalServerError` - in production mode as well - wrote its message into the page. A `RerouteToError` decision with an error type without an accessible no-argument constructor chained the `NoSuchMethodException` as the cause, or let "Unable to create an instance of '<class>'" escape; the page then showed class names and modifiers. |
+| `AuthorizationListener` | A check that throws is caught per restriction: the listener logs `Access check for <path> failed, reference <reference>` at ERROR with the stack trace, audits `AccessDenied` with `Misconfigured:<exception class>` and denies the navigation with a `NavigationCheckFailedException` that carries only the reference. Building the access context stays outside (XR05). |
+| `NavigationCheckFailedException`, `ErrorReference` (`jCustos-vaadin`, new, experimental) | A `SecurityException` with the message "Access check failed, reference <reference>", no cause, and `reference()`; `ErrorReference.newReference()` draws the 16 Base32 characters `JCustosErrorHandler` uses, now shared. |
+| `VaadinAccessDecisionMapper` | An error type that cannot be instantiated is answered with the generic denial (`SecurityException` "Access denied", the error view for `SecurityException`), with a WARN line naming the type. |
+| Starter | `JCustosAccessDeniedView` shows the reference text of `jcustos.error.reference` for a `NavigationCheckFailedException` (status 403), `JCustosInternalErrorView` the same with 500; the reference on the page is the one in the log. |
+| Docs | `docs/dx/5-minute-setup-vaadin.md` (new paragraph "An access check that fails"). |
+| Tests | `NavigationFailureDisclosureBrowserlessTest` (new, production mode, Vaadin's `InternalServerError`): a throwing evaluator, a throwing evaluator constructor and an error type with a private constructor, with and without a message - nothing of the exception in the page, the reference in page and log match, the stack trace is logged, `AccessDenied` carries `Misconfigured:java.lang.IllegalStateException`. `JCustosInternalErrorViewBrowserlessTest.failingAccessCheck_showsTheListenersReference` (starter, both modes). `VaadinAccessDecisionMapperTest.rerouteToErrorInstantiationFallback` now expects the generic denial without a cause. Without the change the new tests fail. |
+
+### One audit vocabulary for every adapter (SC096, CWE-778, decision SC096-D1)
+
+| Area | Change |
+|---|---|
+| Cause | The same refusal was audited under different reasons: the method security wrote deny-by-default as `DeniedByDefault:no-annotation` and no `StepUpChallenged`; the Vaadin navigation wrote an anonymous refusal of an `AuthorizationEvaluator` as `Reroute:<login route>`, deny-by-default as `Error:SecurityException` for every visitor, and an empty reason as `Forbidden` without the colon (a `null` reason ended in a `NullPointerException`). SIEM rules written for one adapter missed the events of the others. |
+| `AuthorizationAuditReasons` (`jCustos-core`, new, experimental) | The vocabulary in one place: `reasonOf(AuthorizationDecision)` (`Unauthenticated:`, `Forbidden:`, `StepUpRequired:` with the decision's reason; an empty or missing reason keeps the colon), `denyByDefault(boolean subjectPresent)` (`Forbidden:` or `Unauthenticated:` + `deny-by-default:no-security-annotation`), `misconfigured(Throwable)` (`Misconfigured:<class>`) and `eventsOf(...)` (`AccessGranted`, or `AccessDenied` plus `StepUpChallenged` for a step-up). |
+| Adapters | `AuthorizationListener`, `RestAuthorizationFilter`, `JCustosEnforcer`/`MethodSecurityAudit` and `EventsRestGuard` (enterprise) use it. The method security now audits `StepUpChallenged` as well. `MethodSecurityAudit.REASON_DENIED_BY_DEFAULT` is removed (it was package-internal). |
+| Docs | `FEATURES.md` (`AccessDenied` row). |
+| Tests | `AuthorizationAuditReasonsTest` (new), `AuthorizationAuditVocabularyBrowserlessTest` (new: anonymous `@RequiresRole`, deny-by-default anonymous and signed in, `Forbidden("")`, `Forbidden(null)`, step-up), `JCustosEnforcerAuditTest` (anonymous deny-by-default, step-up with `StepUpChallenged`), adjusted `JCustosEnforcerPolicyAuditTest` and `AuthorizationListenerNavigationTest`. Without the change five of the six Vaadin cases and the new enforcer cases fail. |
+
+### A restored session of a logged-out subject ends at its first request (SC097, CWE-613, decision SC097-D1)
+
+| Area | Change |
+|---|---|
+| Cause | A container that persists HTTP sessions across a restart, or replicates them, hands the `VaadinSession` back without a session-init event. The session was not among the live sessions of `VaadinSessionRevocation`, so `terminateAllOf(...)` (`AllSessionsOfSubject`) and `terminate(...)` did not reach it; without a session store the logged-out subject went on working. Since ER42 makes the listeners serialisable, this case is real in production mode. |
+| `VaadinSessionRevocation` | Both calls also note the revocation in a bounded list of this JVM (24 hours, at most 10 000 entries, the oldest dropped first with one warning). `SessionLifetimeListener` calls the new package-internal `adoptIfUntracked(...)` on every checked request - client message, push message, download, upload, navigation: an untracked session whose reference or whose subject (tenant rule of RF01) was revoked meanwhile is ended as an expired one with `SessionInvalidated` (`Revoked` or `LogoutAllSessions`); otherwise it is tracked from then on. The session is tracked before the list is read, so a logout on another thread either is noted before the read or reaches the session through the live sessions. A resolver that fails while a logout is noted ends the session (XR05). The return value of `terminateAllOf` does not count the list (RF01). The list holds no login time: a session of the same subject that was signed in after the logout on another node and is restored here within the 24 hours is ended once as well (fail closed); the user signs in again. |
+| `VaadinLogoutService` | The warning `logout/all-sessions-nothing-ended` names restored sessions; Javadoc of `terminate`, `terminateAllOf` and the service. |
+| Docs | `docs/security/deployment/cluster.md`, `docs/dx/5-minute-setup-vaadin.md` ("Sign out everywhere"), `jcustos-vaadin-hardening/SKILL.md`, `FEATURES.md`: with session persistence or replication configure `.sessions(s -> s.storeBacked(...))`. |
+| Tests | `RestoredSessionRevocationPipelineTest` (new, real `VaadinServletService` and `SessionLifetimeListener`; the restored state is the session after `untrack`): logout and revocation before the first request, the push path, adoption followed by an immediate logout, a logout that runs on another thread while the adoption reads the list, another subject and another tenant, a failing resolver, retention and the bound. Without the change seven of the eight cases fail; with the list read before the session is tracked, the interleaving case fails. |
+
+### The security key checks no key for an expired or replaced login (SC098, CWE-696, CWE-778, sibling of RF06, decision SC098-D1)
+
+| Area | Change |
+|---|---|
+| Cause | `SecurityKeySecondFactor` did not ask whether the pending login was still the session's live one. A key used after the login expired, or after another tab replaced it, was verified: its sign count advanced, the security-key path was confirmed and `SecurityKeySignInSucceeded` audited - for a login that could never complete. |
+| `SecurityKeySecondFactor` | New five-argument constructor with a `BooleanSupplier stillPending` (since 00.87.00); the four-argument constructor asks `SecondFactorLogin.stillPending(pending)`. The check runs before the ceremony starts and again before the browser's answer is checked; on `false` no challenge is issued, no answer is checked, and the message `SecurityKeyMessages.LOGIN_EXPIRED` (new, `jcustos.webauthn.second-factor.login-expired`, "The sign-in has expired. Please sign in again.") is shown. `SecurityKeySecondFactorView` passes `confirmStillPending`, which refuses the login as for TOTP and recovery codes. |
+| Docs | Javadoc of `SecondFactorView.confirmStillPending` and `SecondFactorLogin.stillPending` (adapters whose check has lasting or audited side effects), `FEATURES.md`, key table in `docs/dx/5-minute-setup-vaadin.md`; the German text of the new key in the test translations of `jCustos-webauthn-vaadin` next to the other `jcustos.webauthn.*` keys. |
+| Tests | `SecurityKeySecondFactorBrowserlessTest`: an expired login issues no challenge, leaves the sign count and audits nothing; a login replaced while the key was asked checks no answer and is refused with `PENDING_MISMATCH`; a standalone component built with four arguments shows `LOGIN_EXPIRED`; a `null` check is refused. Without the check three cases fail. |
+
+### The logout of the current session takes the session down whatever a step throws (SC099, CWE-460, CWE-613, sibling of SA47, decision SC099-D1)
+
+| Area | Change |
+|---|---|
+| Cause | `VaadinLogoutService.logout(..., CurrentSession)` ran its steps as a plain sequence: a subject store, a listener, a route supplier or a gateway that threw skipped every later step - the subject could stay bound, the HTTP session valid and the Vaadin session open - while `SessionInvalidated("Logout")` had already been audited as the first step. `SubjectClearingLogoutService` skipped its listeners and `LogoutPerformed` when the store failed, and `DefaultVaadinLogoutGateway.invalidateHttpSession()` threw on a session a listener had invalidated, before the Vaadin session was closed. |
+| `VaadinLogoutService` | Every step from the core logout on is guarded on its own (WARN `logout/teardown-step-failed` with the step name and the exception class, never the message or the subject id); a failed core logout is followed by a second delete in the store and `CurrentSubject.clear()`. New order: redirect, other UIs or Vaadin session closed, HTTP session invalidated, then `SessionPolicy.onLogout` (`SessionInvalidated`). The first failure is rethrown after the teardown, later ones attached as suppressed, with WARN `logout/teardown-incomplete` naming the failed steps. New constants `TEARDOWN_STEP_FAILED` and `TEARDOWN_INCOMPLETE` (experimental). `forgetAtLogout()` stays before the core (RF02). |
+| `SubjectClearingLogoutService` (`jCustos-core`) | A store that fails no longer stops the listeners or the audit; its exception is rethrown afterwards. New constant `SUBJECT_STORE_FAILED` (experimental). |
+| `DefaultVaadinLogoutGateway` | `invalidateHttpSession()` and `closeVaadinSession()` never throw; an already invalidated session is ignored, other failures are logged with the class. `VaadinLogoutGateway` documents the contract. |
+| Docs | Javadoc of `VaadinLogoutService` and `VaadinLogoutGateway`, `FEATURES.md`. |
+| Tests | `VaadinLogoutServiceTest` (store, redirect, invalidation and several failing steps), `VaadinLogoutTeardownTest` (new, the shipped gateway and `VaadinSessionSubjectStore` on a servlet session that refuses a second `invalidate()`, a JDK proxy), `SubjectClearingLogoutServiceTest.currentSession_storeFails_listenersAndAuditStillRun`. Without the change the seven new Vaadin cases fail. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -2544,6 +2596,10 @@ maintainer's confirmation:
 | SC088-D1 (`cdb0d6c9`) | Are the demos and the skill templates moved onto `SafeAuditPublisher` in the SC088 bundle or in a follow-up item of 00.87.00? | (a) A follow-up item SC088-F1 (`fe1f9d20`) within 00.87.00; the library is migrated, the gap is an open point (recommended, proposed) |
 | SC092-D1 (`32d9f942`) | Where do `LockoutManagementView` and `SessionManagementView` check the listing, and is a refused listing audited? | (a) In `refresh()`, the first fill stays in the constructor; one `AccessDenied` (`target=listing`) per view (recommended, proposed) |
 | SC092-D2 (`0aeccd6a`) | Do the two views also carry their permission as a class annotation? | (a) Yes, `@RequiresPermission` on both base classes; a subclass's own restriction wins (recommended, proposed) |
+| SC096-D1 (`57b0f027`) | Which audit reason applies to deny-by-default and to empty reasons on every adapter? | (a) One vocabulary after the REST model on every adapter, in `AuthorizationAuditReasons` (recommended, proposed) |
+| SC097-D1 (`ef33ae33`) | Does the list of pending revocations for restored sessions appear as a number of its own in a diagnosis? | (a) No, log lines only; no new public API (recommended, proposed) |
+| SC098-D1 (`25f964bd`) | Which message does the security key show when the pending login is no longer valid? | (a) A new key `jcustos.webauthn.second-factor.login-expired`, the text of the TOTP and recovery-code components (recommended, proposed) |
+| SC099-D1 (`314e41bc`) | How is an incomplete teardown of a current-session logout reported? | (a) The WARN line `logout/teardown-incomplete` with the failed steps; no new audit event (recommended, proposed) |
 
 ## Upgrading
 
@@ -4276,3 +4332,37 @@ deploying, check:
   `*.token` to `.gitignore`. Run `git ls-files data/` in the project: a store that was committed
   is removed from the history, and the passwords of its accounts are changed. Build setups that
   start the application in tests set `app.storage.dir` to `${project.build.directory}/test-data`.
+- **Audit reasons of authorisation (SC096), behaviour change.** SIEM rules and reports that match
+  `DeniedByDefault:no-annotation` (method security) now see
+  `Forbidden:deny-by-default:no-security-annotation`, or `Unauthenticated:...` without a subject;
+  the Vaadin navigation audits an anonymous refusal of an `AuthorizationEvaluator` as
+  `Unauthenticated:<reason>` instead of `Reroute:<login route>`, deny-by-default as
+  `Forbidden:deny-by-default:no-security-annotation` (signed in) or
+  `Unauthenticated:deny-by-default:no-security-annotation` (anonymous) instead of
+  `Error:SecurityException`, and an empty reason as `Forbidden:` instead of `Forbidden`. Rules
+  that match `Reroute:<login route>` or `Error:SecurityException` for these refusals no longer
+  fire; a legacy `AccessEvaluator` keeps the navigation keys (`Reroute:`, `Error:`). The method
+  security audits `StepUpChallenged` next to `AccessDenied` for a step-up. Match the prefixes
+  `Unauthenticated:`, `Forbidden:`, `StepUpRequired:` and `Misconfigured:` on every adapter.
+- **A failing access check (SC095), behaviour change.** An evaluator that cannot be instantiated
+  or throws during a navigation - itself or a policy or resolver it consults - is no longer an
+  internal server error: the navigation is denied, the error view for `SecurityException` is
+  shown with a reference, and `AccessDenied` with `Misconfigured:<class>` is audited. Failures
+  outside the evaluator are unchanged: a subject store that throws while the access context is
+  built, in `SessionLifetimeListener` or in `JCustosVersionEnforcerListener` still reaches the
+  session's error handler, without `NavigationCheckFailedException` and without a
+  `Misconfigured` audit. A `RerouteToError` error type needs a public no-argument
+  constructor; one that cannot be instantiated is answered with the generic "Access denied".
+  Error views that relied on receiving the evaluator's exception receive a
+  `NavigationCheckFailedException`; the exception is in the log under the reference.
+- **Logout of the current session (SC099), behaviour change.** The Vaadin session is now closed
+  before the HTTP session is invalidated, and `SessionPolicy.onLogout` (`SessionInvalidated`) is
+  called last. A failing step no longer stops the others; the first failure still reaches the
+  caller, but only after the teardown. Custom `VaadinLogoutGateway` implementations that relied
+  on `invalidateHttpSession()` running before `closeVaadinSession()` have to be checked.
+- **Restored sessions (SC097).** With session persistence or replication, configure
+  `.sessions(s -> s.storeBacked(...))`; without a store a restored session of a logged-out subject
+  ends only at its next checked request on the node that holds it. For 24 hours after a logout
+  of all sessions of a subject, a restored session of that subject is ended at its first request
+  on this node even when it was signed in after the logout on another node; the user signs in
+  again.

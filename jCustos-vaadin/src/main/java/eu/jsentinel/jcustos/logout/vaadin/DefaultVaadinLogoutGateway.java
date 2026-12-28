@@ -38,10 +38,20 @@ public final class DefaultVaadinLogoutGateway implements VaadinLogoutGateway, Ha
     ui.getPage().setLocation(routePath);
   }
 
+  /**
+   * Closes the current Vaadin session; a no-op without one. Never throws (SC099): a failure is
+   * logged with the class of the exception.
+   */
   @Override
   public void closeVaadinSession() {
     VaadinSession session = VaadinSession.getCurrent();
-    if (session != null) session.close();
+    if (session == null) return;
+    try {
+      session.close();
+    } catch (RuntimeException closeFailure) {
+      logger().warn("Closing the Vaadin session after a logout failed ({})",
+          closeFailure.getClass().getName());
+    }
   }
 
   /**
@@ -104,11 +114,25 @@ public final class DefaultVaadinLogoutGateway implements VaadinLogoutGateway, Ha
     return wrapped == null ? null : wrapped.getId();
   }
 
+  /**
+   * Invalidates the HTTP session of the current Vaadin session; a no-op without one. Never
+   * throws (SC099): a session that is already invalidated - by a {@code LogoutListener}, for
+   * example - leaves nothing to do, and any other failure is logged with the class of the
+   * exception.
+   */
   @Override
   public void invalidateHttpSession() {
     VaadinSession vaadin = VaadinSession.getCurrent();
     if (vaadin == null) return;
     WrappedSession wrapped = vaadin.getSession();
-    if (wrapped != null) wrapped.invalidate();
+    if (wrapped == null) return;
+    try {
+      wrapped.invalidate();
+    } catch (IllegalStateException alreadyInvalidated) {
+      // the container's answer for a session that is invalidated already: nothing left to do
+    } catch (RuntimeException invalidateFailure) {
+      logger().warn("Invalidating the HTTP session after a logout failed ({})",
+          invalidateFailure.getClass().getName());
+    }
   }
 }

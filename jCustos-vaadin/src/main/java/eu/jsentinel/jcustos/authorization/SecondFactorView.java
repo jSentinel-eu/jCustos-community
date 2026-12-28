@@ -85,8 +85,11 @@ import java.util.Optional;
  * factor, informs it after each attempt, and reports every failed attempt through
  * {@link #reportFailedFactor(ProofMethod, String)}, which publishes the audit event
  * {@code SecondFactorFailedAfterPassword} - the adapter does not publish it itself. An adapter
- * whose check uses the factor up (a recovery code, a TOTP time step) calls
- * {@link #confirmStillPending()} first, so that an expired or replaced login consumes nothing.
+ * whose check has lasting or audited side effects - it uses the factor up (a recovery code, a
+ * TOTP time step), advances a counter (a security key's sign count) or publishes an audit
+ * event (a successful key sign-in) - calls {@link #confirmStillPending()} first, so that an
+ * expired or replaced login consumes, changes and audits nothing (RF06; the security key since
+ * 00.87.00, SC098).
  *
  * <p><strong>Without a pending login</strong> - none was started, it expired, it was created
  * under another session id, or a login completed meanwhile - the view forwards to
@@ -382,15 +385,18 @@ public abstract class SecondFactorView
   /**
    * Confirms, before a factor is checked, that the pending login this view shows is still the
    * live pending login of the session ({@link SecondFactorLogin#stillPending(PendingSecondFactor)}).
-   * A factor whose check uses it up - a recovery code, a TOTP time step - must not be checked
-   * for a login that can no longer complete (RF06 of 00.86.00). When the login expired or is
+   * A factor whose check has lasting or audited side effects - it uses the factor up (a
+   * recovery code, a TOTP time step), advances a security key's sign count or audits a
+   * successful key sign-in - must not be checked for a login that can no longer complete (RF06
+   * of 00.86.00, SC098 of 00.87.00). When the login expired or is
    * gone, the view drops it and calls {@link #reactOnSecondFactorRefused(String)} with
    * {@link SecondFactorLogin#NOT_PENDING} (or {@link SecondFactorLogin#NO_SESSION}); when
    * another tab replaced it, the session's pending login is dropped as by
    * {@link #completeLogin(AuthenticationProof)} and the code is
    * {@link SecondFactorLogin#PENDING_MISMATCH}. The adapter then checks nothing. The
-   * recovery-code and the TOTP components call it; an adapter of the application may do the
-   * same.
+   * recovery-code, the TOTP and the security-key components call it (the security key before
+   * the ceremony starts and before its answer is checked); an adapter of the application
+   * whose check has such side effects has to do the same.
    *
    * @return {@code true} when the login is still pending and the factor may be checked
    * @since 00.86.00

@@ -11,6 +11,7 @@
 package eu.jsentinel.jcustos.starter.errors;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.authorization.ErrorReference;
 import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import com.vaadin.flow.component.UI;
@@ -31,7 +32,6 @@ import com.vaadin.flow.server.startup.ApplicationRouteRegistry;
 import com.vaadin.flow.shared.Registration;
 
 import java.io.Serial;
-import java.security.SecureRandom;
 import java.text.MessageFormat;
 import java.util.Optional;
 
@@ -109,8 +109,8 @@ public class JCustosErrorHandler implements ErrorHandler, HasLogger {
   public static final String FALLBACK_MESSAGE =
       "An unexpected error occurred. Please quote reference {0} when you report it.";
 
-  /** Length of the reference in Base32 characters: 80 random bits. */
-  public static final int REFERENCE_LENGTH = 16;
+  /** Length of the reference in Base32 characters: 80 random bits ({@link ErrorReference#LENGTH}). */
+  public static final int REFERENCE_LENGTH = ErrorReference.LENGTH;
 
   /** How long the notification stays open, in milliseconds; default 15 seconds. */
   public static final int NOTIFICATION_DURATION_MILLIS = 15_000;
@@ -120,11 +120,6 @@ public class JCustosErrorHandler implements ErrorHandler, HasLogger {
 
   @Serial
   private static final long serialVersionUID = 1L;
-
-  /** RFC 4648 Base32 alphabet: no lower case, no 0, 1, 8 or 9 to misread. */
-  private static final String BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-
-  private static final SecureRandom RANDOM = new SecureRandom();
 
   /** Set while this thread is inside {@link #error(ErrorEvent)}: the re-entry guard. */
   private static final ThreadLocal<Boolean> HANDLING = new ThreadLocal<>();
@@ -258,12 +253,12 @@ public class JCustosErrorHandler implements ErrorHandler, HasLogger {
     return MessageFormat.format(FALLBACK_MESSAGE, reference);
   }
 
-  /** @return a fresh reference of {@value #REFERENCE_LENGTH} Base32 characters */
+  /**
+   * @return a fresh reference of {@value #REFERENCE_LENGTH} Base32 characters, drawn by
+   *     {@link ErrorReference#newReference()} - the generator the authorisation listener uses
+   *     as well (SC095), so both paths write the same format
+   */
   static String newReference() {
-    char[] reference = new char[REFERENCE_LENGTH];
-    for (int i = 0; i < reference.length; i++) {
-      reference[i] = BASE32_ALPHABET.charAt(RANDOM.nextInt(BASE32_ALPHABET.length()));
-    }
-    return new String(reference);
+    return ErrorReference.newReference();
   }
 }

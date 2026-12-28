@@ -90,12 +90,17 @@ import java.util.stream.Collectors;
  *
  * <p>SB13 (CWE-778): method-level decisions are audited through
  * {@link JCustosServiceResolver#securityAuditService()}, with the reason keys of
- * {@code RestAuthorizationFilter}:
+ * {@link AuthorizationAuditReasons}, which {@code RestAuthorizationFilter} and the Vaadin
+ * {@code AuthorizationListener} use as well (SC096):
  * <ul>
  *   <li>{@link #enforce(AnnotatedElement, Class, String)} - and with it {@code SecuredProxy}
  *       and every generated {@code @Secured} wrapper - publishes one {@code AccessGranted}
  *       or {@code AccessDenied} per decision, route {@code <declaring class>#<method>}; the
- *       deny-by-default refusal carries the reason {@code DeniedByDefault:no-annotation}.
+ *       deny-by-default refusal carries the reason
+ *       {@code Forbidden:deny-by-default:no-security-annotation}, or
+ *       {@code Unauthenticated:deny-by-default:no-security-annotation} when no subject id can
+ *       be resolved (SC096-D1; up to 00.86.00 {@code DeniedByDefault:no-annotation}). A
+ *       {@code StepUpRequired} decision is followed by a {@code StepUpChallenged} event.
  *       An element without a restriction that is not refused publishes nothing.</li>
  *   <li>The explicit {@code require*} checks publish {@code AccessDenied} before they
  *       throw, route {@code <check>:<names>} (for example {@code requireAnyRole:ADMIN,AUDITOR})
@@ -166,8 +171,8 @@ public final class JCustosEnforcer {
       case MethodOutcome.Unrestricted ignored -> { /* open: nothing to decide, nothing to audit */ }
       case MethodOutcome.DeniedByDefault ignored -> {
         // SB13 (CWE-778): the refusal is audited like any other denial
-        MethodSecurityAudit.denied(MethodSecurityAudit.currentSubjectId(), route,
-            MethodSecurityAudit.REASON_DENIED_BY_DEFAULT);
+        // SC096 (decision SC096-D1): the key of the REST filter and the Vaadin listener
+        MethodSecurityAudit.deniedByDefault(MethodSecurityAudit.currentSubjectId(), route);
         throw new AccessDeniedException("Denied by default: no security annotation on "
             + route + " and no @PublicRoute");
       }

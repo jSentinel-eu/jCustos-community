@@ -532,6 +532,12 @@ public class SessionLifetimeListener
    * differs between the entry points.
    */
   private Optional<Ending> endIfDue(VaadinSession session, boolean activity) {
+    // SC097 (CWE-613): a session restored from a persisted or replicated HTTP session fired no
+    // session-init event; it is adopted here, or ended when it was revoked meanwhile - its
+    // identity is cleared and the end audited there already
+    if (VaadinSessionRevocation.adoptIfUntracked(session)) {
+      return Optional.of(ENDED_ON_ADOPTION);
+    }
     Optional<Ending> ending = check(session, activity);
     ending.ifPresent(due -> enforce(session, due));
     return ending;
@@ -547,6 +553,12 @@ public class SessionLifetimeListener
       return reason == null;
     }
   }
+
+  /**
+   * SC097: a restored session that {@link VaadinSessionRevocation#adoptIfUntracked} ended; its
+   * identity is cleared and the end audited, only the closing is left to the caller.
+   */
+  private static final Ending ENDED_ON_ADOPTION = new Ending("", "", "AdoptedAndEnded");
 
   /**
    * Evaluates revocation and lifetime for the bound subject. Advances the last-activity

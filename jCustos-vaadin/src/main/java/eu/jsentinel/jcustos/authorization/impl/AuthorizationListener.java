@@ -21,12 +21,14 @@ import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.AccessGranted;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
-import eu.jsentinel.jcustos.audit.StepUpChallenged;
 import eu.jsentinel.jcustos.authorization.DeniedErrorNavigationException;
+import eu.jsentinel.jcustos.authorization.ErrorReference;
 import eu.jsentinel.jcustos.authorization.LoginListener;
 import eu.jsentinel.jcustos.authorization.LoginListeners;
 import eu.jsentinel.jcustos.authorization.LoginView;
+import eu.jsentinel.jcustos.authorization.NavigationCheckFailedException;
 import eu.jsentinel.jcustos.authorization.api.AccessEvaluator;
+import eu.jsentinel.jcustos.authorization.api.AuthorizationAuditReasons;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationEvaluator;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
@@ -102,6 +104,13 @@ import static java.util.Objects.requireNonNull;
  * existing applications
  * working: an anonymous visitor is forwarded to the login view of the registered
  * {@link LoginListener} when the login route name does not resolve.
+ * <p>
+ * <strong>A check that fails denies with a reference (SC095, CWE-209, CWE-497):</strong> when
+ * the evaluator of a restriction cannot be instantiated or throws, the navigation is denied and
+ * the visitor is sent to the error view for {@link SecurityException} with a
+ * {@link NavigationCheckFailedException} that carries only the reference the exception is
+ * logged under. Until 00.87.00 the exception left the listener, and Vaadin's
+ * {@code InternalServerError} showed its message or root cause in the page.
  * <p>
  * <strong>Serialisation (ER42, CWE-579):</strong> the listener travels with the Vaadin session
  * (it is registered on every UI) and survives Java serialisation: its collaborators are
@@ -208,25 +217,16 @@ public class AuthorizationListener
     AccessContext context = contextFactory.create(event);
     EvaluatedDecision granted = null;
     for (RouteRestrictionResolver.Restriction restriction : restrictions) {
-      // 1. Resolve evaluator via Vaadin instantiator
-      Class<?> evaluatorClass = restriction.evaluatorClass();
-      requireNonNull(evaluatorClass,
-          "AccessEvaluator class must not be null for " + restriction.source().getName());
-
-      Object evaluator = VaadinService.getCurrent()
-          .getInstantiator()
-          .getOrCreate(evaluatorClass);
-      requireNonNull(evaluator,
-          "Could not instantiate AccessEvaluator: " + evaluatorClass.getName());
-
-      // 2. Evaluate — obtain a Vaadin-free decision plus the original
-      //    AuthorizationDecision (when the evaluator produced one), so
-      //    audit can record StepUp specifics that get lost in the
-      //    AccessDecision mapping.
-      Annotation annotation = restriction.annotation();
-      logger().info("Evaluating access for {} with {} (declared for {})",
-          event.getLocation(), annotation, restriction.source().getSimpleName());
-      EvaluatedDecision evaluated = evaluateWithOriginal(evaluator, context, annotation);
+      EvaluatedDecision evaluated;
+      try {
+        evaluated = evaluateRestriction(restriction, context, event);
+      } catch (RuntimeException checkFailure) {
+        // SC095 (CWE-209, CWE-497): a route-dependent check that fails denies the navigation
+        // (fail closed) - with a reference, never with the exception. Vaadin's router would
+        // render InternalServerError with its message or root cause, in production mode too.
+        failClosedOnCheckFailure(event, context, checkFailure);
+        return;
+      }
 
       if (!(evaluated.mapped() instanceof AccessDecision.Granted)) {
         // 3. Audit the denial - the first restriction that does not grant ends the navigation
@@ -241,6 +241,60 @@ public class AuthorizationListener
 
     // 3. Audit the decision - one AccessGranted per navigation, once every restriction granted
     audit(granted, context);
+  }
+
+  /**
+   * Resolves the evaluator of one restriction through the Vaadin instantiator and runs it.
+   *
+   * @return the Vaadin-free decision plus the original {@link AuthorizationDecision} when the
+   *     evaluator produced one, so audit can record StepUp specifics that get lost in the
+   *     {@link AccessDecision} mapping
+   */
+  private EvaluatedDecision evaluateRestriction(RouteRestrictionResolver.Restriction restriction,
+                                                AccessContext context, BeforeEnterEvent event) {
+    // 1. Resolve evaluator via Vaadin instantiator
+    Class<?> evaluatorClass = restriction.evaluatorClass();
+    requireNonNull(evaluatorClass,
+        "AccessEvaluator class must not be null for " + restriction.source().getName());
+
+    Object evaluator = VaadinService.getCurrent()
+        .getInstantiator()
+        .getOrCreate(evaluatorClass);
+    requireNonNull(evaluator,
+        "Could not instantiate AccessEvaluator: " + evaluatorClass.getName());
+
+    // 2. Evaluate
+    Annotation annotation = restriction.annotation();
+    logger().info("Evaluating access for {} with {} (declared for {})",
+        event.getLocation(), annotation, restriction.source().getSimpleName());
+    return evaluateWithOriginal(evaluator, context, annotation);
+  }
+
+  /**
+   * SC095 (CWE-209, CWE-497): the answer to a restriction whose check could not be carried out
+   * - its evaluator cannot be instantiated, or it, a policy or a resolver it consults throws.
+   * The navigation is denied: the exception is logged at ERROR with its stack trace under a
+   * fresh {@link ErrorReference reference}, an {@code AccessDenied} with the reason
+   * {@code Misconfigured:<exception class>} is audited (the key of the method path, SC096), and
+   * the visitor is sent to the error view for {@link SecurityException} with a
+   * {@link NavigationCheckFailedException} that carries only the reference. The SB62 check
+   * stays: when that error view is the navigation in progress, the navigation is aborted with
+   * {@link DeniedErrorNavigationException}.
+   * <p>
+   * Failures that do not depend on the route - the subject store of
+   * {@code SessionLifetimeListener}, the version store of {@code JCustosVersionEnforcerListener},
+   * the subject lookup of the access context - are not caught here; they escape the router
+   * and reach the session's error handler, which shows a reference as well (XR05).
+   */
+  private void failClosedOnCheckFailure(BeforeEnterEvent event, AccessContext context,
+                                        RuntimeException failure) {
+    String reference = ErrorReference.newReference();
+    logger().error("Access check for {} failed, reference {}", event.getLocation().getPath(),
+        reference, failure);
+    String subjectId = context.subject().map(JCustosSubject::subjectId).orElse(null);
+    AUDIT.publish(null, () -> new AccessDenied(Instant.now(Clock.systemUTC()), subjectId,
+        context.resourceName(), AuthorizationAuditReasons.misconfigured(failure)));
+    VaadinAccessDecisionMapper.failClosed(event, new NavigationCheckFailedException(reference));
   }
 
   /**
@@ -264,7 +318,11 @@ public class AuthorizationListener
         navigationTarget.getName());
     AccessContext context = contextFactory.create(event);
     AccessDecision denied = AccessDecision.deniedWithError(SecurityException.class, "Access denied");
-    audit(new EvaluatedDecision(denied, Optional.empty()), context);
+    // SC096 (CWE-778): audited with the deny-by-default key of REST and the method path -
+    // Forbidden: with a subject, Unauthenticated: without; the navigation stays the error view
+    AuthorizationDecision original =
+        AuthorizationAuditReasons.denyByDefault(context.subject().isPresent());
+    audit(new EvaluatedDecision(denied, Optional.of(original)), context);
     applyDenial(denied, event);
   }
 
@@ -417,62 +475,48 @@ public class AuthorizationListener
   record EvaluatedDecision(AccessDecision mapped, Optional<AuthorizationDecision> original) {
   }
 
+  /**
+   * Audits a decision. SC096 (CWE-778, CWE-223): a decision with an original
+   * {@link AuthorizationDecision} - every {@link AuthorizationEvaluator} and deny-by-default -
+   * is audited through {@link AuthorizationAuditReasons#eventsOf}, with the reason keys of the
+   * REST filter and the method path: {@code Unauthenticated:<reason>} (until 00.86.00
+   * {@code Reroute:<login route>}), {@code Forbidden:<reason>} (an empty or {@code null} reason
+   * is {@code Forbidden:}, until 00.86.00 {@code Forbidden} or a {@code NullPointerException}),
+   * {@code StepUpRequired:<method>[:<reason>]} followed by {@code StepUpChallenged}. The
+   * evaluator's internal reason is preserved <em>here, in the audit channel only</em>, even
+   * though it is deliberately withheld from the user-facing error view (R018).
+   * <p>
+   * A legacy {@link AccessEvaluator} returns only a navigation decision; its denials keep the
+   * navigation keys {@code Reroute:<route>}, {@code Error:<exception type>},
+   * {@code ReroutePARAM:<route>} and {@code ReroutePARAMS:<route>}.
+   */
   private void audit(EvaluatedDecision evaluated, AccessContext context) {
     String subjectId = context.subject().map(JCustosSubject::subjectId).orElse(null);
     String route = context.resourceName();
     Instant now = Instant.now(Clock.systemUTC());
 
-    AccessDecision decision = evaluated.mapped();
-    AuditEvent event;
-    if (decision instanceof AccessDecision.Granted) {
-      event = new AccessGranted(now, subjectId, route);
-    } else {
-      String reason = originalReasonIfApplicable(evaluated)
-          .orElseGet(() -> switch (decision) {
-            case AccessDecision.Granted ignored -> "Granted";
-            case AccessDecision.Reroute reroute -> "Reroute:" + reroute.target();
-            case AccessDecision.RerouteToError err -> "Error:" + err.type().getSimpleName();
-            case AccessDecision.RerouteWithParameter<?> r -> "ReroutePARAM:" + r.target();
-            case AccessDecision.RerouteWithParameters<?> r -> "ReroutePARAMS:" + r.target();
-          });
-      event = new AccessDenied(now, subjectId, route, reason);
-    }
-
     // SC088 (CWE-778, CWE-390): never block navigation because the audit sink failed, but report
     // the lost event - the sink is resolved inside the guard as well
+    if (evaluated.original().isPresent()) {
+      for (AuditEvent event : AuthorizationAuditReasons.eventsOf(
+          evaluated.original().get(), subjectId, route, now)) {
+        AUDIT.publish(null, event);
+      }
+      return;
+    }
+    AccessDecision decision = evaluated.mapped();
+    AuditEvent event = switch (decision) {
+      case AccessDecision.Granted ignored -> new AccessGranted(now, subjectId, route);
+      case AccessDecision.Reroute reroute ->
+          new AccessDenied(now, subjectId, route, "Reroute:" + reroute.target());
+      case AccessDecision.RerouteToError err ->
+          new AccessDenied(now, subjectId, route, "Error:" + err.type().getSimpleName());
+      case AccessDecision.RerouteWithParameter<?> r ->
+          new AccessDenied(now, subjectId, route, "ReroutePARAM:" + r.target());
+      case AccessDecision.RerouteWithParameters<?> r ->
+          new AccessDenied(now, subjectId, route, "ReroutePARAMS:" + r.target());
+    };
     AUDIT.publish(null, event);
-
-    // Emit a structured StepUpChallenged event alongside the coarse
-    // AccessDenied. Mirrors the REST adapter; audit consumers can
-    // pivot on method/reason without parsing the AccessDenied.reason
-    // string.
-    evaluated.original()
-        .filter(AuthorizationDecision.StepUpRequired.class::isInstance)
-        .map(AuthorizationDecision.StepUpRequired.class::cast)
-        .ifPresent(stepUp -> AUDIT.publish(null, () -> new StepUpChallenged(
-            now, subjectId, route, stepUp.method(), stepUp.reason())));
-  }
-
-  /**
-   * Derives the audit reason from the original {@link AuthorizationDecision}
-   * when the evaluator produced one. For {@code StepUpRequired} this is the
-   * structured {@code StepUpRequired:<method>[:<reason>]} string; for
-   * {@code Forbidden} it is {@code Forbidden[:<reason>]} — the evaluator's
-   * internal reason is preserved <em>here, in the audit channel only</em>, even
-   * though it is deliberately withheld from the user-facing error view (R018).
-   * Returns {@link Optional#empty()} for every other shape (and for legacy
-   * {@link AccessEvaluator}s, which carry no original) so the caller falls back
-   * to the {@link AccessDecision}-based reason.
-   */
-  private static Optional<String> originalReasonIfApplicable(EvaluatedDecision evaluated) {
-    return evaluated.original().flatMap(original -> switch (original) {
-      case AuthorizationDecision.StepUpRequired stepUp ->
-          Optional.of("StepUpRequired:" + stepUp.method()
-              + (stepUp.reason().isEmpty() ? "" : ":" + stepUp.reason()));
-      case AuthorizationDecision.Forbidden(String reason) ->
-          Optional.of(reason.isEmpty() ? "Forbidden" : "Forbidden:" + reason);
-      default -> Optional.empty();
-    });
   }
 
   @SuppressWarnings("unchecked")

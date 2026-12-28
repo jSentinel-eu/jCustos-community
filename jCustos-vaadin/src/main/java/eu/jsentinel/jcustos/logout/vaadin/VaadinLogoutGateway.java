@@ -20,6 +20,14 @@ package eu.jsentinel.jcustos.logout.vaadin;
  * Strategy for the Vaadin-side effects of a logout. Existed primarily so
  * {@code VaadinLogoutService} can be unit-tested without a live Vaadin
  * runtime — the default implementation calls the static Vaadin APIs.
+ *
+ * <p><strong>Failures (SC099, since 00.87.00).</strong> {@code VaadinLogoutService} calls every
+ * method on its own, guarded: an exception does not stop the other steps of the logout, and
+ * the first one reaches the caller of the logout once the teardown is complete. An
+ * implementation should still not throw - {@link DefaultVaadinLogoutGateway} never does - since
+ * the logout is then reported as incomplete. The service calls {@link #redirectTo(String)}
+ * first, then {@link #closeOtherUis(String)} (session kept open) or
+ * {@link #closeVaadinSession()}, and {@link #invalidateHttpSession()} last.</p>
  */
 public interface VaadinLogoutGateway {
 

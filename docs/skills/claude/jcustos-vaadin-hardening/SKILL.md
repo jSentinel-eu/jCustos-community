@@ -301,6 +301,19 @@ name filtered. Where a value is needed for troubleshooting, pass it through
 `checkCredentials()`, where it is not yet certain that the value is a user
 name. The rule holds for every input field, not only the login form.
 
+### Session persistence or replication needs `.storeBacked(...)` (SC097)
+
+A container that persists HTTP sessions across a restart, or replicates
+them to another node, hands the Vaadin session back without a
+session-init event. Since 00.87.00 such a restored session is ended by
+"sign out everywhere" or a revocation at its next checked request on the
+node that holds it, from a bounded list of that JVM; without a session
+store, logouts on other nodes never reach it. The list holds no login time:
+for 24 hours after "sign out everywhere", a session of the same subject that
+was signed in again on another node and is restored here by a failover is
+ended once as well (fail closed); the user signs in again. With session
+persistence or replication always configure `.sessions(s -> s.storeBacked(...))`.
+
 ### Drift detection requires BOTH SPIs
 
 `JCustosVersionStore` + `SubjectIdResolver` must BOTH be SPI-registered

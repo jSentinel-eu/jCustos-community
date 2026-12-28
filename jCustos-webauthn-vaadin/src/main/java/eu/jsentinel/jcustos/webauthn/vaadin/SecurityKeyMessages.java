@@ -64,6 +64,16 @@ public record SecurityKeyMessages(String key, String fallback) {
   /** The challenge expired or belongs to another page; the user starts again. */
   public static final SecurityKeyMessages EXPIRED = new SecurityKeyMessages(
       "jcustos.webauthn.error.expired", "The confirmation took too long. Please try again.");
+  /**
+   * The pending login of the second factor is no longer the live one - expired, or replaced by
+   * another sign-in of the session - so the key is not checked (SC098, decision SC098-D1): the
+   * text of the TOTP and the recovery-code components.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final SecurityKeyMessages LOGIN_EXPIRED = new SecurityKeyMessages(
+      "jcustos.webauthn.second-factor.login-expired", "The sign-in has expired. Please sign in again.");
   /** A store or the service is not available. */
   public static final SecurityKeyMessages UNAVAILABLE = new SecurityKeyMessages(
       "jcustos.webauthn.error.unavailable",

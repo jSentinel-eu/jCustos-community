@@ -146,7 +146,9 @@ class AuthorizationListenerNavigationTest extends BrowserlessTest {
     boolean deniedPlain = audit.events().stream()
         .filter(AccessDenied.class::isInstance)
         .map(AccessDenied.class::cast)
-        .anyMatch(d -> "PlainFixture".equals(d.route()) && d.reason().startsWith("Error:"));
+        .anyMatch(d -> "PlainFixture".equals(d.route())
+            // SC096: the deny-by-default key of REST and the method path (until 00.86.00 Error:)
+            && "Unauthenticated:deny-by-default:no-security-annotation".equals(d.reason()));
     assertTrue(deniedPlain,
         "deny-by-default must deny the un-annotated PlainFixture route; got: " + audit.events());
   }

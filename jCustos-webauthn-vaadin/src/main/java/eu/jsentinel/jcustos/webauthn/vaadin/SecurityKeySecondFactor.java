@@ -28,6 +28,7 @@ import com.vaadin.flow.i18n.LocaleChangeObserver;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authorization.PendingSecondFactor;
+import eu.jsentinel.jcustos.authorization.SecondFactorLogin;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.webauthn.AuthenticationRequest;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyBinding;
@@ -39,6 +40,7 @@ import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
 import java.io.Serial;
 import java.util.Objects;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
@@ -48,6 +50,13 @@ import java.util.function.Function;
  * {@link SecurityKeySecondFactorView}.
  *
  * <ol>
+ *   <li>Before the ceremony starts and again before the browser's answer is checked, the
+ *       component confirms that the {@link PendingSecondFactor} is still the session's live
+ *       pending login (SC098, sibling of RF06). An expired or replaced login checks no key: the
+ *       ceremony service would otherwise advance the key's sign count, confirm the
+ *       security-key sign-in path and audit {@code SecurityKeySignInSucceeded} for a login that
+ *       can never complete. The component shows {@link SecurityKeyMessages#LOGIN_EXPIRED}; the
+ *       view's {@code confirmStillPending} discards its state and refuses the login.</li>
  *   <li>The button starts a {@link AuthenticationRequest.SecondFactor} ceremony for the
  *       account of the {@link PendingSecondFactor} the view showed - never another one. The
  *       challenge is bound to the HTTP session id, the UI and the pending login
@@ -91,13 +100,15 @@ public class SecurityKeySecondFactor extends Composite<VerticalLayout>
   private final transient PendingSecondFactor pending;
   private final transient Function<AuthenticationProof, ?> complete;
   private final transient BiFunction<ProofMethod, String, ?> reportFailure;
+  private final transient BooleanSupplier stillPending;
   private final WebAuthnBridge bridge = new WebAuthnBridge();
   private final Button btnUseKey = new Button();
   private final Span message = new Span();
   private SecurityKeyMessages shown;
 
   /**
-   * The factor for one pending login.
+   * The factor for one pending login. It asks {@link SecondFactorLogin#stillPending} before the
+   * ceremony starts and before the key's answer is checked (SC098).
    *
    * @param ceremonies    the ceremony service, tenant and origin; non-null
    * @param pending       the pending login the view shows; non-null
@@ -109,10 +120,35 @@ public class SecurityKeySecondFactor extends Composite<VerticalLayout>
   public SecurityKeySecondFactor(SecurityKeyCeremonies ceremonies, PendingSecondFactor pending,
                                  Function<AuthenticationProof, ?> complete,
                                  BiFunction<ProofMethod, String, ?> reportFailure) {
+    this(ceremonies, pending, complete, reportFailure,
+        () -> SecondFactorLogin.stillPending(pending).isSuccess());
+  }
+
+  /**
+   * The factor for one pending login, with the check that runs before the ceremony starts and
+   * before the key's answer is checked (SC098, sibling of RF06).
+   *
+   * @param ceremonies    the ceremony service, tenant and origin; non-null
+   * @param pending       the pending login the view shows; non-null
+   * @param complete      completes the login with the proof - the view's
+   *                      {@code completeLogin}; non-null
+   * @param reportFailure reports a refused key - the view's {@code reportFailedFactor};
+   *                      non-null
+   * @param stillPending  answers whether {@code pending} is still the session's live pending
+   *                      login and reacts when it is not - the view's
+   *                      {@code confirmStillPending}; non-null. On {@code false} no challenge
+   *                      is issued and no answer is checked
+   * @since 00.87.00
+   */
+  public SecurityKeySecondFactor(SecurityKeyCeremonies ceremonies, PendingSecondFactor pending,
+                                 Function<AuthenticationProof, ?> complete,
+                                 BiFunction<ProofMethod, String, ?> reportFailure,
+                                 BooleanSupplier stillPending) {
     this.ceremonies = Objects.requireNonNull(ceremonies, "ceremonies must not be null");
     this.pending = Objects.requireNonNull(pending, "pending must not be null");
     this.complete = Objects.requireNonNull(complete, "complete must not be null");
     this.reportFailure = Objects.requireNonNull(reportFailure, "reportFailure must not be null");
+    this.stillPending = Objects.requireNonNull(stillPending, "stillPending must not be null");
     btnUseKey.setId(BTN_USE_KEY_ID);
     btnUseKey.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
     btnUseKey.setDisableOnClick(true);
@@ -126,9 +162,15 @@ public class SecurityKeySecondFactor extends Composite<VerticalLayout>
     applyTexts();
   }
 
-  /** Starts the ceremony, as the button does. */
+  /**
+   * Starts the ceremony, as the button does - but only while the pending login is still the
+   * session's live one; otherwise no challenge is issued.
+   */
   public void start() {
     message.setVisible(false);
+    if (!loginStillPending()) {
+      return;
+    }
     Result<CeremonyBinding, String> bound = ceremonies.binding(pending.loginId());
     if (bound instanceof Result.Failure<CeremonyBinding, String> failure) {
       logger().warn("The security key cannot be used without a session: {}", failure.error());
@@ -164,6 +206,10 @@ public class SecurityKeySecondFactor extends Composite<VerticalLayout>
       finished(SecurityKeyMessages.of(outcome));
       return;
     }
+    if (!loginStillPending()) {
+      // the login may have expired or been replaced while the key was asked (SC098)
+      return;
+    }
     Result<VerifiedAssertion, CeremonyError> verified;
     try {
       verified = ceremonies.service().finishAuthentication(options.id(), credential.json(),
@@ -192,6 +238,20 @@ public class SecurityKeySecondFactor extends Composite<VerticalLayout>
       return;
     }
     complete.apply(assertion.toProof());
+  }
+
+  /**
+   * SC098 (CWE-696, CWE-778; sibling of RF06): a verified key would advance its sign count,
+   * confirm the security-key path and be audited as {@code SecurityKeySignInSucceeded} for a
+   * login that cannot complete. The open ceremony is left to expire in its store.
+   */
+  private boolean loginStillPending() {
+    if (stillPending.getAsBoolean()) {
+      return true;
+    }
+    logger().info("The pending login is no longer valid; the security key is not checked");
+    finished(SecurityKeyMessages.LOGIN_EXPIRED);
+    return false;
   }
 
   private void finished(SecurityKeyMessages messages) {

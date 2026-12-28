@@ -33,18 +33,17 @@ import java.util.Optional;
  * <p>SB13 (CWE-778): up to 00.84.20 a denial on this path was only an
  * {@link AccessDeniedException}; nothing reached the audit service, so probing for rights
  * through service methods stayed invisible to monitoring and forensics. The reason keys
- * follow those of {@code RestAuthorizationFilter} ({@code Unauthenticated:<reason>},
- * {@code Forbidden:<reason>}, {@code StepUpRequired:<method>[:<reason>]}), so one detection
- * rule covers every adapter.
+ * of a decision come from {@link AuthorizationAuditReasons}, which the REST filter and the
+ * Vaadin listener use as well ({@code Unauthenticated:<reason>}, {@code Forbidden:<reason>},
+ * {@code StepUpRequired:<method>[:<reason>]}), so one detection rule covers every adapter
+ * (SC096). Since 00.87.00 a {@code StepUpRequired} decision is followed by a
+ * {@code StepUpChallenged} event here too, as on the other adapters.
  *
  * <p>An audit failure never changes a decision: a denial stays a denial, a granted call
  * runs. The failure is logged at WARN with the class names of the event and of the
  * exception only - never its message, a token or subject data.
  */
 final class MethodSecurityAudit {
-
-  /** Reason of the deny-by-default refusal of an element without any restriction. */
-  static final String REASON_DENIED_BY_DEFAULT = "DeniedByDefault:no-annotation";
 
   /** Reason of an explicit check that found no bound subject. */
   static final String REASON_NO_SUBJECT = "Unauthenticated:no-subject";
@@ -60,24 +59,41 @@ final class MethodSecurityAudit {
    * ambiguous or repeated restriction, an evaluator that cannot be instantiated or throws, a
    * subject lookup that fails. The fully qualified class name of the exception follows.
    */
-  static final String REASON_MISCONFIGURED_PREFIX = "Misconfigured:";
+  static final String REASON_MISCONFIGURED_PREFIX = AuthorizationAuditReasons.MISCONFIGURED_PREFIX;
 
   private MethodSecurityAudit() {
   }
 
   /**
-   * Publishes {@link AccessGranted} for a granted decision, otherwise {@link AccessDenied}
-   * with the reason key of {@link #reasonOf(AuthorizationDecision)}.
+   * Publishes the events of {@link AuthorizationAuditReasons#eventsOf}: {@link AccessGranted}
+   * for a granted decision, otherwise {@link AccessDenied} with the reason key of
+   * {@link AuthorizationAuditReasons#reasonOf(AuthorizationDecision)}, and for a
+   * {@code StepUpRequired} decision a {@code StepUpChallenged} after it (SC096).
    *
    * @param decision  the decision taken
    * @param subjectId the subject id, or {@code null} without a subject
    * @param route     what was checked
    */
   static void decided(AuthorizationDecision decision, String subjectId, String route) {
-    Instant now = Instant.now(Clock.systemUTC());
-    publish(decision instanceof AuthorizationDecision.Granted
-        ? new AccessGranted(now, subjectId, route)
-        : new AccessDenied(now, subjectId, route, reasonOf(decision)));
+    for (AuditEvent event : AuthorizationAuditReasons.eventsOf(
+        decision, subjectId, route, Instant.now(Clock.systemUTC()))) {
+      publish(event);
+    }
+  }
+
+  /**
+   * Publishes the {@link AccessDenied} of a deny-by-default refusal (SC096, decision SC096-D1):
+   * {@code Forbidden:deny-by-default:no-security-annotation} with a subject id,
+   * {@code Unauthenticated:deny-by-default:no-security-annotation} without one - the keys of
+   * the REST filter and the Vaadin listener. A bound subject whose id cannot be resolved
+   * counts as anonymous here.
+   *
+   * @param subjectId the subject id, or {@code null} when none is known
+   * @param route     what was checked
+   */
+  static void deniedByDefault(String subjectId, String route) {
+    denied(subjectId, route, AuthorizationAuditReasons.reasonOf(
+        AuthorizationAuditReasons.denyByDefault(subjectId != null)));
   }
 
   /**
@@ -106,23 +122,14 @@ final class MethodSecurityAudit {
   }
 
   /**
-   * The reason key of a decision, as {@code RestAuthorizationFilter} writes it.
+   * The reason key of a decision; delegates to {@link AuthorizationAuditReasons#reasonOf}.
    *
    * @param decision the decision
    * @return {@code Granted}, {@code Unauthenticated:<reason>}, {@code Forbidden:<reason>} or
    * {@code StepUpRequired:<method>[:<reason>]}
    */
   static String reasonOf(AuthorizationDecision decision) {
-    return switch (decision) {
-      case AuthorizationDecision.Granted ignored -> "Granted";
-      case AuthorizationDecision.Unauthenticated unauth ->
-          "Unauthenticated:" + (unauth.reason() == null ? "" : unauth.reason());
-      case AuthorizationDecision.Forbidden forbidden ->
-          "Forbidden:" + (forbidden.reason() == null ? "" : forbidden.reason());
-      case AuthorizationDecision.StepUpRequired stepUp ->
-          "StepUpRequired:" + stepUp.method()
-              + (stepUp.reason().isEmpty() ? "" : ":" + stepUp.reason());
-    };
+    return AuthorizationAuditReasons.reasonOf(decision);
   }
 
   /**

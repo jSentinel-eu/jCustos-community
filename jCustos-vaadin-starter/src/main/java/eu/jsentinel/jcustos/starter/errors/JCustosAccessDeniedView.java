@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.starter.errors;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authorization.NavigationCheckFailedException;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext;
 import com.vaadin.flow.component.Component;
@@ -169,7 +170,11 @@ public class JCustosAccessDeniedView extends Component
   }
 
   /**
-   * Shows the access-denied text and nothing of the exception.
+   * Shows the access-denied text and nothing of the exception. A denial because the access
+   * check itself failed - a {@link NavigationCheckFailedException} of the authorisation
+   * listener (SC095) - shows the reference text of {@link JCustosErrorHandler} with the
+   * reference the listener logged the failure under, so a support request can be matched with
+   * the log line; the exception's message and cause are never shown.
    *
    * @return {@code 403}
    */
@@ -178,7 +183,10 @@ public class JCustosAccessDeniedView extends Component
                                ErrorParameter<SecurityException> parameter) {
     logger().warn("Navigation denied, answered with {}", HttpStatus.FORBIDDEN.code());
     getElement().removeAllChildren();
-    getElement().setText(text(event.getUI()));
+    SecurityException exception = parameter == null ? null : parameter.getException();
+    getElement().setText(exception instanceof NavigationCheckFailedException checkFailed
+        ? JCustosErrorHandler.referenceText(event.getUI(), checkFailed.reference())
+        : text(event.getUI()));
     return HttpStatus.FORBIDDEN.code();
   }
 

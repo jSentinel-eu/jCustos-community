@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.authorization.api;
 
 import eu.jsentinel.jcustos.audit.AccessDenied;
+import eu.jsentinel.jcustos.audit.StepUpChallenged;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
@@ -171,7 +172,8 @@ class JCustosEnforcerPolicyAuditTest {
    * Exactly one PolicyEvaluated since the last call, with the given data. The subject id is
    * the identity handle of the bound subject (no SubjectIdResolver here). SB13: a decision
    * other than {@code Allowed} is accompanied by exactly one {@code AccessDenied} with route
-   * {@code policy:<name>}; an allowed call publishes nothing else.
+   * {@code policy:<name>}; an allowed call publishes nothing else. SC096: a step-up decision
+   * adds one {@code StepUpChallenged}.
    */
   private PolicyEvaluated assertAudited(String policyName, String decision, boolean withSubject) {
     List<AuditEvent> events = List.copyOf(audit.events);
@@ -182,6 +184,13 @@ class JCustosEnforcerPolicyAuditTest {
         .toList();
     if ("Allowed".equals(decision)) {
       assertEquals(1, events.size(), "exactly one audit event expected: " + events);
+    } else if ("StepUpRequired".equals(decision)) {
+      // SC096: a step-up denial is followed by StepUpChallenged, as on REST and Vaadin
+      assertEquals(3, events.size(), "PolicyEvaluated, AccessDenied and StepUpChallenged expected: "
+          + events);
+      assertEquals(1, events.stream().filter(StepUpChallenged.class::isInstance).count(), events.toString());
+      assertEquals(1, denials.size(), "exactly one AccessDenied expected: " + events);
+      assertEquals("policy:" + policyName, denials.getFirst().route());
     } else {
       assertEquals(2, events.size(), "PolicyEvaluated and AccessDenied expected: " + events);
       assertEquals(1, denials.size(), "exactly one AccessDenied expected: " + events);
