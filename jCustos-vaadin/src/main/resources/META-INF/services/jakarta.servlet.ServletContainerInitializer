@@ -1,1 +1,2 @@
 eu.jsentinel.jcustos.net.vaadin.SecurityHeadersInitializer
+eu.jsentinel.jcustos.net.vaadin.VaadinAuditCorrelationInitializer

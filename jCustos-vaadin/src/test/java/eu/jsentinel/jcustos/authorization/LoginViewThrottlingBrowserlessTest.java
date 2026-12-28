@@ -384,6 +384,25 @@ class LoginViewThrottlingBrowserlessTest extends BrowserlessTest {
   }
 
   @Test
+  @DisplayName("SC088: confirmSuccess answers LockedOut and the audit sink fails: the login is still undone; the lost LoginFailed is counted")
+  void lockoutDuringTheCheck_failingSink_loginStillUndone_lossCounted() {
+    JCustosServiceResolver.setJCustosAuditService(new UnavailableAuditService());
+    RecordingPolicy policy = new RecordingPolicy();
+    policy.confirm = LoginAttemptDecision.lockedOut(Duration.ofMinutes(15), 5);
+    JCustosServiceResolver.setLoginAttemptPolicy(policy);
+    PlainLoginView view = navigate(PlainLoginView.class);
+    long before = LoginView.auditPublisher().failures();
+
+    submitEndingTheSession("alice", PASSWORD);
+
+    assertTrue(boundSubject().isEmpty(), "the refused login must not stay bound although its audit is lost");
+    assertFalse(view.navigated);
+    assertEquals(5, view.lastLockout.failedAttempts(), "the user is still told about the lockout");
+    assertEquals(before + 1, LoginView.auditPublisher().failures(),
+        "the lost LoginFailed is counted, not swallowed");
+  }
+
+  @Test
   @DisplayName("confirmSuccess throws: fail closed - the login is undone and the exception reaches the caller")
   void failingConfirmationUndoesTheLogin() {
     RecordingPolicy policy = new RecordingPolicy();
@@ -535,6 +554,19 @@ class LoginViewThrottlingBrowserlessTest extends BrowserlessTest {
 
     @Override public void abandonAttempt(LoginAttemptContext context) {
       record("abandonAttempt", context);
+    }
+  }
+
+  /** An audit service whose store is unavailable (SC088). */
+  private static final class UnavailableAuditService
+      implements eu.jsentinel.jcustos.audit.JCustosAuditService {
+    @Override public void publish(eu.jsentinel.jcustos.audit.AuditEvent event) {
+      throw new IllegalStateException("audit store unavailable");
+    }
+
+    @Override public java.util.List<eu.jsentinel.jcustos.audit.AuditEvent> query(
+        eu.jsentinel.jcustos.audit.AuditQuery query) {
+      return java.util.List.of();
     }
   }
 }

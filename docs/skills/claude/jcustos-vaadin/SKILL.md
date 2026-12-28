@@ -428,7 +428,11 @@ configuration are reported as WARNings. The right default while the
 integration is being verified. The startup banner comes from
 `JCustosRuntime.log()`, the audit ring buffer from
 `DefaultBootstrapExtension` (`.audit(a -> a.ringBuffer(256).logging())`) -
-not from the profile.
+not from the profile. A production build that keeps `developmentDefaults`
+is reported as `bootstrap/development-mode-in-production` (or, when the
+bootstrap ran before the Vaadin service, as
+`starter/development-mode-in-production` at service start, SC089):
+switch to `productionDefaults` before the first deployment.
 
 `productionDefaults` sets mode `PRODUCTION`, `denyByDefault(true)` and,
 when it is unambiguous, the route of the one registered `LoginView` as

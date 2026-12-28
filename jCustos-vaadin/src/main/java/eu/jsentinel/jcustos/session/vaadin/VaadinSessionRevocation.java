@@ -17,7 +17,7 @@
 package eu.jsentinel.jcustos.session.vaadin;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
-import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
@@ -150,6 +150,13 @@ public final class VaadinSessionRevocation {
   static final String RECORD_SEEN_ATTRIBUTE = "eu.jsentinel.jcustos.session.recordSeenUnder";
 
   private static final AtomicReference<SessionStore> STORE = new AtomicReference<>();
+
+  /**
+   * Publishes the {@code SessionInvalidated} of an ended session (SC088, since 00.87.00): a
+   * failing audit sink is reported as {@code audit/sink-failure}, never propagated.
+   */
+  private static final SafeAuditPublisher AUDIT =
+      new SafeAuditPublisher(VaadinSessionRevocation.class);
 
   /** Live sessions of this node; weak so a session the container dropped is not kept alive. */
   private static final Set<VaadinSession> LIVE =
@@ -631,14 +638,16 @@ public final class VaadinSessionRevocation {
   }
 
   private static void audit(String subjectId, String sessionId, String reason) {
-    try {
-      JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-      // JS-SEC-117 (CWE-532, CWE-522): the event carries the reference, never the cookie.
-      sink.publish(new SessionInvalidated(Instant.now(), subjectId == null ? "" : subjectId,
-          SessionRef.ofNullable(sessionId), reason));
-    } catch (RuntimeException auditFailure) {
-      // never keep a session alive because the audit sink failed
-    }
+    // JS-SEC-117 (CWE-532, CWE-522): the event carries the reference, never the cookie.
+    // SC088 (CWE-778, CWE-390): never keep a session alive because the audit sink failed, but
+    // report the lost event; the event and the sink are built and resolved inside the guard
+    AUDIT.publish(null, () -> new SessionInvalidated(Instant.now(),
+        subjectId == null ? "" : subjectId, SessionRef.ofNullable(sessionId), reason));
+  }
+
+  /** Test seam (SC088): the publisher of the revocation's {@code SessionInvalidated}. */
+  static SafeAuditPublisher auditPublisher() {
+    return AUDIT;
   }
 
   /**

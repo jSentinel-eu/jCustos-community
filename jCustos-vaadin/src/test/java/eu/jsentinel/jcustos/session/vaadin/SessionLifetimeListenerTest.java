@@ -188,6 +188,49 @@ class SessionLifetimeListenerTest {
   }
 
   @Test
+  @DisplayName("SC088: a failing audit sink still ends the idle session; the lost SessionExpired is counted")
+  void failingSink_idleSessionStillEnds_lossCounted() {
+    JCustosServiceResolver.setJCustosAuditService(new ThrowingAuditService());
+    bindSession(Instant.now().minus(java.time.Duration.ofMinutes(31)));
+    SubjectStores.setSubjectStore(new InMemorySubjectStore());
+    SubjectStores.subjectStore().setCurrentSubject("alice", String.class);
+    LoginListeners.setLoginListener(new TestLoginListener());
+    long before = SessionLifetimeListener.auditPublisher().failures();
+    RecordingEvent event = new RecordingEvent();
+
+    new SessionLifetimeListener(Clock.systemUTC()).beforeEnter(event);
+
+    assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isEmpty(),
+        "the idle session ends although its audit event is lost");
+    assertSame(StubLoginView.class, event.forwardTarget);
+    assertEquals(before + 1, SessionLifetimeListener.auditPublisher().failures());
+  }
+
+  @Test
+  @DisplayName("SC088: a failing audit sink never stops a revocation's SessionInvalidated from being counted")
+  void failingSink_revocationAuditCounted() {
+    JCustosServiceResolver.setJCustosAuditService(new ThrowingAuditService());
+    long before = VaadinSessionRevocation.auditPublisher().failures();
+
+    VaadinSessionRevocation.auditRevoked("alice", "session-1");
+
+    assertEquals(before + 1, VaadinSessionRevocation.auditPublisher().failures());
+  }
+
+  /** An audit service whose store is unavailable. */
+  private static final class ThrowingAuditService
+      implements eu.jsentinel.jcustos.audit.JCustosAuditService {
+    @Override public void publish(eu.jsentinel.jcustos.audit.AuditEvent event) {
+      throw new IllegalStateException("audit store unavailable");
+    }
+
+    @Override public java.util.List<eu.jsentinel.jcustos.audit.AuditEvent> query(
+        eu.jsentinel.jcustos.audit.AuditQuery query) {
+      return java.util.List.of();
+    }
+  }
+
+  @Test
   @DisplayName("JS-SEC-065: with no registered policy the secure default expires an idle session")
   void defaultPolicy_idleTimeout_expires() {
     // The secure default runs on the system clock, so the session must be created relative to it:

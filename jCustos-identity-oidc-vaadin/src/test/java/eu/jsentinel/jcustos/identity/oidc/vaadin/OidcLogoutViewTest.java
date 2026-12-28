@@ -192,6 +192,22 @@ class OidcLogoutViewTest {
   }
 
   @Test
+  @DisplayName("(b) SC088: a failing audit sink never blocks the logout; the lost LogoutPerformed is counted")
+  void failingSink_logoutCompletes_lossCounted() {
+    JCustosServiceResolver.setJCustosAuditService(new UnavailableAuditService());
+    long before = AbstractOidcLogoutView.auditPublisher().failures();
+
+    ui.navigate(AbstractOidcLogoutView.logoutLocation(LogoutView.class));
+
+    assertLoggedOutLocally();
+    String location = redirectLocation();
+    assertNotNull(location, "the browser is still sent to the provider");
+    assertTrue(location.startsWith(END_SESSION + "?"), location);
+    assertEquals(before + 1, AbstractOidcLogoutView.auditPublisher().failures(),
+        "the lost LogoutPerformed is counted, not swallowed");
+  }
+
+  @Test
   @DisplayName("(b) a provider without end_session_endpoint: logged out locally, sent to the local target")
   void throwingEndSessionEndpoint_stillLogsOut() {
     LogoutView.endSessionEndpoint = () -> {
@@ -691,6 +707,19 @@ class OidcLogoutViewTest {
       }
       getRoutes().register((VaadinServletContext) service.getContext());
       return service;
+    }
+  }
+
+  /** An audit service whose store is unavailable (SC088). */
+  private static final class UnavailableAuditService
+      implements eu.jsentinel.jcustos.audit.JCustosAuditService {
+    @Override public void publish(eu.jsentinel.jcustos.audit.AuditEvent event) {
+      throw new IllegalStateException("audit store unavailable");
+    }
+
+    @Override public List<eu.jsentinel.jcustos.audit.AuditEvent> query(
+        eu.jsentinel.jcustos.audit.AuditQuery query) {
+      return List.of();
     }
   }
 }

@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.authorization;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.LoginFailed;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
@@ -313,6 +314,17 @@ public abstract class LoginView
    */
   @ExperimentalJCustosApi
   public static final String KEY_CLEAR = "jcustos.login.clear";
+
+  /**
+   * Publishes the {@code LoginFailed} of a login undone after the credential check (SC088, since
+   * 00.87.00): a failing audit sink is reported as {@code audit/sink-failure}, never propagated.
+   */
+  private static final SafeAuditPublisher AUDIT = new SafeAuditPublisher(LoginView.class);
+
+  /** Test seam (SC088): the publisher of an undone login's {@code LoginFailed}. */
+  static SafeAuditPublisher auditPublisher() {
+    return AUDIT;
+  }
 
   private static final String FALLBACK_TITLE = "Sign In";
   private static final String FALLBACK_USERNAME_LABEL = "Username";
@@ -934,14 +946,12 @@ public abstract class LoginView
    * written that event when the policy answers.
    */
   private void undoLogin(String username, String clientAddress, String auditReason) {
-    try {
-      // SL015 (CWE-770, CWE-779): the name as the policy's own events record it - bounded
-      JCustosServiceResolver.securityAuditService().publish(new LoginFailed(
-          Instant.now(), SubjectKeyCanonicalizer.boundedForAudit(username), clientAddress,
-          auditReason));
-    } catch (RuntimeException auditFailure) {
-      // never keep a refused login alive because the audit sink failed
-    }
+    // SL015 (CWE-770, CWE-779): the name as the policy's own events record it - bounded.
+    // SC088 (CWE-778, CWE-390): never keep a refused login alive because the audit sink failed,
+    // but report the lost event; the event and the sink are built and resolved inside the guard
+    AUDIT.publish(null, () -> new LoginFailed(
+        Instant.now(), SubjectKeyCanonicalizer.boundedForAudit(username), clientAddress,
+        auditReason));
     try {
       // Architecture 6.10 (S5a hand-over, S4b): the assurance of the session goes with the
       // refused login - also one recorded by an earlier login of the same session, which the

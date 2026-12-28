@@ -2300,6 +2300,36 @@ deploy.
 | `jcustos-vaadin/SKILL.md` | The pitfall on the annotation-processor order names the refusal. |
 | Tests | `BootstrapServiceDiscoveryBrowserlessTest` (new in the four demos; a real class loader that hides the services file, or one that adds a second implementation): a missing `AuthenticationService` or `AuthorizationService` and two implementations are refused with a message that names the service, deny-by-default stays off; after the failure the start is not marked done, and with the services back it succeeds and turns deny-by-default on; the source holds no silent fallback. Without the change the start returns silently and the tests fail. |
 
+### A REST request no longer audits under the id of an orphaned Vaadin request (SC087, addition to RF01 of 00.84.00, JS-SEC-066, CWE-488, CWE-778)
+
+| Area | Change |
+|---|---|
+| Cause | A Vaadin request refused by an interceptor registered after `VaadinAuditCorrelation` never reaches `requestEnd`, so its correlation scope stayed open on the worker thread until the next Vaadin request (the RF01 fallback). A REST request served on the same thread in the meantime took that scope over: its `AccessDenied` was filed under the refused request's id. The statement in the 00.84.00 notes that the scope never outlives its request held for Vaadin requests only. |
+| `AuditCorrelation.ScopeOrigin` (new, experimental) | Every scope records who opened it - `APPLICATION` (`open`, `openFor(view)`), `REST_REQUEST` or `VAADIN_REQUEST` (`openFor(view, origin)`); `currentOrigin()` reports the origin of the current scope. |
+| `RestAuditCorrelation` | `run` and `call` take over an open `APPLICATION` or `REST_REQUEST` scope as before. Inside a `VAADIN_REQUEST` scope they open a nested scope with an id of their own, restore the Vaadin scope afterwards and log WARN `audit/correlation-scope-foreign` (`FOREIGN_SCOPE_CODE`) once per JVM, without an id. |
+| `VaadinAuditCorrelationRequestListener` (new, experimental) | A `ServletRequestListener` that closes the scope of a Vaadin request when the container ends the servlet request - also when `requestEnd` never came. Registered by the new `VaadinAuditCorrelationInitializer` through `META-INF/services/jakarta.servlet.ServletContainerInitializer`. On another thread it only removes the request attribute. The RF01 fallback stays in place. |
+| `VaadinAuditCorrelation` | Logs WARN `audit/correlation-listener-missing` (`LISTENER_MISSING_CODE`) once per JVM when it sees an HTTP request the listener has not marked, so a container without initialiser scanning is noticed. |
+| Tests | `VaadinRestCorrelationIsolationTest` (surefire execution `vaadin-and-rest-in-one-jvm`): a refused Vaadin request followed by an unauthenticated REST request on the same thread - the `AccessDenied` carries an id of its own, with and without the listener; the application and REST scopes are still taken over. `VaadinAuditCorrelationTest` covers the listener, the origin, the missing-listener warning and the initialiser; `RestAuditCorrelationTest` the nested scope and the one-time warning; `AuditCorrelationTest` the origins. |
+
+### Producers of the Vaadin adapter report a failed audit sink (SC088, addition to ER33)
+
+| Area | Change |
+|---|---|
+| Cause | ER33 moved the core producers onto `SafeAuditPublisher`; the Vaadin adapter, the OIDC logout view and the management views still wrapped `publish(...)` in a `catch` that dropped the event without a trace. |
+| Call sites | `AuthorizationListener` (`AccessGranted`, `AccessDenied`, `StepUpChallenged`), `LoginView` (`LoginFailed` of an undone login), `LoginSessionRotation` and `VaadinSessionRevocation` (`SessionInvalidated`), `SessionLifetimeListener` (`SessionExpired`), `VaadinLogoutService` and `AbstractOidcLogoutView` (`LogoutPerformed`), `LockoutManagementView` and `SessionManagementView` (refused unlock and revoke) now publish through `SafeAuditPublisher` in the `Supplier` form: the decision is unchanged - a navigation, a logout, a revocation or a session end still goes on - but every lost event is counted and reported as WARN `audit/sink-failure`, at most once a minute per producer. |
+| Tests | `AuditPublishSwallowScanTest` (jCustos-core) fails on any `publish(...)` in a `src/main/java` of a `jCustos-*` module that is followed by a `catch` holding only comments, and pins the call sites above by name: none of them may again wrap a `publish(...)` in a `try` with a `catch (RuntimeException ...)` of its own - the shape of the OIDC logout view (publish inside an `if`) and of the management views (a `catch` that logs), which the first pattern does not see. A throwing sink (an audit service whose `publish` fails) is tested at every call site in its existing test class - the granted navigation, the step-up reroute (`AccessDenied` and `StepUpChallenged`), the login undone by a lockout during the check, the rotation after login, the idle-session end, the revocation, the logout of all sessions from the session store, the federated logout, the refused unlock and the refused revoke: each asserts the unchanged outcome and the loss counted by the site's publisher. The WARN line and the rule that it never carries the exception message are covered once in `SafeAuditPublisherTest`. |
+| Known gaps (open point SC088-D1) | The finding also names the demos and the skill templates. They are not migrated in this bundle: 22 sites in `demo-jcustos-rest*`, `demo-jcustos-standalone*`, `demo-jcustos-vaadin*`, `demo-rest`, `demo-vaadin` and `demo-vaadin-rest-client`, and eight templates below `docs/skills/claude/*/references/*.java.tmpl` (`AuthHandler`, `InMemoryUserDirectory`, `PersistentUserDirectory`, `AuthenticationService`), still drop a failed publish in an empty `catch`; code copied from them inherits that. The scan covers `jCustos-*` modules only. The migration, the skill version markers and a scan over `demo-*` and the templates are carried over as SC088-F1 within 00.87.00. |
+
+### `developmentDefaults()` in a Vaadin production build is reported (SC089, CWE-1188)
+
+| Area | Change |
+|---|---|
+| Cause | `VaadinJCustosStarter.developmentDefaults()` downgrades the bootstrap diagnostics; a production build of the application that kept it started without a hint. |
+| `VaadinJCustosBootstrapImpl` | In `DEVELOPMENT` mode the bootstrap compares with Vaadin's production mode. If Vaadin runs in production mode it reports the WARNING `bootstrap/development-mode-in-production` with the fix "use `productionDefaults()` or `strictDefaults()`, or `.mode(JCustosBootstrapMode.PRODUCTION)`". Without a current Vaadin service it trusts the system property `vaadin.productionMode` only when it says `true`; otherwise - absent or `false`, as Vaadin can still take production mode from the build information or a servlet init parameter - it reports INFO `bootstrap/production-mode-check-unavailable` and leaves the check to the service initialisation. Like every bootstrap warning it is logged at start and lowers the health to `DEGRADED`; monitoring that expects `HEALTHY` fires for such applications, which is intended. Nothing is refused: the mode stays what the application chose. |
+| `VaadinProductionModeCheck` (new, experimental) | Detects the production mode of the current service, or without one a `vaadin.productionMode` of `true`, and carries the pending check. |
+| `VaadinJCustosStarter.serviceInit` | Repeats a pending check once on the starting service and logs WARN `starter/development-mode-in-production` (`VaadinJCustosServiceInit.DEVELOPMENT_MODE_IN_PRODUCTION`) when it runs in production mode. The installed parts are unchanged. |
+| Tests | `DevelopmentModeInProductionTest` (jCustos-dx-vaadin) for the combinations of bootstrap mode and Vaadin mode, including a `vaadin.productionMode=false` without a service that keeps the check pending; `DevelopmentDefaultsInProductionTest` (jCustos-vaadin-starter) for the repeated check in the service initialisation. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -2487,11 +2517,27 @@ maintainer's confirmation:
 | SL113-D1 (`2b68d74d`) | How do the REST and standalone directories and `demo-rest` learn the acting administrator? | (a) An explicit `actorId` parameter, as in SL114; the signatures without it remain deprecated for the system path |
 | SL113-D2 (`8f4e54de`) | Which identifier names the account in the four account events? | (a) The contract of `jCustos-core`: the user name in `UserCreated` / `UserDeleted`, the subject id in `RoleAssigned` / `RoleRevoked`, documented in the interface |
 | SL122-D1 (`646eeee7`) | Does the processor take a date for the `@GeneratedByProxyBuilder` marker through an option, or does the field stay empty? | (a) Empty, no option; an option can be added later without a break |
+| SC088-D1 (`cdb0d6c9`) | Are the demos and the skill templates moved onto `SafeAuditPublisher` in the SC088 bundle or in a follow-up item of 00.87.00? | (a) A follow-up item SC088-F1 (`fe1f9d20`) within 00.87.00; the library is migrated, the gap is an open point (recommended, proposed) |
 
 ## Upgrading
 
 Raise the jCustos modules to 00.87.00 and resolve from `repo.jsentinel.eu/releases` first. Before
 deploying, check:
+
+- **Correlation of Vaadin requests (SC087), behaviour change.** `VaadinAuditCorrelationRequestListener`
+  is registered by a `ServletContainerInitializer`. An embedded Jetty `ServletContextHandler`
+  without initialiser scanning does not run it: register the listener yourself
+  (`context.addEventListener(new VaadinAuditCorrelationRequestListener())`), otherwise the WARN
+  `audit/correlation-listener-missing` appears once and the RF01 fallback stays in charge. A REST
+  request served inside a Vaadin request's scope now audits under an id of its own; correlations
+  that relied on the shared id end there.
+- **`developmentDefaults()` in production (SC089), behaviour change.** A production build that
+  still uses `VaadinJCustosStarter.developmentDefaults()` now reports the WARNING
+  `bootstrap/development-mode-in-production`, so `JCustosRuntime.healthCheck()` answers
+  `DEGRADED` instead of `HEALTHY`: monitoring or a readiness probe that expects `HEALTHY` fires
+  for such an application. When the bootstrap ran before the Vaadin service, the service
+  initialisation logs WARN `starter/development-mode-in-production` instead. Switch to
+  `productionDefaults()` or `strictDefaults()`; the start itself is not refused.
 
 - **The marker of generated wrappers (SL122), behaviour change.** Code that reads
   `GeneratedByProxyBuilder.date()` from a wrapper at run time now gets `""`;

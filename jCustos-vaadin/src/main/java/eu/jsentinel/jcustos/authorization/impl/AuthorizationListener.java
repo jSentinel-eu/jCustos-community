@@ -20,7 +20,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.AccessGranted;
 import eu.jsentinel.jcustos.audit.AuditEvent;
-import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.StepUpChallenged;
 import eu.jsentinel.jcustos.authorization.DeniedErrorNavigationException;
 import eu.jsentinel.jcustos.authorization.LoginListener;
@@ -117,6 +117,18 @@ public class AuthorizationListener
 
   @Serial
   private static final long serialVersionUID = 974589421761348380L;
+
+  /**
+   * Publishes the {@code AccessGranted}/{@code AccessDenied} and {@code StepUpChallenged} events
+   * of a navigation decision (SC088, since 00.87.00): a failing audit sink never changes the
+   * decision, but each lost event is counted and reported as {@code audit/sink-failure}.
+   */
+  private static final SafeAuditPublisher AUDIT = new SafeAuditPublisher(AuthorizationListener.class);
+
+  /** Test seam (SC088): the publisher of the navigation decision's audit events. */
+  static SafeAuditPublisher auditPublisher() {
+    return AUDIT;
+  }
 
   /**
    * Cached scanner for restriction annotations. Transient: its cache is keyed by
@@ -426,12 +438,9 @@ public class AuthorizationListener
       event = new AccessDenied(now, subjectId, route, reason);
     }
 
-    JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-    try {
-      sink.publish(event);
-    } catch (RuntimeException auditFailure) {
-      // never block navigation because the audit sink failed
-    }
+    // SC088 (CWE-778, CWE-390): never block navigation because the audit sink failed, but report
+    // the lost event - the sink is resolved inside the guard as well
+    AUDIT.publish(null, event);
 
     // Emit a structured StepUpChallenged event alongside the coarse
     // AccessDenied. Mirrors the REST adapter; audit consumers can
@@ -440,14 +449,8 @@ public class AuthorizationListener
     evaluated.original()
         .filter(AuthorizationDecision.StepUpRequired.class::isInstance)
         .map(AuthorizationDecision.StepUpRequired.class::cast)
-        .ifPresent(stepUp -> {
-          try {
-            sink.publish(new StepUpChallenged(
-                now, subjectId, route, stepUp.method(), stepUp.reason()));
-          } catch (RuntimeException auditFailure) {
-            // never block navigation because the audit sink failed
-          }
-        });
+        .ifPresent(stepUp -> AUDIT.publish(null, () -> new StepUpChallenged(
+            now, subjectId, route, stepUp.method(), stepUp.reason())));
   }
 
   /**

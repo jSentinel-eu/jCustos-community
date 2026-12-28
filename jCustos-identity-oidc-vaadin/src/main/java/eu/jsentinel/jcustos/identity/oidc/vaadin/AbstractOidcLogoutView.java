@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.identity.oidc.vaadin;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
@@ -107,6 +108,19 @@ import java.util.Objects;
  * a request-derived target and an open redirect.
  */
 public abstract class AbstractOidcLogoutView extends Div implements BeforeEnterObserver, HasLogger {
+
+  /**
+   * Publishes the {@code LogoutPerformed} of the federated logout (SC088, since 00.87.00): a
+   * failing audit sink is reported as {@code audit/sink-failure}, never propagated. Static, as
+   * the view is serialisable and the publisher is not.
+   */
+  private static final SafeAuditPublisher AUDIT =
+      new SafeAuditPublisher(AbstractOidcLogoutView.class);
+
+  /** Test seam (SC088): the publisher of the federated logout's {@code LogoutPerformed}. */
+  static SafeAuditPublisher auditPublisher() {
+    return AUDIT;
+  }
 
   /**
    * Query parameter that carries the single-use logout token.
@@ -440,13 +454,11 @@ public abstract class AbstractOidcLogoutView extends Div implements BeforeEnterO
     }
     // SB82 (CWE-863): the facts of the federated login end with it; never throws
     VaadinFederatedLogin.clear(session);
-    try {
-      if (subject != null) {
-        JCustosServiceResolver.securityAuditService().publish(
-            new LogoutPerformed(now, subjectId, sessionId, LogoutScope.CurrentSession));
-      }
-    } catch (RuntimeException ignored) {
-      // never block the logout flow
+    if (subject != null) {
+      // SC088 (CWE-778, CWE-390): never block the logout flow because the audit sink failed, but
+      // report the lost event; the event and the sink are built and resolved inside the guard
+      AUDIT.publish(null,
+          () -> new LogoutPerformed(now, subjectId, sessionId, LogoutScope.CurrentSession));
     }
     try {
       onBeforeLogout();

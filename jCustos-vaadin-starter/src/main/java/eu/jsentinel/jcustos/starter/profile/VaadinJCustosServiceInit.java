@@ -14,6 +14,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.dx.vaadin.bootstrap.VaadinProductionModeCheck;
 import eu.jsentinel.jcustos.oidc.api.SessionRegistry;
 import eu.jsentinel.jcustos.session.JCustosVersionEnforcer;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
@@ -104,6 +105,17 @@ public final class VaadinJCustosServiceInit {
   /** The class the OIDC session-registry cleanup is loaded from, when the module is present. */
   static final String OIDC_SESSION_REGISTRY_CLEANUP_CLASS =
       "eu.jsentinel.jcustos.identity.oidc.vaadin.VaadinSessionRegistryCleanup";
+
+  /**
+   * Key of the warning logged when the bootstrap ran in {@code DEVELOPMENT} without a current
+   * {@code VaadinService}, and the service of the service-init event runs in production mode
+   * (SC089, CWE-1188).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String DEVELOPMENT_MODE_IN_PRODUCTION =
+      "starter/development-mode-in-production";
 
   private VaadinJCustosServiceInit() {
     // utility
@@ -309,8 +321,35 @@ public final class VaadinJCustosServiceInit {
       installed.add(Part.OIDC_SESSION_REGISTRY_CLEANUP);
     }
 
+    // SC089 (CWE-1188): the bootstrap ran in DEVELOPMENT without a service and could not tell
+    // Vaadin's production mode; the event's service can
+    recheckProductionMode(event);
+
     HasLogger.staticLogger().info("starter/service-init: installed {}", installed);
     return Collections.unmodifiableSet(installed);
+  }
+
+  /**
+   * SC089: repeats {@link VaadinProductionModeCheck} with the service of {@code event} when the
+   * bootstrap had to skip it - it was installed outside a service init listener, so no service
+   * was current. Logs {@value #DEVELOPMENT_MODE_IN_PRODUCTION} at WARN; changes no part.
+   */
+  private static void recheckProductionMode(ServiceInitEvent event) {
+    if (!VaadinProductionModeCheck.takePendingCheck()) {
+      return;
+    }
+    try {
+      if (VaadinProductionModeCheck.isProductionMode(
+          event.getSource().getDeploymentConfiguration())) {
+        HasLogger.staticLogger().warn("{}: Vaadin runs in production mode, but jCustos was "
+            + "installed in DEVELOPMENT, which downgrades its diagnostics; use "
+            + "VaadinJCustosStarter.productionDefaults() or .strictDefaults(), or call "
+            + ".mode(JCustosBootstrapMode.PRODUCTION)", DEVELOPMENT_MODE_IN_PRODUCTION);
+      }
+    } catch (RuntimeException unreadable) {
+      HasLogger.staticLogger().info("starter/production-mode-check-unavailable: the deployment "
+          + "configuration could not be read ({})", unreadable.getClass().getName());
+    }
   }
 
   /**

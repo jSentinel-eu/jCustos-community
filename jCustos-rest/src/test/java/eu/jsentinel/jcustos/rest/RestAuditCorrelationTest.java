@@ -128,6 +128,86 @@ class RestAuditCorrelationTest {
     assertEquals(List.of(Optional.empty()), seen);
   }
 
+  // ── SC087: a Vaadin scope left on the thread ───────────────────
+
+  @Test
+  @DisplayName("SC087: a scope of a Vaadin request is not taken over - the REST request audits under an id of its own, the Vaadin scope stays")
+  void vaadinScopeIsNotTakenOver() {
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    RestAuditCorrelation.resetForeignScopeWarning();
+    AuditCorrelation.Scope orphaned = AuditCorrelation.openFor(
+        RestClientAddress.view(request("198.51.100.7", Map.of())),
+        AuditCorrelation.ScopeOrigin.VAADIN_REQUEST);
+    String refused = orphaned.correlationId();
+    try {
+      List<Optional<AuditCorrelation.ScopeOrigin>> origins = new ArrayList<>();
+      String log = capturingStdErr(() -> {
+        new RestAuthenticationFilter(request -> Optional.empty())
+            .requireAuthenticated(request("203.0.113.99", Map.of()), new RecordingResponse(),
+                (request, response) -> { });
+        RestAuditCorrelation.run(request("203.0.113.99", Map.of()),
+            () -> origins.add(AuditCorrelation.currentOrigin()));
+      });
+
+      AuditEnvelope denied = audit.single();
+      assertInstanceOf(AccessDenied.class, denied.event());
+      assertNotEquals(refused, denied.correlationId(),
+          "the REST request must not carry the id of the refused Vaadin request");
+      assertTrue(AuditEnvelope.isValidCorrelationId(denied.correlationId()), denied.correlationId());
+      assertEquals(List.of(Optional.of(AuditCorrelation.ScopeOrigin.REST_REQUEST)), origins);
+      assertEquals(Optional.of(refused), AuditCorrelation.current(),
+          "the Vaadin scope is restored, not closed - only the Vaadin adapter can tell it is orphaned");
+      assertEquals(1, log.lines().filter(line -> line.contains(RestAuditCorrelation.FOREIGN_SCOPE_CODE))
+          .count(), "reported once per JVM: " + log);
+      assertTrue(log.lines().filter(line -> line.contains(RestAuditCorrelation.FOREIGN_SCOPE_CODE))
+          .noneMatch(line -> line.contains(refused)), "no id in the line: " + log);
+    } finally {
+      orphaned.close();
+    }
+  }
+
+  @Test
+  @DisplayName("SC087: call opens a nested scope inside a Vaadin scope as well")
+  void callDoesNotTakeOverAVaadinScope() {
+    try (AuditCorrelation.Scope vaadin = AuditCorrelation.openFor(
+        RestClientAddress.view(request(CLIENT, Map.of())),
+        AuditCorrelation.ScopeOrigin.VAADIN_REQUEST)) {
+      String inside = RestAuditCorrelation.call(request(CLIENT, Map.of()),
+          () -> AuditCorrelation.current().orElseThrow());
+      assertNotEquals(vaadin.correlationId(), inside);
+      assertEquals(Optional.of(vaadin.correlationId()), AuditCorrelation.current());
+    }
+  }
+
+  @Test
+  @DisplayName("SC087 control: an application scope and a REST scope are taken over - one id per request")
+  void applicationAndRestScopesAreTakenOver() {
+    try (AuditCorrelation.Scope outer = AuditCorrelation.open("app-outer-1")) {
+      assertEquals(AuditCorrelation.ScopeOrigin.APPLICATION, outer.origin());
+      RestAuditCorrelation.run(request(CLIENT, Map.of()),
+          () -> assertEquals(Optional.of("app-outer-1"), AuditCorrelation.current()));
+    }
+    RestAuditCorrelation.run(request(CLIENT, Map.of()), () -> {
+      String own = AuditCorrelation.current().orElseThrow();
+      assertEquals(Optional.of(AuditCorrelation.ScopeOrigin.REST_REQUEST),
+          AuditCorrelation.currentOrigin());
+      RestAuditCorrelation.run(request(CLIENT, Map.of()),
+          () -> assertEquals(Optional.of(own), AuditCorrelation.current()));
+    });
+  }
+
+  private static String capturingStdErr(Runnable action) {
+    java.io.PrintStream original = System.err;
+    java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+    System.setErr(new java.io.PrintStream(buffer, true, java.nio.charset.StandardCharsets.UTF_8));
+    try {
+      action.run();
+    } finally {
+      System.setErr(original);
+    }
+    return buffer.toString(java.nio.charset.StandardCharsets.UTF_8);
+  }
+
   // ── through the filters ────────────────────────────────────────
 
   @Test

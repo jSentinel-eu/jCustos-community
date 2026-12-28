@@ -160,6 +160,59 @@ class AuthorizationListenerNavigationTest extends BrowserlessTest {
         "@PublicRoute must stay reachable under deny-by-default; got: " + audit.events());
   }
 
+  @Test
+  @DisplayName("SC088: a failing audit sink leaves the decision unchanged and is counted as a lost event")
+  void failingSink_decisionUnchanged_lossCounted() {
+    JCustosServiceResolver.setJCustosAuditService(new eu.jsentinel.jcustos.audit.JCustosAuditService() {
+      @Override public void publish(eu.jsentinel.jcustos.audit.AuditEvent event) {
+        throw new IllegalStateException("audit store unavailable");
+      }
+
+      @Override public java.util.List<eu.jsentinel.jcustos.audit.AuditEvent> query(
+          eu.jsentinel.jcustos.audit.AuditQuery query) {
+        return java.util.List.of();
+      }
+    });
+    long before = AuthorizationListener.auditPublisher().failures();
+
+    GrantedFixture view = navigate(GrantedFixture.class);
+
+    assertTrue(view != null, "the granted navigation completes despite the failing sink");
+    assertEquals(before + 1, AuthorizationListener.auditPublisher().failures(),
+        "the lost AccessGranted is counted, not swallowed");
+  }
+
+  @Test
+  @DisplayName("SC088: a step-up with a failing audit sink still reroutes; the lost AccessDenied and StepUpChallenged are counted")
+  void stepUp_failingSink_rerouteUnchanged_bothLossesCounted() {
+    eu.jsentinel.jcustos.policy.impl.InMemoryPolicyRegistry registry =
+        new eu.jsentinel.jcustos.policy.impl.InMemoryPolicyRegistry();
+    registry.register(eu.jsentinel.jcustos.policy.api.Policy.named("test.sc088-step-up")
+        .stepUpRequiredIf(c -> true,
+            eu.jsentinel.jcustos.policy.api.PolicyDecision.StepUpMethod.MFA, "needs mfa")
+        .build());
+    JCustosServiceResolver.setPolicyRegistry(registry);
+    JCustosServiceResolver.setStepUpRouteName("sc088-step-up");
+    StubAuthorizationService.put("user", java.util.Set.of(), java.util.Set.of());
+    SubjectStores.subjectStore().setCurrentSubject("user", String.class);
+    JCustosServiceResolver.setJCustosAuditService(new UnavailableAuditService());
+    long before = AuthorizationListener.auditPublisher().failures();
+    try {
+      try {
+        navigate(StepUpProtectedFixture.class);
+      } catch (IllegalArgumentException rerouted) {
+        // the harness reports that the navigation landed on the step-up route, not the target
+      }
+
+      assertTrue(getCurrentView() instanceof StepUpFixture,
+          "the step-up reroute is unchanged by the failing sink; current view: " + getCurrentView());
+      assertEquals(before + 2, AuthorizationListener.auditPublisher().failures(),
+          "both the AccessDenied and the StepUpChallenged are counted, not swallowed");
+    } finally {
+      StubAuthorizationService.clear();
+    }
+  }
+
   // ── Fixtures ──────────────────────────────────────────────────
 
   @Retention(RetentionPolicy.RUNTIME)
@@ -198,4 +251,25 @@ class AuthorizationListenerNavigationTest extends BrowserlessTest {
   @Route("public-plain")
   @PublicRoute
   public static class PublicFixture extends Composite<Div> { }
+
+  @Route("test/auth-listener-step-up-protected")
+  @eu.jsentinel.jcustos.authorization.annotations.RequiresPolicy("test.sc088-step-up")
+  public static class StepUpProtectedFixture extends Composite<Div> { }
+
+  /** Route the listener reroutes to on step-up. */
+  @Route("sc088-step-up")
+  public static class StepUpFixture extends Composite<Div> { }
+
+  /** An audit service whose store is unavailable (SC088). */
+  private static final class UnavailableAuditService
+      implements eu.jsentinel.jcustos.audit.JCustosAuditService {
+    @Override public void publish(eu.jsentinel.jcustos.audit.AuditEvent event) {
+      throw new IllegalStateException("audit store unavailable");
+    }
+
+    @Override public java.util.List<eu.jsentinel.jcustos.audit.AuditEvent> query(
+        eu.jsentinel.jcustos.audit.AuditQuery query) {
+      return java.util.List.of();
+    }
+  }
 }

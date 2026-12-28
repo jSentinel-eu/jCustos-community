@@ -17,10 +17,9 @@
 package eu.jsentinel.jcustos.components;
 
 import eu.jsentinel.jcustos.audit.AccessDenied;
-import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
-import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
 import eu.jsentinel.jcustos.session.SessionRecord;
@@ -143,6 +142,15 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
 
   /** Resource name the revoke guard audits under. */
   static final String AUDIT_ROUTE = "session-management";
+
+  /**
+   * Publishes the {@code AccessDenied} of a refused revocation (SC088, since 00.87.00): a failing
+   * audit sink is reported as {@code audit/sink-failure}, never propagated. Static, as the view
+   * is serialisable and the publisher is not.
+   */
+  private static final SafeAuditPublisher AUDIT =
+      new SafeAuditPublisher(SessionManagementView.class);
+
   /** Audit reason when the revoke guard refuses. */
   static final String REASON_REQUIREMENT_NOT_MET = "session-management:requirement-not-met";
 
@@ -576,14 +584,15 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
     String actor = SecuredVisibility.actingSubjectId().orElse(null);
     String targetRef = SessionRef.of(target.sessionId().value());
     logger().warn("session-management: revoke of session {} refused: {}", targetRef, reason);
-    try {
-      JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-      sink.publish(new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE,
-          SecuredVisibility.reasonWithTarget(reason, targetRef)));
-    } catch (RuntimeException auditFailure) {
-      logger().warn("session-management: AccessDenied audit for a refused revoke failed: {}",
-          auditFailure.getClass().getName());
-    }
+    // SC088 (CWE-778, CWE-532): the shared audit guard - a lost event is reported as
+    // audit/sink-failure with the exception class only, never its message
+    AUDIT.publish(null, () -> new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE,
+        SecuredVisibility.reasonWithTarget(reason, targetRef)));
+  }
+
+  /** Test seam (SC088): the publisher of the refused revocation's {@code AccessDenied}. */
+  static SafeAuditPublisher auditPublisher() {
+    return AUDIT;
   }
 
   /** @return whose sessions the view lists and may revoke */

@@ -172,6 +172,26 @@ class LockoutManagementViewTest {
   }
 
   @Test
+  @DisplayName("SC088: a refused unlock with a failing audit sink stays refused; the lost AccessDenied is counted")
+  void refusedUnlock_failingSink_staysRefused_lossCounted() {
+    lock("admin");
+    bindSubject("mallory", Set.of());
+    JCustosServiceResolver.setJCustosAuditService(new UnavailableAuditService());
+    LockoutManagementView view = new LockoutManagementView(policy,
+        SecuredVisibility.Requirement.permission(ADMIN_LOCKOUTS),
+        SessionManagementScope.currentTenantAllowingDefault());
+    long before = LockoutManagementView.auditPublisher().failures();
+
+    assertEquals(Optional.empty(), view.unlockIfAllowed(accountRow(view, "admin")));
+
+    assertEquals("Unlock refused: missing permission.", view.statusText());
+    assertInstanceOf(LoginAttemptDecision.LockedOut.class,
+        policy.peek(new LoginAttemptContext("admin", "192.0.2.10", null, T0)), "nothing was unlocked");
+    assertEquals(before + 1, LockoutManagementView.auditPublisher().failures(),
+        "the lost AccessDenied is counted, not swallowed");
+  }
+
+  @Test
   @DisplayName("an unlock nobody can be held to account for is refused by the policy")
   void unattributedUnlockIsRefused() {
     lock("admin");
@@ -202,5 +222,18 @@ class LockoutManagementViewTest {
     assertEquals("Action", view.grid().getColumns().getLast().getHeaderText());
     assertThrows(NullPointerException.class, () -> new LockoutManagementView(null));
     assertThrows(NullPointerException.class, () -> new LockoutManagementView(policy, null));
+  }
+
+  /** An audit service whose store is unavailable (SC088). */
+  private static final class UnavailableAuditService
+      implements eu.jsentinel.jcustos.audit.JCustosAuditService {
+    @Override public void publish(eu.jsentinel.jcustos.audit.AuditEvent event) {
+      throw new IllegalStateException("audit store unavailable");
+    }
+
+    @Override public java.util.List<eu.jsentinel.jcustos.audit.AuditEvent> query(
+        eu.jsentinel.jcustos.audit.AuditQuery query) {
+      return java.util.List.of();
+    }
   }
 }

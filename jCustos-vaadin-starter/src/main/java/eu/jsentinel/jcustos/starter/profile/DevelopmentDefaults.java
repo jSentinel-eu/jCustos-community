@@ -17,6 +17,12 @@ import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
  * incomplete security configuration are reported as warnings; deny-by-default and the login
  * route are left to the application. Switch to {@link ProductionDefaults} or
  * {@link StrictDefaults} before going to production.
+ *
+ * <p>Since 00.87.00 (SC089, CWE-1188) a forgotten switch is reported: when Vaadin runs in
+ * production mode the bootstrap adds the WARNING {@code bootstrap/development-mode-in-production},
+ * and the health is at most {@code DEGRADED}. When the bootstrap runs before the Vaadin service
+ * exists, {@link VaadinJCustosStarter#serviceInit} repeats the check and logs WARN
+ * {@code starter/development-mode-in-production}. The start is not refused.
  */
 public final class DevelopmentDefaults implements VaadinJCustosStarter {
 

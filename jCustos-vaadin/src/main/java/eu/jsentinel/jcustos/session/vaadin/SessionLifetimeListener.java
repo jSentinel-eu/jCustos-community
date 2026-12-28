@@ -19,7 +19,7 @@ package eu.jsentinel.jcustos.session.vaadin;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.audit.SessionExpired;
-import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.LoginListener;
 import eu.jsentinel.jcustos.authorization.LoginListeners;
 import eu.jsentinel.jcustos.authorization.LoginView;
@@ -234,6 +234,13 @@ public class SessionLifetimeListener
 
   /** JS-SEC-035 (CWE-613): warn once when session-lifetime enforcement is inert. */
   private static final AtomicBoolean NOOP_POLICY_WARNED = new AtomicBoolean(false);
+
+  /**
+   * Publishes {@code SessionExpired} (SC088, since 00.87.00): a failing audit sink is reported as
+   * {@code audit/sink-failure}, never propagated.
+   */
+  private static final SafeAuditPublisher AUDIT =
+      new SafeAuditPublisher(SessionLifetimeListener.class);
 
   /**
    * SB28 (CWE-613): warn once per policy class that inherits the default
@@ -693,12 +700,14 @@ public class SessionLifetimeListener
   }
 
   private static void audit(String subjectId, String reasonLabel) {
-    JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-    try {
-      sink.publish(new SessionExpired(
-          Instant.now(), subjectId == null ? "" : subjectId, null, reasonLabel));
-    } catch (RuntimeException auditFailure) {
-      // never block navigation because the audit sink failed
-    }
+    // SC088 (CWE-778, CWE-390): never block navigation because the audit sink failed, but report
+    // the lost event; the sink is resolved inside the guard as well
+    AUDIT.publish(null, () -> new SessionExpired(
+        Instant.now(), subjectId == null ? "" : subjectId, null, reasonLabel));
+  }
+
+  /** Test seam (SC088): the publisher of {@code SessionExpired}. */
+  static SafeAuditPublisher auditPublisher() {
+    return AUDIT;
   }
 }

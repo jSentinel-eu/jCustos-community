@@ -219,6 +219,27 @@ class SessionManagementViewTest {
   // ── SL216 (CWE-778): a refused revoke names the actor and the target session ──
 
   @Test
+  @DisplayName("SC088: a refused revoke with a failing audit sink stays refused; the lost AccessDenied is counted")
+  void refusedRevoke_failingSink_staysRefused_lossCounted() {
+    bindSubject("mallory", Set.of());
+    JCustosServiceResolver.setJCustosAuditService(new UnavailableAuditService());
+    InMemorySessionStore store = new InMemorySessionStore();
+    SessionRecord alicesSession = recordFor("s-alice", ALICE, SessionStatus.ACTIVE);
+    store.save(alicesSession);
+    List<SessionRecord> revoked = new ArrayList<>();
+    SessionManagementView view = new SessionManagementView(store, revoked::add,
+        SecuredVisibility.Requirement.permission(ADMIN_SESSIONS));
+    long before = SessionManagementView.auditPublisher().failures();
+
+    assertFalse(view.revokeIfAllowed(alicesSession), "the refusal does not depend on the audit sink");
+
+    assertTrue(revoked.isEmpty(), "the callback did not run");
+    assertEquals(List.of(alicesSession), store.findAll(), "the store is unchanged");
+    assertEquals(before + 1, SessionManagementView.auditPublisher().failures(),
+        "the lost AccessDenied is counted, not swallowed");
+  }
+
+  @Test
   @DisplayName("SL216: a refused revoke is audited under the acting subject and with the reference of the target session")
   void refusedRevokeNamesActorAndTarget() {
     bindSubject("mallory", Set.of());
@@ -339,5 +360,18 @@ class SessionManagementViewTest {
     assertTrue(revoked.isEmpty());
     assertTrue(audit.single(AccessDenied.class).reason()
         .startsWith(SessionManagementView.REASON_TENANT_MISMATCH));
+  }
+
+  /** An audit service whose store is unavailable (SC088). */
+  private static final class UnavailableAuditService
+      implements eu.jsentinel.jcustos.audit.JCustosAuditService {
+    @Override public void publish(eu.jsentinel.jcustos.audit.AuditEvent event) {
+      throw new IllegalStateException("audit store unavailable");
+    }
+
+    @Override public java.util.List<eu.jsentinel.jcustos.audit.AuditEvent> query(
+        eu.jsentinel.jcustos.audit.AuditQuery query) {
+      return java.util.List.of();
+    }
   }
 }

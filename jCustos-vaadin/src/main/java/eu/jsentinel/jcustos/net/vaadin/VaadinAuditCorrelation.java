@@ -22,10 +22,14 @@ import com.vaadin.flow.server.VaadinRequest;
 import com.vaadin.flow.server.VaadinRequestInterceptor;
 import com.vaadin.flow.server.VaadinResponse;
 import com.vaadin.flow.server.VaadinServiceInitListener;
+import com.vaadin.flow.server.VaadinServletRequest;
 import com.vaadin.flow.server.VaadinSession;
 import eu.jsentinel.jcustos.audit.AuditCorrelation;
+import eu.jsentinel.jcustos.audit.AuditCorrelation.ScopeOrigin;
 import eu.jsentinel.jcustos.audit.CorrelationIdResolver;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
+import jakarta.servlet.ServletRequest;
 
 import java.io.Serial;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -66,6 +70,28 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * opened is therefore remembered for the thread; a scope still open when the
  * next request starts on the thread is closed first, and the first such case
  * per JVM is reported as {@code audit/correlation-scope-stale}.
+ * <p>
+ * SC087 (CWE-488, CWE-778, since 00.87.00): the RF01 fallback left the scope
+ * open until the next <em>Vaadin</em> request on the thread, so a REST request,
+ * a plain servlet or any other audit on the same pooled thread carried the
+ * refused request's id in between. Two changes close that window:
+ * <ul>
+ *   <li>the scope is opened with {@link ScopeOrigin#VAADIN_REQUEST}, and
+ *       {@code RestAuditCorrelation} never takes over a scope of that origin;</li>
+ *   <li>{@link VaadinAuditCorrelationRequestListener}, a servlet request
+ *       listener the container calls when the request ends - also when
+ *       {@code VaadinService.handleRequest} threw, an {@link Error} of a later
+ *       interceptor included - closes a scope still open at that point. It is
+ *       registered by {@link VaadinAuditCorrelationInitializer} through
+ *       {@code META-INF/services/jakarta.servlet.ServletContainerInitializer}.
+ *       A container without initialiser support (an embedded Jetty with a plain
+ *       {@code ServletContextHandler}) registers it itself:
+ *       {@code context.addEventListener(new VaadinAuditCorrelationRequestListener())};
+ *       until then the first HTTP request of a Vaadin servlet reports
+ *       {@value #LISTENER_MISSING_CODE} once per JVM.</li>
+ * </ul>
+ * The RF01 fallback stays for containers without the listener and for messages
+ * over the push channel, which have no servlet request life cycle.
  *
  * @since 00.84.00
  */
@@ -88,6 +114,21 @@ public final class VaadinAuditCorrelation
 
   /** RF01: one warning per JVM for a scope left open by a request that never ended. */
   private static final AtomicBoolean STALE_SCOPE_WARNED = new AtomicBoolean(false);
+
+  /**
+   * Key of the warning logged, once per JVM, when an HTTP request reaches a Vaadin servlet
+   * without {@link VaadinAuditCorrelationRequestListener} having seen it (SC087): the scope of a
+   * refused request then stays open until the next Vaadin request on the thread.
+   *
+   * @since 00.87.00
+   */
+  public static final String LISTENER_MISSING_CODE = "audit/correlation-listener-missing";
+
+  /** SC087: request attribute set by {@link VaadinAuditCorrelationRequestListener}. */
+  static final String LISTENER_ATTRIBUTE = VaadinAuditCorrelation.class.getName() + ".listener";
+
+  /** SC087: one warning per JVM for a Vaadin servlet without the request listener. */
+  private static final AtomicBoolean LISTENER_MISSING_WARNED = new AtomicBoolean(false);
 
   /** Public for {@code ServiceLoader}. */
   public VaadinAuditCorrelation() {
@@ -114,7 +155,9 @@ public final class VaadinAuditCorrelation
         return;
       }
       closeStaleScope();
-      scope = AuditCorrelation.openFor(VaadinClientAddress.view(request));
+      warnWhenListenerMissing(request, response);
+      scope = AuditCorrelation.openFor(VaadinClientAddress.view(request),
+          ScopeOrigin.VAADIN_REQUEST);
       request.setAttribute(SCOPE_ATTRIBUTE, scope);
       OPENED_ON_THREAD.set(scope);
     } catch (RuntimeException failure) {
@@ -150,6 +193,52 @@ public final class VaadinAuditCorrelation
   }
 
   /**
+   * SC087: called by {@link VaadinAuditCorrelationRequestListener} when the container ends the
+   * servlet request. Closes the scope {@link #requestStart} opened for it when
+   * {@link #requestEnd} did not - because an interceptor after this one threw in
+   * {@code requestStart}. On the thread that opened it the scope is closed and forgotten; on
+   * another thread (an asynchronous request) only the attribute is removed, as a scope can be
+   * closed only by its own thread. A request {@link #requestEnd} already ended is left alone.
+   *
+   * @param request the servlet request that ends; {@code null} is ignored
+   */
+  static void closeAtRequestEnd(ServletRequest request) {
+    if (request == null) {
+      return;
+    }
+    Object attribute = request.getAttribute(SCOPE_ATTRIBUTE);
+    if (!(attribute instanceof AuditCorrelation.Scope open)) {
+      return;
+    }
+    request.removeAttribute(SCOPE_ATTRIBUTE);
+    if (OPENED_ON_THREAD.get() != open) {
+      return;
+    }
+    OPENED_ON_THREAD.remove();
+    open.close();
+  }
+
+  /**
+   * SC087: an HTTP request of a Vaadin servlet the request listener has not seen - the container
+   * did not run {@link VaadinAuditCorrelationInitializer}. Push messages ({@code response}
+   * {@code null}) have no servlet request life cycle and are not judged.
+   */
+  private void warnWhenListenerMissing(VaadinRequest request, VaadinResponse response) {
+    if (response == null || !(request instanceof VaadinServletRequest)
+        || request.getAttribute(LISTENER_ATTRIBUTE) != null) {
+      return;
+    }
+    if (LISTENER_MISSING_WARNED.compareAndSet(false, true)) {
+      logger().warn("{}: the servlet container did not register "
+          + "VaadinAuditCorrelationRequestListener, so the correlation scope of a request whose "
+          + "end Vaadin never signals stays open until the next Vaadin request on the thread. "
+          + "Register it with context.addEventListener(new "
+          + "VaadinAuditCorrelationRequestListener()) (reported once per JVM)",
+          LISTENER_MISSING_CODE);
+    }
+  }
+
+  /**
    * RF01: closes the scope an earlier request on this thread opened and never closed - its
    * {@code requestEnd} did not come. Closing it also ends every scope opened above it and
    * restores what was current before it.
@@ -175,5 +264,10 @@ public final class VaadinAuditCorrelation
   /** Re-arms the once-per-JVM warning; for the tests of this package only. */
   static void resetStaleScopeWarning() {
     STALE_SCOPE_WARNED.set(false);
+  }
+
+  /** Re-arms the once-per-JVM listener warning (SC087); for the tests of this package only. */
+  static void resetListenerMissingWarning() {
+    LISTENER_MISSING_WARNED.set(false);
   }
 }

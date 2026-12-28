@@ -276,6 +276,26 @@ class B3SessionRotationIntegrationTest extends BrowserlessTest {
     assertTrue(B3FixtureLoginView.lastNavigateToAppCalled, "a failing policy does not block the login");
   }
 
+  @Test
+  @DisplayName("SC088: a failing audit sink still rotates the id and completes the login; the lost SessionInvalidated is counted")
+  void failingSink_rotationAndLoginComplete_lossCounted() {
+    JCustosServiceResolver.setJCustosAuditService(new UnavailableAuditService());
+    navigate(B3FixtureLoginView.class);
+    String oldSessionId = VaadinSession.getCurrent().getSession().getId();
+    long before = LoginSessionRotation.auditPublisher().failures();
+
+    test($view(TextField.class).id(LoginView.TF_USERNAME_ID)).setValue("alice");
+    test($view(PasswordField.class).id(LoginView.PF_PASSWORD_ID)).setValue("alice");
+    test($view(Button.class).id(LoginView.BTN_LOGIN_ID)).click();
+
+    assertFalse(oldSessionId.equals(VaadinSession.getCurrent().getSession().getId()),
+        "the rotation does not depend on the audit sink");
+    assertEquals(oldSessionId, B3FixtureLoginView.rotatedFrom);
+    assertTrue(B3FixtureLoginView.lastNavigateToAppCalled, "a failing audit sink does not block the login");
+    assertEquals(before + 1, LoginSessionRotation.auditPublisher().failures(),
+        "the lost SessionInvalidated is counted, not swallowed");
+  }
+
   /** A policy whose login notification fails - the stand-in for a policy whose backend is down. */
   static final class FailingOnLoginPolicy implements SessionPolicy<Object> {
     @Override public SessionDecision onLogin(SessionContext<Object> context) {
@@ -362,4 +382,16 @@ class B3SessionRotationIntegrationTest extends BrowserlessTest {
     }
   }
 
+  /** An audit service whose store is unavailable (SC088). */
+  private static final class UnavailableAuditService
+      implements eu.jsentinel.jcustos.audit.JCustosAuditService {
+    @Override public void publish(eu.jsentinel.jcustos.audit.AuditEvent event) {
+      throw new IllegalStateException("audit store unavailable");
+    }
+
+    @Override public java.util.List<eu.jsentinel.jcustos.audit.AuditEvent> query(
+        eu.jsentinel.jcustos.audit.AuditQuery query) {
+      return java.util.List.of();
+    }
+  }
 }

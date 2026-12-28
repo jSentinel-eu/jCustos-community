@@ -323,6 +323,9 @@ final class VaadinJCustosBootstrapImpl
     // propagation, JWT) — identical across adapters — is hoisted into the base.
     applyCommonConfiguration(AdapterKind.VAADIN, services, warnings);
 
+    // SC089 (CWE-1188): a development profile left in a production build
+    checkProductionModeMismatch(warnings);
+
     // SB91 (CWE-636, CWE-613): the store alone does not enforce anything.
     noteVersionEnforcement(services, warnings);
 
@@ -541,6 +544,49 @@ final class VaadinJCustosBootstrapImpl
             + "behind a proxy that sets its own frame headers, let the proxy replace the "
             + "application's (docs/security/deployment/reverse-proxy.md).")
         .ifPresent(warnings::add);
+  }
+
+  /**
+   * SC089 (CWE-1188, since 00.87.00): jCustos in {@code DEVELOPMENT} while Vaadin runs in
+   * production mode - typically {@code developmentDefaults()} kept in a production build. The
+   * mode downgrades diagnostics; nothing used to name the contradiction.
+   * <ul>
+   *   <li>{@value VaadinProductionModeCheck#CODE_DEVELOPMENT_MODE_IN_PRODUCTION} - WARNING in
+   *   every mode it can occur in (only {@code DEVELOPMENT}); logged at start with the other
+   *   findings, so the health check is {@code DEGRADED}. The start is not refused.</li>
+   *   <li>{@value VaadinProductionModeCheck#CODE_CHECK_UNAVAILABLE} - INFO when no service is
+   *   current and the system property does not report production mode ({@code false} included):
+   *   skipped, not passed; {@code VaadinJCustosStarter.serviceInit(...)} repeats the check.</li>
+   * </ul>
+   * {@code COMMUNITY_DEFAULTS} is left to {@code bootstrap/mode-defaulted} (SL120), so a defaulted
+   * mode is reported once.
+   */
+  private void checkProductionModeMismatch(List<JCustosBootstrapWarning> warnings) {
+    if (state.mode() != JCustosBootstrapMode.DEVELOPMENT) {
+      VaadinProductionModeCheck.pending(false);
+      return;
+    }
+    VaadinProductionModeCheck.VaadinMode vaadinMode = VaadinProductionModeCheck.detect();
+    VaadinProductionModeCheck.pending(vaadinMode == VaadinProductionModeCheck.VaadinMode.UNKNOWN);
+    if (vaadinMode == VaadinProductionModeCheck.VaadinMode.PRODUCTION) {
+      warnings.add(new JCustosBootstrapWarning(
+          Severity.WARNING,
+          VaadinProductionModeCheck.CODE_DEVELOPMENT_MODE_IN_PRODUCTION,
+          "Vaadin runs in production mode, but jCustos runs in DEVELOPMENT: diagnostics are "
+              + "downgraded (allow-by-omission, security-key and error-view findings).",
+          "Use VaadinJCustosStarter.productionDefaults() or .strictDefaults(), or call "
+              + ".mode(JCustosBootstrapMode.PRODUCTION)."));
+    } else if (vaadinMode == VaadinProductionModeCheck.VaadinMode.UNKNOWN) {
+      warnings.add(new JCustosBootstrapWarning(
+          Severity.INFO,
+          VaadinProductionModeCheck.CODE_CHECK_UNAVAILABLE,
+          "jCustos runs in DEVELOPMENT, and no VaadinService is current at install(): whether "
+              + "Vaadin runs in production mode could not be checked.",
+          "Install the bootstrap in a VaadinServiceInitListener, or switch to a production "
+              + "profile before going live; VaadinJCustosStarter.serviceInit(...) repeats the "
+              + "check."));
+    }
+    // development on both sides - nothing to report
   }
 
   /**

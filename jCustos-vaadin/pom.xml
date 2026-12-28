@@ -164,6 +164,7 @@
           </classpathDependencyExcludes>
           <excludedTestClasses>
             <param>eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAndRestAssuranceLookupsTest</param>
+            <param>eu.jsentinel.jcustos.net.vaadin.VaadinRestCorrelationIsolationTest</param>
           </excludedTestClasses>
         </configuration>
       </plugin>
@@ -183,6 +184,7 @@
               <excludes>
                 <exclude>**/*$*</exclude>
                 <exclude>**/VaadinAndRestAssuranceLookupsTest.java</exclude>
+                <exclude>**/VaadinRestCorrelationIsolationTest.java</exclude>
               </excludes>
             </configuration>
           </execution>
@@ -194,6 +196,8 @@
             <configuration>
               <includes>
                 <include>**/VaadinAndRestAssuranceLookupsTest.java</include>
+                <!-- SC087: Vaadin and REST correlation scopes on one worker thread -->
+                <include>**/VaadinRestCorrelationIsolationTest.java</include>
               </includes>
             </configuration>
           </execution>

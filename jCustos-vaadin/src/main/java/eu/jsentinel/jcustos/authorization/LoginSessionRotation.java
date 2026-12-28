@@ -18,7 +18,7 @@ package eu.jsentinel.jcustos.authorization;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
-import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
@@ -199,6 +199,12 @@ public final class LoginSessionRotation {
    * silently inert.
    */
   private static final AtomicBoolean DRIFT_INERT_WARNED = new AtomicBoolean(false);
+
+  /**
+   * Publishes the {@code SessionInvalidated} of a retired pre-login session id (SC088, since
+   * 00.87.00): a failing audit sink is reported as {@code audit/sink-failure}, never propagated.
+   */
+  private static final SafeAuditPublisher AUDIT = new SafeAuditPublisher(LoginSessionRotation.class);
 
   /**
    * SB91: the beginning of the WARN line logged when a snapshot is captured on a service
@@ -783,17 +789,19 @@ public final class LoginSessionRotation {
   }
 
   private static void auditRotation(String oldSessionId, String reason) {
-    try {
-      JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-      // JS-SEC-117: the retired id is still a credential until the container forgets it.
-      sink.publish(new SessionInvalidated(
-          Instant.now(),
-          auditIdOf(CurrentSubject.current().orElse(null)),
-          SessionRef.ofNullable(oldSessionId),
-          reason == null ? DEFAULT_REASON : reason));
-    } catch (RuntimeException auditFailure) {
-      // never block login because the audit sink failed
-    }
+    // JS-SEC-117: the retired id is still a credential until the container forgets it.
+    // SC088 (CWE-778, CWE-390): never block login because the audit sink failed, but report the
+    // lost event; the subject id, the event and the sink are resolved inside the guard
+    AUDIT.publish(null, () -> new SessionInvalidated(
+        Instant.now(),
+        auditIdOf(CurrentSubject.current().orElse(null)),
+        SessionRef.ofNullable(oldSessionId),
+        reason == null ? DEFAULT_REASON : reason));
+  }
+
+  /** Test seam (SC088): the publisher of the rotation's {@code SessionInvalidated}. */
+  static SafeAuditPublisher auditPublisher() {
+    return AUDIT;
   }
 
   // Package-private for direct testing of the id-derivation (R14): the

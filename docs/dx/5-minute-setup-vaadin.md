@@ -1271,7 +1271,9 @@ profiles also set `.denyByDefault(true)` and, when exactly one
 `LoginView` route is registered (or the registered `LoginListener` names
 one), `.loginRoute(...)` - an unannotated route is then denied, so mark
 the public ones `@PublicRoute`. Apply the profile first; later builder
-calls override it. `developmentDefaults()` sets the mode only. STRICT now breaks on the
+calls override it. `developmentDefaults()` sets the mode only; since 00.87.00 a Vaadin production
+build that keeps it is reported as `bootstrap/development-mode-in-production` (or
+`starter/development-mode-in-production` at service start, SC089). STRICT now breaks on the
 three V00.72-to-V00.73 promoted codes
 (`secure-route/unknown-policy`,
 `session-management-view-without-session-store`,

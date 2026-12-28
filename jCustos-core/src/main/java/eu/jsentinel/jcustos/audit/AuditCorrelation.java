@@ -54,6 +54,17 @@ import java.util.function.Supplier;
  * publishing audit events it held back from other requests, say - runs in
  * {@link #withoutCorrelation(Supplier)}, so that those events do not carry the
  * id of a request they have nothing to do with (since 00.84.20).
+ * <p>
+ * SC087 (CWE-488, CWE-778, since 00.87.00): every scope carries its
+ * {@link ScopeOrigin} - opened by the application ({@link ScopeOrigin#APPLICATION},
+ * the origin of {@link #open(String)} and {@link #openFor(ClientRequestView)}),
+ * by the REST adapter ({@link ScopeOrigin#REST_REQUEST}) or by the Vaadin
+ * adapter ({@link ScopeOrigin#VAADIN_REQUEST}). {@link #currentOrigin()} lets
+ * an adapter tell a scope of its own request from one another adapter left
+ * open on a pooled thread: {@code RestAuditCorrelation} takes over an
+ * application or REST scope, but opens a nested scope of its own inside a
+ * Vaadin scope, so that a REST request never carries the id of a Vaadin request
+ * whose end the container never signalled.
  *
  * @since 00.84.00
  */
@@ -77,6 +88,30 @@ public final class AuditCorrelation {
   }
 
   /**
+   * Who opened a correlation scope (SC087, CWE-488): an adapter takes over a scope that is
+   * already open on its thread only when it belongs to its own request or to the application.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public enum ScopeOrigin {
+    /**
+     * Opened by the application - {@link AuditCorrelation#open(String)},
+     * {@link AuditCorrelation#openFor(ClientRequestView)} - typically around its whole request
+     * handling, so every adapter of the request uses it.
+     */
+    APPLICATION,
+    /** Opened by {@code RestAuditCorrelation} for one REST request. */
+    REST_REQUEST,
+    /**
+     * Opened by {@code VaadinAuditCorrelation} for one Vaadin request. A scope of this origin
+     * may be left open on a pooled thread when an interceptor after it fails in
+     * {@code requestStart}; other adapters never take it over.
+     */
+    VAADIN_REQUEST
+  }
+
+  /**
    * The correlation id of the innermost open scope of this thread.
    *
    * @return the id, or empty outside a request
@@ -84,6 +119,19 @@ public final class AuditCorrelation {
   public static Optional<String> current() {
     Scope scope = CURRENT.get();
     return scope == null ? Optional.empty() : Optional.ofNullable(scope.correlationId);
+  }
+
+  /**
+   * The origin of the innermost open scope of this thread (SC087).
+   *
+   * @return the origin; empty outside a scope and inside
+   *     {@link #withoutCorrelation(Supplier)}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static Optional<ScopeOrigin> currentOrigin() {
+    Scope scope = CURRENT.get();
+    return scope == null ? Optional.empty() : Optional.ofNullable(scope.origin);
   }
 
   /**
@@ -108,7 +156,7 @@ public final class AuditCorrelation {
     Objects.requireNonNull(action, "action");
     // a scope without an id on the stack, so that nesting, closing and resetCurrentThread()
     // treat it like any other scope
-    Scope detached = new Scope(null, CURRENT.get(), Thread.currentThread());
+    Scope detached = new Scope(null, null, CURRENT.get(), Thread.currentThread());
     CURRENT.set(detached);
     try {
       return action.get();
@@ -128,12 +176,16 @@ public final class AuditCorrelation {
    * @throws IllegalArgumentException when it is malformed
    */
   public static Scope open(String correlationId) {
+    return open(correlationId, ScopeOrigin.APPLICATION);
+  }
+
+  private static Scope open(String correlationId, ScopeOrigin origin) {
     Objects.requireNonNull(correlationId, "correlationId");
     if (!AuditEnvelope.isValidCorrelationId(correlationId)) {
       throw new IllegalArgumentException("correlationId must be 1 to "
           + AuditEnvelope.MAX_CORRELATION_ID_LENGTH + " characters from [A-Za-z0-9._:-]");
     }
-    Scope scope = new Scope(correlationId, CURRENT.get(), Thread.currentThread());
+    Scope scope = new Scope(correlationId, origin, CURRENT.get(), Thread.currentThread());
     CURRENT.set(scope);
     return scope;
   }
@@ -151,8 +203,24 @@ public final class AuditCorrelation {
    * @return the scope; close it on this thread
    */
   public static Scope openFor(ClientRequestView request) {
+    return openFor(request, ScopeOrigin.APPLICATION);
+  }
+
+  /**
+   * As {@link #openFor(ClientRequestView)}, for a scope of the given origin (SC087): the web
+   * adapters open theirs with {@link ScopeOrigin#REST_REQUEST} and
+   * {@link ScopeOrigin#VAADIN_REQUEST}.
+   *
+   * @param request the request the scope stands for; non-null
+   * @param origin  who opens the scope; non-null
+   * @return the scope; close it on this thread
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static Scope openFor(ClientRequestView request, ScopeOrigin origin) {
     Objects.requireNonNull(request, "request");
-    return open(resolve(request));
+    Objects.requireNonNull(origin, "origin");
+    return open(resolve(request), origin);
   }
 
   /**
@@ -229,12 +297,15 @@ public final class AuditCorrelation {
 
     /** {@code null} only for the scopes of {@link #withoutCorrelation(Supplier)}, never handed out. */
     private final String correlationId;
+    /** {@code null} only for the scopes of {@link #withoutCorrelation(Supplier)}. */
+    private final ScopeOrigin origin;
     private final Scope previous;
     private final Thread owner;
     private boolean closed;
 
-    private Scope(String correlationId, Scope previous, Thread owner) {
+    private Scope(String correlationId, ScopeOrigin origin, Scope previous, Thread owner) {
       this.correlationId = correlationId;
+      this.origin = origin;
       this.previous = previous;
       this.owner = owner;
     }
@@ -246,6 +317,18 @@ public final class AuditCorrelation {
      */
     public String correlationId() {
       return correlationId;
+    }
+
+    /**
+     * Who opened this scope (SC087).
+     *
+     * @return the origin; {@link ScopeOrigin#APPLICATION} for {@link AuditCorrelation#open(String)}
+     *     and {@link AuditCorrelation#openFor(ClientRequestView)}
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public ScopeOrigin origin() {
+      return origin;
     }
 
     /**

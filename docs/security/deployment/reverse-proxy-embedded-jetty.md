@@ -159,6 +159,20 @@ Since 00.87.00 the signed event-bus envelopes of events published during the req
 id as `correlationId` (F24); an event published outside a request, or whose request id is longer
 than the bus's field bound, keeps a random one.
 
+Since 00.87.00 (SC087) the scope of a Vaadin request is closed when the servlet request ends, also
+when an interceptor refused the request before Vaadin's `requestEnd`.
+`VaadinAuditCorrelationRequestListener` does this; `jCustos-vaadin` registers it through a
+`ServletContainerInitializer`. An embedded `ServletContextHandler` that does not scan for
+initialisers needs it registered by hand, otherwise `audit/correlation-listener-missing` is logged
+once:
+
+```java
+context.addEventListener(new VaadinAuditCorrelationRequestListener());
+```
+
+A REST request served inside a Vaadin request's scope audits under an id of its own and logs
+`audit/correlation-scope-foreign` once.
+
 ## 6. Address limit of the login throttle (R3)
 
 `LoginAttemptLimits.withAddressLimit(...)` adds a counter per client address to the login policy,

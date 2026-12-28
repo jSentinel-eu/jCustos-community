@@ -24,6 +24,7 @@ import com.vaadin.flow.server.VaadinRequest;
 import com.vaadin.flow.server.VaadinRequestInterceptor;
 import com.vaadin.flow.server.VaadinResponse;
 import com.vaadin.flow.server.VaadinService;
+import com.vaadin.flow.server.VaadinServlet;
 import com.vaadin.flow.server.VaadinServletRequest;
 import com.vaadin.flow.server.VaadinSession;
 import eu.jsentinel.jcustos.audit.AuditCorrelation;
@@ -40,6 +41,7 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.net.ClientAddressResolver;
 import eu.jsentinel.jcustos.session.vaadin.SessionLifetimeListener;
 import jakarta.servlet.ServletRequest;
+import jakarta.servlet.ServletRequestEvent;
 import jakarta.servlet.http.HttpServletRequestWrapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -214,8 +216,11 @@ class VaadinAuditCorrelationTest extends BrowserlessTest {
         assertThrows(IllegalStateException.class, () -> service.requestStart(request, response));
       }
     });
+    // the RF01 fallback: without VaadinAuditCorrelationRequestListener (SC087) - no servlet
+    // request life cycle here - the refused request's scope stays open until the next request
     String refused = AuditCorrelation.current().orElseThrow(
-        () -> new AssertionError("precondition: the last refused request's scope is open"));
+        () -> new AssertionError("precondition: without the request listener the last refused "
+            + "request's scope is open"));
     assertEquals(1, chainDepth(), "the scopes of the refused requests do not pile up");
 
     // the next request on the same pooled thread, handled normally
@@ -266,6 +271,130 @@ class VaadinAuditCorrelationTest extends BrowserlessTest {
 
     assertEquals(0, count(STALE_SCOPE_WARNING, log), log);
     assertEquals(Optional.empty(), AuditCorrelation.current());
+  }
+
+  // ── SC087: the request listener closes the scope at the end of the servlet request ──
+
+  @Test
+  @DisplayName("SC087: a request refused by a later interceptor - the request listener closes its scope when the container ends the request")
+  void requestListenerClosesTheScopeOfARefusedRequest() {
+    MockRequest mock = currentMockRequest();
+    VaadinService service = VaadinService.getCurrent();
+    VaadinRequest request = VaadinRequest.getCurrent();
+    VaadinResponse response = VaadinResponse.getCurrent();
+    VaadinAuditCorrelationRequestListener listener = new VaadinAuditCorrelationRequestListener();
+    ServletRequestEvent event = new ServletRequestEvent(
+        VaadinServlet.getCurrent().getServletContext(), (ServletRequest) request);
+    VaadinAuditCorrelation.resetStaleScopeWarning();
+    request.removeAttribute(VaadinAuditCorrelation.SCOPE_ATTRIBUTE);
+    mock.getHeaders().put(RefusingInterceptorServiceInitListener.REFUSE_HEADER, List.of("1"));
+
+    listener.requestInitialized(event);
+    assertThrows(IllegalStateException.class, () -> service.requestStart(request, response));
+    assertTrue(AuditCorrelation.current().isPresent(), "precondition: requestEnd never came");
+    listener.requestDestroyed(event);
+
+    assertEquals(Optional.empty(), AuditCorrelation.current(),
+        "the container's end of the request closes the scope - no later work on the thread "
+            + "carries the refused request's id");
+    assertNull(request.getAttribute(VaadinAuditCorrelation.SCOPE_ATTRIBUTE));
+
+    mock.getHeaders().remove(RefusingInterceptorServiceInitListener.REFUSE_HEADER);
+    String log = capturingStdErr(() -> {
+      service.requestStart(request, response);
+      registered().requestEnd(request, response, VaadinSession.getCurrent());
+    });
+    assertEquals(0, count(STALE_SCOPE_WARNING, log), "nothing stale left behind: " + log);
+    assertEquals(Optional.empty(), AuditCorrelation.current());
+  }
+
+  @Test
+  @DisplayName("SC087 control: a request that ended normally is not closed a second time by the listener")
+  void requestListenerLeavesAnEndedRequestAlone() {
+    currentMockRequest();
+    VaadinRequest request = VaadinRequest.getCurrent();
+    VaadinResponse response = VaadinResponse.getCurrent();
+    VaadinAuditCorrelationRequestListener listener = new VaadinAuditCorrelationRequestListener();
+    ServletRequestEvent event = new ServletRequestEvent(
+        VaadinServlet.getCurrent().getServletContext(), (ServletRequest) request);
+    request.removeAttribute(VaadinAuditCorrelation.SCOPE_ATTRIBUTE);
+
+    try (AuditCorrelation.Scope outer = AuditCorrelation.open("app-outer-sc087")) {
+      listener.requestInitialized(event);
+      registered().requestStart(request, response);
+      registered().requestEnd(request, response, VaadinSession.getCurrent());
+      listener.requestDestroyed(event);
+      assertEquals(Optional.of("app-outer-sc087"), AuditCorrelation.current(),
+          "the listener closes nothing that is not the request's own scope");
+      assertTrue(outer.isOpen());
+    }
+  }
+
+  @Test
+  @DisplayName("SC087: the scope of a Vaadin request carries the origin VAADIN_REQUEST")
+  void vaadinScopeCarriesItsOrigin() {
+    currentMockRequest();
+    VaadinRequest request = VaadinRequest.getCurrent();
+    VaadinResponse response = VaadinResponse.getCurrent();
+    request.removeAttribute(VaadinAuditCorrelation.SCOPE_ATTRIBUTE);
+    VaadinAuditCorrelation interceptor = registered();
+    interceptor.requestStart(request, response);
+    try {
+      assertEquals(Optional.of(AuditCorrelation.ScopeOrigin.VAADIN_REQUEST),
+          AuditCorrelation.currentOrigin());
+    } finally {
+      interceptor.requestEnd(request, response, VaadinSession.getCurrent());
+    }
+  }
+
+  @Test
+  @DisplayName("SC087: an HTTP request the listener has not seen is reported once as audit/correlation-listener-missing; a seen one is not")
+  void missingListenerIsReported() {
+    currentMockRequest();
+    VaadinRequest request = VaadinRequest.getCurrent();
+    VaadinResponse response = VaadinResponse.getCurrent();
+    VaadinAuditCorrelation interceptor = registered();
+    VaadinAuditCorrelation.resetListenerMissingWarning();
+    request.removeAttribute(VaadinAuditCorrelation.SCOPE_ATTRIBUTE);
+    request.setAttribute(VaadinAuditCorrelation.LISTENER_ATTRIBUTE, Boolean.TRUE);
+    String seen = capturingStdErr(() -> {
+      interceptor.requestStart(request, response);
+      interceptor.requestEnd(request, response, VaadinSession.getCurrent());
+    });
+    assertTrue(!seen.contains(VaadinAuditCorrelation.LISTENER_MISSING_CODE), seen);
+
+    request.removeAttribute(VaadinAuditCorrelation.LISTENER_ATTRIBUTE);
+    String missing = capturingStdErr(() -> {
+      for (int i = 0; i < 2; i++) {
+        interceptor.requestStart(request, response);
+        interceptor.requestEnd(request, response, VaadinSession.getCurrent());
+      }
+    });
+    assertEquals(1, count(Pattern.compile(VaadinAuditCorrelation.LISTENER_MISSING_CODE), missing),
+        missing);
+  }
+
+  @Test
+  @DisplayName("SC087: the container initialiser is registered and adds the request listener")
+  void initializerIsRegisteredAndAddsTheListener() throws Exception {
+    String services = new String(java.util.Objects.requireNonNull(
+        VaadinAuditCorrelationTest.class.getResourceAsStream(
+            "/META-INF/services/jakarta.servlet.ServletContainerInitializer")).readAllBytes(),
+        StandardCharsets.UTF_8);
+    assertTrue(services.lines().anyMatch(VaadinAuditCorrelationInitializer.class.getName()::equals),
+        services);
+    List<Object> added = new ArrayList<>();
+    jakarta.servlet.ServletContext context = (jakarta.servlet.ServletContext)
+        java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+            new Class<?>[] {jakarta.servlet.ServletContext.class},
+            (proxy, method, args) -> {
+              if ("addListener".equals(method.getName())) {
+                added.add(args[0]);
+              }
+              return null;
+            });
+    new VaadinAuditCorrelationInitializer().onStartup(java.util.Set.of(), context);
+    assertEquals(List.of(VaadinAuditCorrelationRequestListener.class), added);
   }
 
   // ── helpers ────────────────────────────────────────────────────

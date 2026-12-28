@@ -29,11 +29,10 @@ import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.i18n.LocaleChangeEvent;
 import com.vaadin.flow.i18n.LocaleChangeObserver;
 import eu.jsentinel.jcustos.audit.AccessDenied;
-import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
-import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.LockoutInfo;
@@ -132,6 +131,15 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
 
   /** Resource name the unlock guard audits under. */
   static final String AUDIT_ROUTE = "lockout-management";
+
+  /**
+   * Publishes the {@code AccessDenied} of a refused unlock (SC088, since 00.87.00): a failing
+   * audit sink is reported as {@code audit/sink-failure}, never propagated. Static, as the view
+   * is serialisable and the publisher is not.
+   */
+  private static final SafeAuditPublisher AUDIT =
+      new SafeAuditPublisher(LockoutManagementView.class);
+
   /** Audit reason when the unlock guard refuses. */
   static final String REASON_REQUIREMENT_NOT_MET = "lockout-management:requirement-not-met";
   /**
@@ -488,15 +496,16 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
    */
   private void auditRefusedUnlock(String reason, LockoutInfo target) {
     String actor = SecuredVisibility.actingSubjectId().orElse(null);
-    try {
-      JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-      sink.publish(new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE,
-          SecuredVisibility.reasonWithTarget(reason, targetOf(target))));
-    } catch (RuntimeException auditFailure) {
-      // SL210 (XR09-3, CWE-532): the class only - the message of the sink may name the account
-      logger().warn("lockout-management: AccessDenied audit for a refused unlock failed: {}",
-          auditFailure.getClass().getName());
-    }
+    // SC088 (CWE-778, CWE-532): the shared audit guard - a lost event is reported as
+    // audit/sink-failure with the exception class only, never its message, which may name the
+    // account (SL210)
+    AUDIT.publish(null, () -> new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE,
+        SecuredVisibility.reasonWithTarget(reason, targetOf(target))));
+  }
+
+  /** Test seam (SC088): the publisher of the refused unlock's {@code AccessDenied}. */
+  static SafeAuditPublisher auditPublisher() {
+    return AUDIT;
   }
 
   /**

@@ -183,7 +183,7 @@ public interface BootstrapExtension {
 // Layer 1: entry-point listener — never re-rendered by later layers
 JCustosRuntime runtime = BootstrapBuilder.apply(
     VaadinSecurity.bootstrap()
-        .use(VaadinJCustosStarter.developmentDefaults())
+        .use(VaadinJCustosStarter.developmentDefaults()) // productionDefaults() when deployed (SC089)
         .authentication(authn)
         .authorization(authz)
         .loginRoute("login")

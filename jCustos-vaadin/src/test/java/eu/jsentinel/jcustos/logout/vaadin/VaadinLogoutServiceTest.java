@@ -391,6 +391,28 @@ class VaadinLogoutServiceTest {
   }
 
   @Test
+  @DisplayName("SC088: a failing audit sink never undoes the revocation; the lost LogoutPerformed is counted")
+  void allSessions_failingSink_revocationStands_lossCounted() {
+    JCustosServiceResolver.setJCustosAuditService(new UnavailableAuditService());
+    // the session store alone: the record is revoked and audited here, not by the core service
+    InMemorySessionStore sessions = new InMemorySessionStore();
+    VaadinSessionRevocation.useSessionStore(sessions);
+    Instant now = Instant.now();
+    sessions.save(new SessionRecord(SessionId.of("s-1"), alice, TenantId.DEFAULT, now, now,
+        JCustosVersion.INITIAL, SessionStatus.ACTIVE));
+    VaadinLogoutService<String> service =
+        new VaadinLogoutService<>(new RecordingSubjectStore(), String.class, new RecordingGateway());
+    long before = VaadinLogoutService.auditPublisher().failures();
+
+    assertDoesNotThrow(() -> service.logout(alice, LogoutScope.AllSessionsOfSubject));
+
+    assertEquals(SessionStatus.REVOKED, sessions.findById(SessionId.of("s-1")).orElseThrow().status(),
+        "the revocation stands although its audit event is lost");
+    assertEquals(before + 1, VaadinLogoutService.auditPublisher().failures(),
+        "the lost LogoutPerformed is counted, not swallowed");
+  }
+
+  @Test
   @DisplayName("SB26: a store without a record of the subject ends nothing - no exception, nothing audited, no redirect")
   void allSessions_storeWithoutRecord_endsNothingAndAuditsNothing() {
     RecordingAuditSink audit = new RecordingAuditSink();
@@ -569,6 +591,19 @@ class VaadinLogoutServiceTest {
     public void onLogout(eu.jsentinel.jcustos.session.SessionContext<U> context) {
       onLogoutCalls++;
       lastContext = context;
+    }
+  }
+
+  /** An audit service whose store is unavailable (SC088). */
+  private static final class UnavailableAuditService
+      implements eu.jsentinel.jcustos.audit.JCustosAuditService {
+    @Override public void publish(eu.jsentinel.jcustos.audit.AuditEvent event) {
+      throw new IllegalStateException("audit store unavailable");
+    }
+
+    @Override public java.util.List<eu.jsentinel.jcustos.audit.AuditEvent> query(
+        eu.jsentinel.jcustos.audit.AuditQuery query) {
+      return java.util.List.of();
     }
   }
 }

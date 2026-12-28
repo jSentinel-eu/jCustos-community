@@ -192,4 +192,40 @@ class AuditCorrelationTest {
     assertEquals(Optional.empty(), AuditCorrelation.current(), "the reset is not undone on return");
     assertFalse(request.isOpen());
   }
+
+  @Test
+  @DisplayName("SC087: every scope carries its origin; open and openFor without one are APPLICATION")
+  void scopesCarryTheirOrigin() {
+    ClientRequestView request = ClientRequestView.of("203.0.113.5", name -> List.of());
+    assertEquals(Optional.empty(), AuditCorrelation.currentOrigin(), "no scope, no origin");
+    try (AuditCorrelation.Scope app = AuditCorrelation.open("app-1");
+         AuditCorrelation.Scope resolved = AuditCorrelation.openFor(request)) {
+      assertEquals(AuditCorrelation.ScopeOrigin.APPLICATION, app.origin());
+      assertEquals(AuditCorrelation.ScopeOrigin.APPLICATION, resolved.origin());
+      try (AuditCorrelation.Scope vaadin =
+               AuditCorrelation.openFor(request, AuditCorrelation.ScopeOrigin.VAADIN_REQUEST)) {
+        assertEquals(AuditCorrelation.ScopeOrigin.VAADIN_REQUEST, vaadin.origin());
+        assertEquals(Optional.of(AuditCorrelation.ScopeOrigin.VAADIN_REQUEST),
+            AuditCorrelation.currentOrigin());
+        AuditCorrelation.withoutCorrelation(() -> {
+          assertEquals(Optional.empty(), AuditCorrelation.currentOrigin(),
+              "no origin while no id is current");
+          return null;
+        });
+      }
+      assertEquals(Optional.of(AuditCorrelation.ScopeOrigin.APPLICATION),
+          AuditCorrelation.currentOrigin(), "closing restores the origin with the id");
+    }
+    assertEquals(Optional.empty(), AuditCorrelation.currentOrigin());
+  }
+
+  @Test
+  @DisplayName("SC087: openFor with an origin rejects null arguments")
+  void openForWithOriginRejectsNulls() {
+    ClientRequestView request = ClientRequestView.of("203.0.113.5", name -> List.of());
+    assertThrows(NullPointerException.class,
+        () -> AuditCorrelation.openFor(request, null));
+    assertThrows(NullPointerException.class,
+        () -> AuditCorrelation.openFor(null, AuditCorrelation.ScopeOrigin.REST_REQUEST));
+  }
 }

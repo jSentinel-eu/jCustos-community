@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
@@ -153,6 +154,12 @@ import java.util.function.Supplier;
  * @param <U> subject type
  */
 public final class VaadinLogoutService<U> implements LogoutService {
+
+  /**
+   * Publishes the {@code LogoutPerformed} of a session this service ended itself (SC088, since
+   * 00.87.00): a failing audit sink is reported as {@code audit/sink-failure}, never propagated.
+   */
+  private static final SafeAuditPublisher AUDIT = new SafeAuditPublisher(VaadinLogoutService.class);
 
   /**
    * Key of the warning logged when a logout of all sessions of a subject ended, revoked and
@@ -658,14 +665,16 @@ public final class VaadinLogoutService<U> implements LogoutService {
   }
 
   private static void auditLogout(SubjectId subjectId, String sessionId) {
-    try {
-      JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-      // JS-SEC-117 (CWE-532): the reference, never the session id
-      sink.publish(new LogoutPerformed(Instant.now(Clock.systemUTC()), subjectId.value(),
-          SessionRef.ofNullable(sessionId), LogoutScope.AllSessionsOfSubject));
-    } catch (RuntimeException auditFailure) {
-      // never undo a revocation because the audit sink failed
-    }
+    // JS-SEC-117 (CWE-532): the reference, never the session id.
+    // SC088 (CWE-778, CWE-390): never undo a revocation because the audit sink failed, but report
+    // the lost event; the event and the sink are built and resolved inside the guard
+    AUDIT.publish(null, () -> new LogoutPerformed(Instant.now(Clock.systemUTC()),
+        subjectId.value(), SessionRef.ofNullable(sessionId), LogoutScope.AllSessionsOfSubject));
+  }
+
+  /** Test seam (SC088): the publisher of the {@code LogoutPerformed} of a session ended here. */
+  static SafeAuditPublisher auditPublisher() {
+    return AUDIT;
   }
 
   @Override

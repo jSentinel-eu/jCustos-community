@@ -26,7 +26,9 @@ import java.util.Set;
  *
  * <ul>
  *   <li>{@link DevelopmentDefaults} — mode {@code DEVELOPMENT}; incomplete configuration is
- *       reported as warnings. Nothing else is set.</li>
+ *       reported as warnings. Nothing else is set. In a Vaadin production build the profile
+ *       itself is reported as {@code bootstrap/development-mode-in-production} (SC089, since
+ *       00.87.00).</li>
  *   <li>{@link ProductionDefaults} — mode {@code PRODUCTION}, {@code denyByDefault(true)} and,
  *       when it is unambiguous, the route of the registered {@code LoginView} as login route;
  *       configuration errors are reported on the runtime.</li>
