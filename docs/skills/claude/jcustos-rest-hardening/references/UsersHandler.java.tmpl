@@ -70,6 +70,12 @@ import java.util.Optional;
  * way still ends the account's open tokens: the administrator meant to
  * remove the account, so it does not keep its access until the retry.
  *
+ * <p>Every change names the acting administrator in the audit trail (SL113,
+ * CWE-778): the handler passes the {@code subjectId()} of the
+ * {@link JCustosSubject} it was called with - the subject the authorisation
+ * filter checked - on to the directory, which audits it as {@code createdBy},
+ * {@code deletedBy}, {@code assignedBy} and {@code revokedBy}.
+ *
  * <p>{@code create} answers {@code 400} for a user name or a name longer
  * than {@link Json#MAX_FIELD_LENGTH} characters and for a user name with a
  * control character (NB05, since 00.85.00).
@@ -121,7 +127,8 @@ public final class UsersHandler {
       return;
     }
     Result<{{SUBJECT_TYPE}}, UserDirectoryError> created = UserDirectoryProvider.directory()
-        .createUser(username, password, name, EnumSet.of(AuthorizationRole.USER, role));
+        .createUser(username, password, name, EnumSet.of(AuthorizationRole.USER, role),
+            subject.subjectId());
     if (refused(exchange, created, KEEP_AN_ADMINISTRATOR)) {
       return;
     }
@@ -168,7 +175,8 @@ public final class UsersHandler {
     }
     Result<{{SUBJECT_TYPE}}, UserDirectoryError> deleted;
     try {
-      deleted = UserDirectoryProvider.directory().deleteUser(existing.get().id());
+      deleted = UserDirectoryProvider.directory()
+          .deleteUser(existing.get().id(), subject.subjectId());
     } catch (RuntimeException | Error failure) {
       // SB77: the account stays when its deletion cannot be stored, but the
       // administrator meant to remove it - its tokens end all the same
@@ -193,7 +201,7 @@ public final class UsersHandler {
       return;
     }
     Result<{{SUBJECT_TYPE}}, UserDirectoryError> assigned = UserDirectoryProvider.directory()
-        .assignRole(existing.get().id(), role.get());
+        .assignRole(existing.get().id(), role.get(), subject.subjectId());
     if (refused(exchange, assigned, KEEP_AN_ADMINISTRATOR)) {
       return;
     }
@@ -215,7 +223,7 @@ public final class UsersHandler {
       return;
     }
     Result<{{SUBJECT_TYPE}}, UserDirectoryError> revoked = UserDirectoryProvider.directory()
-        .revokeRole(existing.get().id(), role.get());
+        .revokeRole(existing.get().id(), role.get(), subject.subjectId());
     if (refused(exchange, revoked, "the last administrator cannot lose the ADMIN role")) {
       return;
     }

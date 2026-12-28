@@ -274,7 +274,8 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   public Result<{{SUBJECT_TYPE}}, UserDirectoryError> createUser(String username,
                                                      String plaintextPassword,
                                                      String name,
-                                                     Set<AuthorizationRole> roles) {
+                                                     Set<AuthorizationRole> roles,
+                                                     String actorId) {
     Objects.requireNonNull(username);
     Objects.requireNonNull(plaintextPassword);
     Objects.requireNonNull(name, "name");
@@ -293,7 +294,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
       stored = store(username, hash, new {{SUBJECT_TYPE}}(highestIssuedId + 1, name, roleSet));
       at = Instant.now(Clock.systemUTC());
     }
-    return auditCreated(stored, username, at);
+    return auditCreated(stored, username, at, actorId);
   }
 
   /**
@@ -324,7 +325,8 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
       stored = store(username, hash, user);
       at = Instant.now(Clock.systemUTC());
     }
-    return auditCreated(stored, username, at);
+    // SL113: the start accounts are the system's - the only accounts audited without an actor
+    return auditCreated(stored, username, at, null);
   }
 
   @Override
@@ -380,7 +382,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   }
 
   @Override
-  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> deleteUser(Long id) {
+  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> deleteUser(Long id, String actorId) {
     {{SUBJECT_TYPE}} current = id == null ? null : byId.get(id);
     if (current == null) {
       return Result.failure(UserDirectoryError.UNKNOWN_USER);
@@ -394,12 +396,13 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     credentialVersions.remove(id);
     // RF07: a password change that read this account is not applied to a successor
     generations.remove(id);
-    username.ifPresent(name -> audit(new UserDeleted(Instant.now(Clock.systemUTC()), name, null)));
+    username.ifPresent(name -> audit(new UserDeleted(Instant.now(Clock.systemUTC()), name, actorId)));
     return Result.success(current);
   }
 
   @Override
-  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> assignRole(Long id, AuthorizationRole role) {
+  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> assignRole(Long id, AuthorizationRole role,
+                                                                  String actorId) {
     Objects.requireNonNull(role, "role");
     {{SUBJECT_TYPE}} current = id == null ? null : byId.get(id);
     if (current == null) {
@@ -413,12 +416,13 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     {{SUBJECT_TYPE}} changed = new {{SUBJECT_TYPE}}(current.id(), current.name(), next);
     commit(accounts -> replace(accounts, current, changed), highestIssuedId);
     audit(new RoleAssigned(Instant.now(Clock.systemUTC()),
-        current.id().toString(), role.name(), null));
+        current.id().toString(), role.name(), actorId));
     return Result.success(changed);
   }
 
   @Override
-  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> revokeRole(Long id, AuthorizationRole role) {
+  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> revokeRole(Long id, AuthorizationRole role,
+                                                                  String actorId) {
     Objects.requireNonNull(role, "role");
     {{SUBJECT_TYPE}} current = id == null ? null : byId.get(id);
     if (current == null) {
@@ -435,7 +439,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     {{SUBJECT_TYPE}} changed = new {{SUBJECT_TYPE}}(current.id(), current.name(), next);
     commit(accounts -> replace(accounts, current, changed), highestIssuedId);
     audit(new RoleRevoked(Instant.now(Clock.systemUTC()),
-        current.id().toString(), role.name(), null));
+        current.id().toString(), role.name(), actorId));
     return Result.success(changed);
   }
 
@@ -541,12 +545,14 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
 
   /**
    * Audits a saved account as {@code UserCreated}, stamped with {@code at} -
-   * the time it was saved - outside the lock (RF07), and returns {@code stored}.
+   * the time it was saved - outside the lock (RF07), with {@code actorId} as
+   * {@code createdBy} (SL113), and returns {@code stored}.
    */
   private static Result<{{SUBJECT_TYPE}}, UserDirectoryError> auditCreated(Result<{{SUBJECT_TYPE}}, UserDirectoryError> stored,
-                                                               String username, Instant at) {
+                                                               String username, Instant at,
+                                                               String actorId) {
     if (stored.isSuccess()) {
-      audit(new UserCreated(at, username, firstRoleOf(stored.getOrThrow()), null));
+      audit(new UserCreated(at, username, firstRoleOf(stored.getOrThrow()), actorId));
     }
     return stored;
   }

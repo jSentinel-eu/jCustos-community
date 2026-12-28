@@ -5,6 +5,7 @@ import eu.jsentinel.jcustos.authorization.api.AccessEvaluator;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleMatcher;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.authorization.navigation.AccessDecision;
@@ -30,7 +31,13 @@ import static java.util.Arrays.stream;
  *       the landing page every visitor may see. Never to DashboardView:
  *       it carries {@code @VisibleFor} itself, and a denial that points to
  *       the denied view ends in the error view (JS-SEC-158).</li>
- *   <li>Subject has at least one required role → granted.</li>
+ *   <li>Subject holds at least one required role, directly or through the
+ *       configured {@code RoleHierarchy} → granted. The roles are matched with
+ *       {@link RoleMatcher#containsAnyImplied}, as the library's
+ *       {@code RoleBasedAccessEvaluator} matches them (SL104): a role that
+ *       implies {@code ADMIN} in the hierarchy satisfies {@code @VisibleFor(ADMIN)}.
+ *       Without a registered hierarchy the noop hierarchy applies, and only the
+ *       role itself matches.</li>
  * </ul>
  */
 public class RoleAccessEvaluator
@@ -57,12 +64,11 @@ public class RoleAccessEvaluator
 
     AuthorizationService<User> authorizationService =
         JCustosServiceResolver.authorizationService();
-    boolean hasRole = authorizationService.rolesFor(currentSubject.get())
-        .roleNames()
-        .stream()
-        .anyMatch(requiredRoles::contains);
-
-    if (hasRole) {
+    // SL104 (JS-SEC-011): the role hierarchy counts, as in RoleBasedAccessEvaluator
+    if (RoleMatcher.containsAnyImplied(
+        authorizationService.rolesFor(currentSubject.get()).roleNames(),
+        requiredRoles,
+        JCustosServiceResolver.roleHierarchy())) {
       return AccessDecision.granted();
     }
     return AccessDecision.denied(PublicHomeView.NAV, true);

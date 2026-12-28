@@ -38,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * descriptor, which tracks the session by the cookie alone. SL107 adds the session inventory, the
  * layout's sign-out and the bootstrap listener that registers the session-destroy listener; SL114
  * the audit view, which shows the actor of a change.
+ * SL104 adds the restriction annotation, whose Javadoc states the meaning of an empty role list.
  */
 @DisplayName("SB31 — skill templates render to the demo source")
 class SkillTemplateParityTest {
@@ -49,6 +50,7 @@ class SkillTemplateParityTest {
   @CsvSource({
       "jcustos-vaadin/references/AuthorizationService.java.tmpl, security/services/MyAuthorizationService.java",
       "jcustos-vaadin/references/RoleAccessEvaluator.java.tmpl, security/roles/RoleAccessEvaluator.java",
+      "jcustos-vaadin/references/VisibleFor.java.tmpl, security/roles/VisibleFor.java",
       "jcustos-vaadin/references/AdminRolesView.java.tmpl, views/admin/AdminRolesView.java",
       "jcustos-vaadin/references/InMemoryUserDirectory.java.tmpl, security/model/InMemoryUserDirectory.java",
       "jcustos-vaadin/references/AuthenticationService.java.tmpl, security/services/MyAuthenticationService.java",

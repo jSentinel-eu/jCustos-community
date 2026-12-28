@@ -519,6 +519,17 @@ runtime `NoServiceFoundException`. This is the single most common
 cause of "I added the annotation but ServiceLoader can't find my
 class".
 
+`JCustosBootstrapInitListener` refuses to start in that case (SL115,
+CWE-636): without exactly one registered `AuthenticationService` and one
+`AuthorizationService` it throws an `IllegalStateException` that names the
+missing - or the ambiguous - service and points to the processor path
+order and to `META-INF/services` (a shade plugin needs the
+`ServicesResourceTransformer`). A failed start is not marked as done, so
+the next Vaadin service runs the bootstrap again. Until 00.87.00 the
+listener returned silently: the application started without
+`denyByDefault(true)`, audit sink and logout service, and every route
+without a security annotation was open.
+
 ### `optimizeBundle=false` for dynamic routes
 
 Not required for this skill (we use `@Route` annotations, not
@@ -685,6 +696,14 @@ granted an empty list before it looked for a subject, so a route whose
 role list arrived empty was open to anonymous visitors (SL084, CWE-863).
 Projects generated from an older version of this skill move the subject
 check above the empty-list check in their own copy.
+
+The roles are matched through the configured `RoleHierarchy`
+(`RoleMatcher.containsAnyImplied` with `JCustosServiceResolver.roleHierarchy()`),
+as `RoleBasedAccessEvaluator` matches them: a role that implies `ADMIN`
+satisfies `@VisibleFor(ADMIN)`. Without a registered hierarchy only the role
+itself matches. Until 00.87.00 the template compared the role names
+literally and ignored the hierarchy (SL104). A route every visitor may see
+carries `@PublicRoute`, never an empty `@VisibleFor`.
 
 ### Session inventory: references, and Revoke that ends the session
 

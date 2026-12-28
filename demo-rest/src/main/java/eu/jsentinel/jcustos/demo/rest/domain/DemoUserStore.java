@@ -261,13 +261,30 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
   }
 
   /**
+   * {@link #create(String, String, String, DemoRole, String)} on behalf of the system: the
+   * {@link UserCreated} event carries the actor {@code null}, "anonymous or system" in the
+   * contract of {@code jCustos-core} - the path of start accounts and tests.
+   */
+  public DemoUser create(
+      String username, String plaintextPassword, String displayName, DemoRole role) {
+    return create(username, plaintextPassword, displayName, role, null);
+  }
+
+  /**
    * Hashes the plaintext password and registers the new user. Throws
    * {@link IllegalStateException} if the username already exists - since 00.87.00 compared
    * without regard to case, so {@code ADMIN} is refused next to {@code admin} (SL097). Emits
    * a {@link UserCreated} audit event on success.
+   *
+   * @param actorId the subject id of the administrator who creates the account - in this demo
+   *                the administrator's user name - audited as {@code UserCreated.createdBy}
+   *                (SL113, CWE-778); {@code null} only for the system
+   * @since 00.87.00
    */
+  @ExperimentalJCustosApi
   public DemoUser create(
-      String username, String plaintextPassword, String displayName, DemoRole role) {
+      String username, String plaintextPassword, String displayName, DemoRole role,
+      String actorId) {
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(plaintextPassword, "password");
     Objects.requireNonNull(role, "role");
@@ -287,7 +304,7 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
       }
       put(user);
       audit(new UserCreated(
-          Instant.now(Clock.systemUTC()), username, role.name(), null));
+          Instant.now(Clock.systemUTC()), username, role.name(), actorId));
     }
     return user;
   }
@@ -304,10 +321,14 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
    * @return the removed user, {@link DemoUserStoreError#UNKNOWN_USER} when no such account
    *         exists, or {@link DemoUserStoreError#LAST_ADMINISTRATOR} - nothing changed and no
    *         event was emitted
+   * @param actorId  the subject id of the administrator who deletes the account, audited as
+   *                 {@code UserDeleted.deletedBy} (SL113, CWE-778); {@code null} only for the
+   *                 system
    * @since 00.87.00 (until 00.86.00 a {@code boolean} and without the administrator check)
    */
   @ExperimentalJCustosApi
-  public synchronized Result<DemoUser, DemoUserStoreError> deleteUser(String username) {
+  public synchronized Result<DemoUser, DemoUserStoreError> deleteUser(String username,
+                                                                      String actorId) {
     Objects.requireNonNull(username, "username");
     DemoUser existing = users.get(username);
     if (existing == null) {
@@ -319,8 +340,21 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     users.remove(username);
     accounts.remove(username);
     audit(new UserDeleted(
-        Instant.now(Clock.systemUTC()), username, null));
+        Instant.now(Clock.systemUTC()), username, actorId));
     return Result.success(existing);
+  }
+
+  /**
+   * Removes the account on behalf of the system.
+   *
+   * @param username the account to remove; non-null
+   * @return as {@link #deleteUser(String, String)}
+   * @deprecated since 00.87.00 (SL113): an administrator's change names the administrator -
+   *     use {@link #deleteUser(String, String)}
+   */
+  @Deprecated(since = "00.87.00")
+  public Result<DemoUser, DemoUserStoreError> deleteUser(String username) {
+    return deleteUser(username, null);
   }
 
   /**
@@ -369,7 +403,7 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
   }
 
   /**
-   * Outcome of {@link #setRole(String, DemoRole)}.
+   * Outcome of {@link #setRole(String, DemoRole, String)}.
    *
    * @param user    the account as it is after the call
    * @param changed {@code true} when the role was replaced, {@code false} when the account
@@ -397,11 +431,14 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
    * @return the account and whether it changed, {@link DemoUserStoreError#UNKNOWN_USER} when no
    *         such account exists, or {@link DemoUserStoreError#LAST_ADMINISTRATOR} - nothing
    *         changed and no event was emitted
+   * @param actorId  the subject id of the administrator who changes the role, audited as
+   *                 {@code RoleRevoked.revokedBy} and {@code RoleAssigned.assignedBy} (SL113,
+   *                 CWE-778); {@code null} only for the system
    * @since 00.87.00 (until 00.86.00 a {@code boolean} and without the administrator check)
    */
   @ExperimentalJCustosApi
   public synchronized Result<RoleChange, DemoUserStoreError> setRole(
-      String username, DemoRole newRole) {
+      String username, DemoRole newRole, String actorId) {
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(newRole, "newRole");
     DemoUser current = users.get(username);
@@ -419,11 +456,25 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     users.put(username, updated);
     audit(new RoleRevoked(
         Instant.now(Clock.systemUTC()),
-        username, current.role().name(), null));
+        username, current.role().name(), actorId));
     audit(new RoleAssigned(
         Instant.now(Clock.systemUTC()),
-        username, newRole.name(), null));
+        username, newRole.name(), actorId));
     return Result.success(new RoleChange(updated, true));
+  }
+
+  /**
+   * Replaces the role on behalf of the system.
+   *
+   * @param username the account; non-null
+   * @param newRole  the role to set; non-null
+   * @return as {@link #setRole(String, DemoRole, String)}
+   * @deprecated since 00.87.00 (SL113): an administrator's change names the administrator -
+   *     use {@link #setRole(String, DemoRole, String)}
+   */
+  @Deprecated(since = "00.87.00")
+  public Result<RoleChange, DemoUserStoreError> setRole(String username, DemoRole newRole) {
+    return setRole(username, newRole, null);
   }
 
   /**

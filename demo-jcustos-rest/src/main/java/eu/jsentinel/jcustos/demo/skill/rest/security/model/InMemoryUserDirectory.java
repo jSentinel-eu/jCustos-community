@@ -269,7 +269,8 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
   public Result<User, UserDirectoryError> createUser(String username,
                                                      String plaintextPassword,
                                                      String name,
-                                                     Set<AuthorizationRole> roles) {
+                                                     Set<AuthorizationRole> roles,
+                                                     String actorId) {
     Objects.requireNonNull(username);
     Objects.requireNonNull(plaintextPassword);
     Objects.requireNonNull(name, "name");
@@ -288,7 +289,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
       stored = store(username, hash, new User(highestIssuedId + 1, name, roleSet));
       at = Instant.now(Clock.systemUTC());
     }
-    return auditCreated(stored, username, at);
+    return auditCreated(stored, username, at, actorId);
   }
 
   /**
@@ -319,7 +320,8 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
       stored = store(username, hash, user);
       at = Instant.now(Clock.systemUTC());
     }
-    return auditCreated(stored, username, at);
+    // SL113: the start accounts are the system's - the only accounts audited without an actor
+    return auditCreated(stored, username, at, null);
   }
 
   /**
@@ -361,7 +363,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
   }
 
   @Override
-  public synchronized Result<User, UserDirectoryError> deleteUser(Long id) {
+  public synchronized Result<User, UserDirectoryError> deleteUser(Long id, String actorId) {
     User current = id == null ? null : byId.get(id);
     if (current == null) {
       return Result.failure(UserDirectoryError.UNKNOWN_USER);
@@ -376,12 +378,13 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     credentialVersions.remove(id);
     // RF07: a password change that read this account is not applied to a successor
     generations.remove(id);
-    username.ifPresent(name -> audit(new UserDeleted(Instant.now(Clock.systemUTC()), name, null)));
+    username.ifPresent(name -> audit(new UserDeleted(Instant.now(Clock.systemUTC()), name, actorId)));
     return Result.success(current);
   }
 
   @Override
-  public synchronized Result<User, UserDirectoryError> assignRole(Long id, AuthorizationRole role) {
+  public synchronized Result<User, UserDirectoryError> assignRole(Long id, AuthorizationRole role,
+                                                                  String actorId) {
     Objects.requireNonNull(role, "role");
     User current = id == null ? null : byId.get(id);
     if (current == null) {
@@ -395,12 +398,13 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     User changed = new User(current.id(), current.name(), next);
     replace(current, changed);
     audit(new RoleAssigned(Instant.now(Clock.systemUTC()),
-        current.id().toString(), role.name(), null));
+        current.id().toString(), role.name(), actorId));
     return Result.success(changed);
   }
 
   @Override
-  public synchronized Result<User, UserDirectoryError> revokeRole(Long id, AuthorizationRole role) {
+  public synchronized Result<User, UserDirectoryError> revokeRole(Long id, AuthorizationRole role,
+                                                                  String actorId) {
     Objects.requireNonNull(role, "role");
     User current = id == null ? null : byId.get(id);
     if (current == null) {
@@ -417,7 +421,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     User changed = new User(current.id(), current.name(), next);
     replace(current, changed);
     audit(new RoleRevoked(Instant.now(Clock.systemUTC()),
-        current.id().toString(), role.name(), null));
+        current.id().toString(), role.name(), actorId));
     return Result.success(changed);
   }
 
@@ -476,12 +480,14 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
 
   /**
    * Audits a stored account as {@code UserCreated}, stamped with {@code at} -
-   * the time it was stored - outside the lock (RF07), and returns {@code stored}.
+   * the time it was stored - outside the lock (RF07), with {@code actorId} as
+   * {@code createdBy} (SL113), and returns {@code stored}.
    */
   private static Result<User, UserDirectoryError> auditCreated(Result<User, UserDirectoryError> stored,
-                                                               String username, Instant at) {
+                                                               String username, Instant at,
+                                                               String actorId) {
     if (stored.isSuccess()) {
-      audit(new UserCreated(at, username, firstRoleOf(stored.getOrThrow()), null));
+      audit(new UserCreated(at, username, firstRoleOf(stored.getOrThrow()), actorId));
     }
     return stored;
   }

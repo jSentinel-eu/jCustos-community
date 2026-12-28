@@ -298,6 +298,21 @@ Do this before anything else, and stop when it fails:
   from an earlier version of this skill add the
   `.clientAddress(ClientAddressResolver.trustedProxies(...))` line to
   their own `RestServer`.
+- **Every account change names its administrator (SL113, CWE-778,
+  00.87.00).** `UserDirectory.createUser`, `deleteUser`, `assignRole` and
+  `revokeRole` take the subject id of the acting administrator as last
+  parameter (`actorId`) and audit it as `createdBy`, `deletedBy`,
+  `assignedBy` and `revokedBy`; `UsersHandler` passes `subject.subjectId()`
+  of the subject the authorisation filter checked. `UserCreated` and
+  `UserDeleted` name the account by user name, `RoleAssigned` and
+  `RoleRevoked` by its id - the event types of `jCustos-core` define it so,
+  and the id is never reissued. A `null` actor means "anonymous or system":
+  only the start accounts of `addUser` carry it. The signatures without
+  `actorId` remain as deprecated `default` methods that pass `null`, for
+  the system path only. Until 00.86.00 all four events carried `null`, and
+  two administrators could not be told apart in the audit trail. Projects
+  rendered from an earlier skill version add the parameter to their own
+  directory and handler.
 - **An account is never replaced (SB38, 00.84.30).** `UserDirectory`
   refuses a user name or an id that is already in use and answers with
   `Result<User, UserDirectoryError>` (`USERNAME_TAKEN`, `ID_TAKEN`,

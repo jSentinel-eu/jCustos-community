@@ -19,8 +19,9 @@ package eu.jsentinel.jcustos.demo.rest.domain;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 /**
- * Why {@link DemoUserStore#deleteUser(String)} or {@link DemoUserStore#setRole(String, DemoRole)}
- * refused an account change (SL076, sibling of JS-SEC-132).
+ * Why {@link DemoUserStore#deleteUser(String, String)} or
+ * {@link DemoUserStore#setRole(String, DemoRole, String)} refused an account change (SL076,
+ * sibling of JS-SEC-132).
  *
  * @since 00.87.00
  */

@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.roles.HasRoles;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
+import eu.jsentinel.jcustos.authorization.api.roles.StaticRoleHierarchy;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.authorization.navigation.AccessDecision;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.User;
@@ -47,9 +48,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * SL084 (CWE-863): the skill's {@link RoleAccessEvaluator} authenticates first. An empty
  * {@code @VisibleFor({})} admits any signed-in subject and never an anonymous visitor, as the
- * library's {@code RoleBasedAccessEvaluator} does since JS-SEC-011.
+ * library's {@code RoleBasedAccessEvaluator} does since JS-SEC-011. SL104: the roles are matched
+ * through the configured {@code RoleHierarchy}, as the library matches them.
  */
-@DisplayName("SL084 — RoleAccessEvaluator decision matrix")
+@DisplayName("SL084, SL104 — RoleAccessEvaluator decision matrix")
 class RoleAccessEvaluatorTest {
 
   private final RoleAccessEvaluator evaluator = new RoleAccessEvaluator();
@@ -66,6 +68,7 @@ class RoleAccessEvaluatorTest {
     store.clear();
     SubjectStores.reset();
     JCustosServiceResolver.setAuthorizationService(null);
+    JCustosServiceResolver.setRoleHierarchy(null);
   }
 
   @Test
@@ -116,6 +119,37 @@ class RoleAccessEvaluatorTest {
 
     assertInstanceOf(AccessDecision.Granted.class,
         evaluator.evaluate(ctx(), new VisibleForLiteral(AuthorizationRole.ADMIN)));
+  }
+
+  @Test
+  @DisplayName("SL104: a role that implies the required role in the hierarchy is granted")
+  void impliedRoleGrants() {
+    // synthetic hierarchy: the enum knows ADMIN and USER only, so USER is made to imply ADMIN
+    JCustosServiceResolver.setRoleHierarchy(StaticRoleHierarchy.builder()
+        .role(new RoleName(AuthorizationRole.USER.name()))
+        .inheritsFrom(new RoleName(AuthorizationRole.ADMIN.name()))
+        .build());
+    store.setCurrentSubject(new User(4L, "plain", EnumSet.of(AuthorizationRole.USER)), User.class);
+
+    assertInstanceOf(AccessDecision.Granted.class,
+        evaluator.evaluate(ctx(), new VisibleForLiteral(AuthorizationRole.ADMIN)),
+        "the hierarchy must count, as in RoleBasedAccessEvaluator");
+  }
+
+  @Test
+  @DisplayName("SL104: the hierarchy grants only what it implies")
+  void hierarchyGrantsOnlyWhatItImplies() {
+    JCustosServiceResolver.setRoleHierarchy(StaticRoleHierarchy.builder()
+        .role(new RoleName(AuthorizationRole.ADMIN.name()))
+        .inheritsFrom(new RoleName(AuthorizationRole.USER.name()))
+        .build());
+    store.setCurrentSubject(new User(5L, "plain", EnumSet.of(AuthorizationRole.USER)), User.class);
+
+    AccessDecision decision = evaluator.evaluate(ctx(), new VisibleForLiteral(AuthorizationRole.ADMIN));
+
+    AccessDecision.Reroute reroute = assertInstanceOf(AccessDecision.Reroute.class, decision,
+        "ADMIN implies USER, never the other way round");
+    assertEquals(PublicHomeView.NAV, reroute.target());
   }
 
   // ── Fixtures ──────────────────────────────────────────────────

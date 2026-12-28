@@ -249,11 +249,12 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
 
   /**
    * Checks the identity (SL062), then the password policy (SL061), then
-   * hashes and stores. {@code password} is overwritten in every case.
+   * hashes and stores, audited with {@code actorId} as {@code createdBy}
+   * (SL113). {@code password} is overwritten in every case.
    */
   @Override
   public synchronized Result<User, PasswordRejected> addUser(String username, char[] password,
-                                                             User user) {
+                                                             User user, String actorId) {
     try {
       Objects.requireNonNull(username, "username");
       Objects.requireNonNull(password, "password");
@@ -263,7 +264,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
           String reason)) {
         return Result.failure(new PasswordRejected(reason));
       }
-      insert(username, password, user);
+      insert(username, password, user, actorId);
       return Result.success(user);
     } finally {
       if (password != null) {
@@ -282,24 +283,30 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     return passwordPolicy;
   }
 
-  /** The seed path: the identity check, but not the password policy. */
+  /**
+   * The seed path: the identity check, but not the password policy. The start
+   * accounts are the system's - audited without an actor (SL113).
+   */
   private void store(String username, String password, User user) {
     requireNewIdentity(username, user);
     char[] raw = password.toCharArray();
     try {
-      insert(username, raw, user);
+      insert(username, raw, user, null);
     } finally {
       Arrays.fill(raw, '\0');
     }
   }
 
-  /** Hashes and stores a checked account and audits it. The caller holds the lock. */
-  private void insert(String username, char[] password, User user) {
+  /**
+   * Hashes and stores a checked account and audits it with {@code actorId} as
+   * {@code createdBy} (SL113). The caller holds the lock.
+   */
+  private void insert(String username, char[] password, User user, String actorId) {
     String hash = hashing.get().hash(password).encodedHash();
     byUsername.put(username, new StoredUser(user, hash));
     byId.put(user.id(), user);
     highestIssuedId = user.id();
-    audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
+    audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), actorId));
   }
 
   /**
@@ -320,7 +327,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
   }
 
   @Override
-  public synchronized void deleteUser(Long id) {
+  public synchronized void deleteUser(Long id, String actorId) {
     User removed = byId.remove(id);
     if (removed == null) return;
     String username = byUsername.entrySet().stream()
@@ -329,12 +336,12 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
         .findFirst().orElse(null);
     byUsername.values().removeIf(stored -> stored.user.equals(removed));
     if (username != null) {
-      audit(new UserDeleted(Instant.now(Clock.systemUTC()), username, null));
+      audit(new UserDeleted(Instant.now(Clock.systemUTC()), username, actorId));
     }
   }
 
   @Override
-  public synchronized void assignRole(Long id, AuthorizationRole role) {
+  public synchronized void assignRole(Long id, AuthorizationRole role, String actorId) {
     Objects.requireNonNull(role, "role");
     if (id == null) return;
     User current = byId.get(id);
@@ -343,11 +350,11 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     next.add(role);
     replace(current, new User(current.id(), current.name(), next));
     audit(new RoleAssigned(Instant.now(Clock.systemUTC()),
-        current.id().toString(), role.name(), null));
+        current.id().toString(), role.name(), actorId));
   }
 
   @Override
-  public synchronized void revokeRole(Long id, AuthorizationRole role) {
+  public synchronized void revokeRole(Long id, AuthorizationRole role, String actorId) {
     Objects.requireNonNull(role, "role");
     if (id == null) return;
     User current = byId.get(id);
@@ -356,7 +363,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     next.remove(role);
     replace(current, new User(current.id(), current.name(), next));
     audit(new RoleRevoked(Instant.now(Clock.systemUTC()),
-        current.id().toString(), role.name(), null));
+        current.id().toString(), role.name(), actorId));
   }
 
   @Override

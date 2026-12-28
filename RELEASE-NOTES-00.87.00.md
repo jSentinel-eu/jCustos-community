@@ -1948,7 +1948,7 @@ deploy.
 | `AdminRolesView` (the three demos, `AdminRolesView.java.tmpl` of `jcustos-vaadin` and `jcustos-vaadin-hardening`), behaviour change | Reads the signed-in administrator once per action and passes the id on; without a signed-in subject the change is refused with `NO_ACTING_ADMINISTRATOR` (new) and nothing is written or audited. |
 | `AuditView` (the four `demo-jcustos-vaadin*` modules, `AuditView.java.tmpl`) | The detail column shows the actor of all four events (`by=...`, `-` for the system); until 00.86.00 only `UserDeleted` showed one. |
 | Tests | `AdminActorAuditBrowserlessTest` (new in the three demos; a real login, the real `AdminRolesView` and directory, the recording audit sink of `jCustos-test`): create, assign, revoke and delete by the administrator with id 1 carry `"1"`, the same changes by a second administrator carry `"2"`; without a signed-in subject the view refuses create, assign, revoke and delete, leaves the accounts as they were and audits nothing; a start account of `addUser` is audited with `createdBy == null`. Without the change the actors are `null`. `SkillTemplateParityTest` checks `AuditView.java.tmpl`; the directory and view templates were checked before. |
-| Known gaps | The REST and standalone siblings named in the finding (`demo-jcustos-rest-persistence`, `demo-jcustos-rest-hardening`, `demo-jcustos-standalone`, `demo-jcustos-standalone-persistence`, `demo-rest`) still audit these events without an actor; they are not part of this bundle. |
+| Known gaps | The REST and standalone siblings named in the finding (`demo-jcustos-rest-persistence`, `demo-jcustos-rest-hardening`, `demo-jcustos-standalone`, `demo-jcustos-standalone-persistence`, `demo-rest`) were not part of this bundle; SL113 (below) closes them. |
 
 ### The session-tracking guides name the cookie-only mode (SL116)
 
@@ -2180,6 +2180,38 @@ deploy.
 | `jcustos-vaadin-persistence/SKILL.md`, `jcustos-vaadin-hardening/SKILL.md`, CWE-390, CWE-778 | The undo of a login whose session record cannot be written came with SL106 (commit `01778582`). New: both skills explain that a session without a record is neither listed nor revocable and that copies take over `recordSession` and `onSessionRotated`. |
 | Tests | `SessionRecordFailureSiblingsTest` (new in `demo-jcustos-vaadin-persistence`): the five Vaadin demo login views and both templates log the exception class, never the message, and end the unrecorded session; the persistence skill carries the explanation. |
 
+### The role check of the Vaadin skill demos counts the role hierarchy (SL104)
+
+| Area | Change |
+|---|---|
+| `RoleAccessEvaluator` (the four `demo-jcustos-vaadin*` modules, `RoleAccessEvaluator.java.tmpl` of the `jcustos-vaadin` skill), JS-SEC-011, CWE-863, behaviour change | The required roles are matched with `RoleMatcher.containsAnyImplied(...)` against `JCustosServiceResolver.roleHierarchy()`, as `RoleBasedAccessEvaluator` does: a subject whose role implies a required role is admitted. Until 00.86.00 the names were compared literally, so a configured `RoleHierarchy` had no effect on `@VisibleFor` routes. Without a hierarchy the answer is unchanged. The check of the subject before the role list came with SL084 (commit `01778582`). |
+| `VisibleFor` (the four demos, `VisibleFor.java.tmpl`) | The Javadoc states the hierarchy matching and that an empty list means any signed-in subject, never anyone; a public route uses `@PublicRoute`. |
+| `jcustos-vaadin/SKILL.md` | The section on an empty role list names the hierarchy matching. |
+| Tests | `RoleAccessEvaluatorTest` (four demos): an implied role is granted, a hierarchy grants only what it implies. `VisibleForNavigationBrowserlessTest` (new, `demo-jcustos-vaadin`; real navigation, real directory and authorisation service): an anonymous visitor of a `@VisibleFor({})` route ends on the login view, a signed-in user reaches it; a user is refused an `ADMIN` route without a hierarchy and reaches it with one that implies `ADMIN`. `SkillTemplateParityTest` checks `VisibleFor.java.tmpl` in the three layer modules and both templates in `demo-jcustos-vaadin-rest-client`. Without the change the two hierarchy tests fail. |
+
+### The REST and standalone skill directories and demo-rest audit the acting administrator (SL113, decisions SL113-D1 and SL113-D2)
+
+| Area | Change |
+|---|---|
+| `UserDirectory` (`demo-jcustos-rest`, shared by `demo-jcustos-rest-persistence` and `demo-jcustos-rest-hardening`; `UserDirectory.java.tmpl` of the `jcustos-rest` skill), CWE-778, API change of the reference code | `createUser`, `deleteUser`, `assignRole` and `revokeRole` take the subject id of the acting administrator as a last parameter `actorId`, as SL114 did for the Vaadin skills. The signatures without it remain as deprecated `default` methods that pass `null`, for the system path only. |
+| `InMemoryUserDirectory`, `PersistentUserDirectory` (the three REST demos, `InMemoryUserDirectory.java.tmpl`, `PersistentUserDirectory.java.tmpl` of `jcustos-rest-persistence`), behaviour change | `UserCreated.createdBy`, `UserDeleted.deletedBy`, `RoleAssigned.assignedBy` and `RoleRevoked.revokedBy` carry that id. The start accounts of `addUser` are the only accounts audited with the actor `null` ("anonymous or system" in the contract of `jCustos-core`). |
+| `UsersHandler` (the three REST demos, `UsersHandler.java.tmpl` of `jcustos-rest` and `jcustos-rest-hardening`), behaviour change | Passes `subject.subjectId()` of the subject the authorisation filter checked. |
+| `UserDirectory`, `InMemoryUserDirectory`, `PersistentUserDirectory` (`demo-jcustos-standalone`, `-persistence`, `-hardening`; the templates of `jcustos-standalone` and `jcustos-standalone-persistence`), API change of the reference code | `addUser(String, char[], User, String)`, `deleteUser(Long, String)`, `assignRole(Long, AuthorizationRole, String)` and `revokeRole(Long, AuthorizationRole, String)` are new and audit the actor; `addUser(String, char[], User)` is the system's path, the old `deleteUser`, `assignRole` and `revokeRole` are deprecated `default` methods that pass `null`. The CLIs of the demos have no administration command, so no caller changes. |
+| `DemoUserStore`, `DemoHandlers` (`demo-rest`), behaviour change | `create`, `deleteUser` and `setRole` take the actor; `POST`, `PUT` and `DELETE` on `/api/admin/users` pass the caller's subject id - in this demo the user name (SB32). The signatures without an actor remain (`deleteUser` and `setRole` deprecated); `register` stays the system's path. |
+| Decisions | SL113-D1: the actor is an explicit parameter, as in SL114, not read implicitly from a subject store. SL113-D2: the events keep the contract of `jCustos-core` - `UserCreated` and `UserDeleted` name the account by user name, `RoleAssigned` and `RoleRevoked` by subject id (the account's id in the skill demos, the user name in `demo-rest`); the interface Javadoc states it. |
+| `jcustos-rest/SKILL.md`, `jcustos-standalone/SKILL.md` | Name the actor parameter and the naming of the account in the four events. |
+| Tests | `AdministratorActorAuditTest` (new in the three REST demos; real `HttpServer` on loopback, real directory, the `StoreBackedJCustosAuditService` of `jCustos-core`): create, assign, revoke and delete over HTTP by the first administrator carry its id, by a second administrator that one's id; a system account is audited without an actor; the directory audits the given actor and the deprecated signatures the system; the source holds no fixed `null` actor. `AdministratorActorAuditTest` (new in the three standalone demos): the same lifecycle against the directory, two actors told apart, the signatures without an actor audit `null`, the seed accounts of `demo-jcustos-standalone` without an actor. `DemoAdministratorActorAuditTest` (new, `demo-rest`; real `DemoRestServer`, events read through `GET /api/audit`): the changes of `admin` and of a second administrator carry their names. Without the change the actors are `null`. The parity tests check the rendered templates. |
+| Known gaps | An event that names the account by id and one that names it by user name cannot be joined from the trail alone; a combined field would need new fields in the `jCustos-core` records (option (c) of SL113-D2, left for a later version). |
+
+### The Vaadin skill bootstrap refuses to start without its services (SL115)
+
+| Area | Change |
+|---|---|
+| `JCustosBootstrapInitListener` (the four `demo-jcustos-vaadin*` modules, `JCustosBootstrapInitListener.java.tmpl` of the `jcustos-vaadin` skill), CWE-636, behaviour change | The listener loads `AuthenticationService` and `AuthorizationService` through `ServiceLoader` and requires exactly one implementation of each. With none it throws `IllegalStateException` naming the service and the usual cause (the order of `jCustos-autoservice-processor` and `jCustos-autoservice-annotations` in `<annotationProcessorPaths>`, the generated `META-INF/services` entry, a shade plugin without `ServicesResourceTransformer`); with more than one it names them all. Until 00.86.00 it returned silently, the application started without deny-by-default and without the role check of the skill. |
+| `JCustosBootstrapInitListener` (the four demos), behaviour change | The start runs under a lock and is marked done only after it succeeded, so a failed start is retried by the next service initialisation instead of being skipped. `demo-jcustos-vaadin-persistence` and `demo-jcustos-vaadin-rest-client` gain the same `bootstrapOnce()` as the other two. |
+| `jcustos-vaadin/SKILL.md` | The pitfall on the annotation-processor order names the refusal. |
+| Tests | `BootstrapServiceDiscoveryBrowserlessTest` (new in the four demos; a real class loader that hides the services file, or one that adds a second implementation): a missing `AuthenticationService` or `AuthorizationService` and two implementations are refused with a message that names the service, deny-by-default stays off; after the failure the start is not marked done, and with the services back it succeeds and turns deny-by-default on; the source holds no silent fallback. Without the change the start returns silently and the tests fail. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -2354,6 +2386,8 @@ maintainer's confirmation:
 | SL037-D1 (`89609e57`) | In which form does `forceAllToStatus` refuse an override outside its window? | (a) An `IllegalStateException` before any account is changed (recommended, proposed) |
 | SL065-D1 (`a3d05f2e`) | Is the name of the development switch for seed accounts unified across the demo families? | (b) No, both names stay; the refusal outside `DEVELOPMENT` is enforced and tested in every family (recommended, proposed) |
 | SL096-D1 (`4e99b4f9`) | How strictly does `AppStoragePaths` check where the store lives? | (a) A relative base is refused in `PRODUCTION` and `STRICT` and warned about otherwise; a base inside a git work tree is warned about in every mode (recommended, proposed) |
+| SL113-D1 (`2b68d74d`) | How do the REST and standalone directories and `demo-rest` learn the acting administrator? | (a) An explicit `actorId` parameter, as in SL114; the signatures without it remain deprecated for the system path |
+| SL113-D2 (`8f4e54de`) | Which identifier names the account in the four account events? | (a) The contract of `jCustos-core`: the user name in `UserCreated` / `UserDeleted`, the subject id in `RoleAssigned` / `RoleRevoked`, documented in the interface |
 
 ## Upgrading
 
@@ -3815,6 +3849,28 @@ deploying, check:
   audit the system as actor. A directory of your own implements the new signatures and passes
   `actorId` into `createdBy`, `deletedBy`, `assignedBy` and `revokedBy`; an admin view of your own
   passes the signed-in administrator's subject id and refuses the change without one.
+- **Actor of the account changes in the REST and standalone skills and in demo-rest (SL113), API
+  change of the reference code.** `UserDirectory.createUser` (REST) / `addUser` (standalone),
+  `deleteUser`, `assignRole` and `revokeRole` take a last parameter `actorId`; `DemoUserStore`
+  `create`, `deleteUser` and `setRole` take the actor as well. The old signatures still compile
+  and audit the system as actor; `deleteUser`, `assignRole`, `revokeRole` and `setRole` without
+  the actor are deprecated. A directory of your own implements the new signatures and passes
+  `actorId` into `createdBy`, `deletedBy`, `assignedBy` and `revokedBy`; a handler of your own
+  passes `subject.subjectId()` of the checked subject. Audit queries that looked for these
+  events with `createdBy == null` now find only system accounts.
+- **Role hierarchy in the Vaadin skill demos (SL104), behaviour change.** With a `RoleHierarchy`
+  configured (`JCustosServiceResolver.setRoleHierarchy(...)`), `@VisibleFor` admits a subject
+  whose role implies a required role. Applications rendered from an earlier skill version take
+  the new `RoleAccessEvaluator.java.tmpl` or switch their copy to
+  `RoleMatcher.containsAnyImplied(...)`. Check that the hierarchy grants only what it should; an
+  application without a hierarchy sees no change.
+- **Start of the Vaadin skill bootstrap (SL115), behaviour change.** An application whose
+  `AuthenticationService` or `AuthorizationService` is not registered in `META-INF/services` - in
+  most cases because `jCustos-autoservice-annotations` comes before `jCustos-autoservice-processor`
+  in `<annotationProcessorPaths>`, or because a shade plugin drops the services files - no
+  longer starts: the first service initialisation throws `IllegalStateException` naming the
+  service. Until 00.86.00 such an application started without deny-by-default. Fix the build
+  as the message says; two implementations of one service are refused as well, keep one.
 - **Embedded Jetty and other guides (SL116).** An application that sets up Jetty's
   `SessionHandler` in code adds `setSessionTrackingModes(EnumSet.of(SessionTrackingMode.COOKIE))`;
   the `web.xml` route is the SL111 entry above.

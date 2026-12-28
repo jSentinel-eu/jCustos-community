@@ -247,11 +247,12 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
 
   /**
    * Checks the identity (SL062), then the password policy (SL061), then
-   * hashes and saves. {@code password} is overwritten in every case.
+   * hashes and saves, audited with {@code actorId} as {@code createdBy}
+   * (SL113). {@code password} is overwritten in every case.
    */
   @Override
   public synchronized Result<User, PasswordRejected> addUser(String username, char[] password,
-                                                             User user) {
+                                                             User user, String actorId) {
     try {
       Objects.requireNonNull(username, "username");
       Objects.requireNonNull(password, "password");
@@ -263,7 +264,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
       }
       String hash = hashing.get().hash(password).encodedHash();
       commit(next -> next.put(username, new StoredUser(user, hash)), user.id());
-      audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
+      audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), actorId));
       return Result.success(user);
     } finally {
       if (password != null) {
@@ -292,7 +293,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   }
 
   @Override
-  public synchronized void deleteUser(Long id) {
+  public synchronized void deleteUser(Long id, String actorId) {
     User removed = id == null ? null : byId.get(id);
     if (removed == null) return;
     String username = byUsername.entrySet().stream()
@@ -300,12 +301,12 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
         .map(Map.Entry::getKey).findFirst().orElse(null);
     commit(next -> next.values().removeIf(stored -> stored.user().equals(removed)), highestIssuedId);
     if (username != null) {
-      audit(new UserDeleted(Instant.now(Clock.systemUTC()), username, null));
+      audit(new UserDeleted(Instant.now(Clock.systemUTC()), username, actorId));
     }
   }
 
   @Override
-  public synchronized void assignRole(Long id, AuthorizationRole role) {
+  public synchronized void assignRole(Long id, AuthorizationRole role, String actorId) {
     Objects.requireNonNull(role, "role");
     if (id == null) return;
     User current = byId.get(id);
@@ -315,11 +316,11 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     User changed = new User(current.id(), current.name(), next);
     commit(accounts -> replace(accounts, current, changed), highestIssuedId);
     audit(new RoleAssigned(Instant.now(Clock.systemUTC()),
-        current.id().toString(), role.name(), null));
+        current.id().toString(), role.name(), actorId));
   }
 
   @Override
-  public synchronized void revokeRole(Long id, AuthorizationRole role) {
+  public synchronized void revokeRole(Long id, AuthorizationRole role, String actorId) {
     Objects.requireNonNull(role, "role");
     if (id == null) return;
     User current = byId.get(id);
@@ -329,7 +330,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     User changed = new User(current.id(), current.name(), next);
     commit(accounts -> replace(accounts, current, changed), highestIssuedId);
     audit(new RoleRevoked(Instant.now(Clock.systemUTC()),
-        current.id().toString(), role.name(), null));
+        current.id().toString(), role.name(), actorId));
   }
 
   @Override

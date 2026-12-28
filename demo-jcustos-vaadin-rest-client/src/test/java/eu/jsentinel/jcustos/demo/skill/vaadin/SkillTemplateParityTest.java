@@ -56,6 +56,25 @@ class SkillTemplateParityTest {
         template + " and the demo's " + source + " differ - regenerate the template from the demo");
   }
 
+  /**
+   * SL104: the role evaluator and its annotation come from the base skill {@code jcustos-vaadin}
+   * unchanged, so this demo tests the code a generated application copies.
+   */
+  @ParameterizedTest(name = "{0} = {1}")
+  @CsvSource({
+      "RoleAccessEvaluator.java.tmpl, security/roles/RoleAccessEvaluator.java",
+      "VisibleFor.java.tmpl, security/roles/VisibleFor.java"
+  })
+  void baseSkillTemplateRendersToTheDemoSource(String template, String source) throws IOException {
+    String rendered = Files.readString(
+            skillsDirectory().resolve("jcustos-vaadin").resolve("references").resolve(template))
+        .replace("{{BASE_PACKAGE}}", BASE_PACKAGE)
+        .replace("{{SUBJECT_TYPE}}", "User")
+        .replace("{{SUBJECT_PREFIX}}", "My");
+    assertEquals(rendered, Files.readString(SOURCES.resolve(source)),
+        template + " and the demo's " + source + " differ - regenerate the demo from the template");
+  }
+
   @Test
   @DisplayName("the bootstrap listener registers BackendRevokingLogoutService as the skill's patch says")
   void bootstrapListenerCarriesTheLogoutServicePatch() throws IOException {

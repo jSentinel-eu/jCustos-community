@@ -15,6 +15,21 @@ import java.util.stream.Stream;
  * Application user store. Decoupled from the concrete in-memory
  * implementation so a future backend swap (DB, LDAP, IAM) does not
  * touch consumers.
+ *
+ * <p>Every change an administrator makes names the administrator (SL113,
+ * CWE-778): {@link #addUser(String, char[], {{SUBJECT_TYPE}}, String)},
+ * {@link #deleteUser(Long, String)}, {@link #assignRole(Long, AuthorizationRole, String)}
+ * and {@link #revokeRole(Long, AuthorizationRole, String)} take the subject id
+ * of the acting account and audit it as {@code createdBy}, {@code deletedBy},
+ * {@code assignedBy} and {@code revokedBy}. In the audit contract of
+ * {@code jCustos-core} a {@code null} actor means "anonymous or system": the
+ * signatures without an actor are the system's path (start accounts, set-up
+ * scripts); the role and deletion signatures without one are deprecated.
+ *
+ * <p>The account is named as the event types of {@code jCustos-core} define it
+ * (SL113, decision SL113-D2): {@code UserCreated} and {@code UserDeleted} carry
+ * the user name, {@code RoleAssigned} and {@code RoleRevoked} the subject id -
+ * the account's id, never reissued (SL062), the same id the actor fields carry.
  */
 public interface UserDirectory {
 
@@ -53,6 +68,9 @@ public interface UserDirectory {
    * Only {@link #registerWithHashedPassword}, reserved to the bootstrap,
    * stores a password without this policy.
    *
+   * @param actorId the subject id of the administrator who creates the
+   *     account, audited as {@code UserCreated.createdBy} (SL113); {@code null}
+   *     only for the system
    * @return the created user, or the policy's refusal; after a refusal
    *         nothing is stored and no {@code UserCreated} is audited
    * @throws IllegalStateException when the user name is in use or the id is
@@ -60,7 +78,23 @@ public interface UserDirectory {
    * @since 00.87.00
    */
   @ExperimentalJCustosApi
-  Result<{{SUBJECT_TYPE}}, PasswordRejected> addUser(String username, char[] password, {{SUBJECT_TYPE}} user);
+  Result<{{SUBJECT_TYPE}}, PasswordRejected> addUser(String username, char[] password, {{SUBJECT_TYPE}} user,
+                                         String actorId);
+
+  /**
+   * {@link #addUser(String, char[], {{SUBJECT_TYPE}}, String)} on behalf of the
+   * system: audited with the actor {@code null}, "anonymous or system" - the
+   * path of start accounts and set-up scripts (SL113).
+   *
+   * @return the created user, or the policy's refusal
+   * @throws IllegalStateException when the user name is in use or the id is
+   *         not above {@link #highestIssuedId()}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default Result<{{SUBJECT_TYPE}}, PasswordRejected> addUser(String username, char[] password, {{SUBJECT_TYPE}} user) {
+    return addUser(username, password, user, null);
+  }
 
   /**
    * {@link #addUser(String, char[], {{SUBJECT_TYPE}})} for a password held as a
@@ -117,14 +151,75 @@ public interface UserDirectory {
   @ExperimentalJCustosApi
   PasswordPolicy passwordPolicy();
 
-  void deleteUser(Long id);
+  /**
+   * Deletes the account {@code id}; an unknown id changes nothing.
+   *
+   * @param actorId the subject id of the administrator who deletes the
+   *     account, audited as {@code UserDeleted.deletedBy} (SL113); {@code null}
+   *     only for the system
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  void deleteUser(Long id, String actorId);
+
+  /**
+   * Deletes the account {@code id} on behalf of the system.
+   *
+   * @deprecated since 00.87.00 (SL113): use {@link #deleteUser(Long, String)}
+   */
+  @Deprecated(since = "00.87.00")
+  default void deleteUser(Long id) {
+    deleteUser(id, null);
+  }
 
   /** @return {@code true} if at least one user has the {@code ADMIN} role */
   boolean hasAnyAdministrator();
 
-  void assignRole(Long id, AuthorizationRole role);
+  /**
+   * Grants {@code role} to the account {@code id}; a role it already has, or
+   * an unknown id, changes nothing.
+   *
+   * @param actorId the subject id of the administrator who grants the role,
+   *     audited as {@code RoleAssigned.assignedBy} (SL113); {@code null} only
+   *     for the system
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  void assignRole(Long id, AuthorizationRole role, String actorId);
 
-  void revokeRole(Long id, AuthorizationRole role);
+  /**
+   * Grants {@code role} to the account {@code id} on behalf of the system.
+   *
+   * @deprecated since 00.87.00 (SL113): use
+   *     {@link #assignRole(Long, AuthorizationRole, String)}
+   */
+  @Deprecated(since = "00.87.00")
+  default void assignRole(Long id, AuthorizationRole role) {
+    assignRole(id, role, null);
+  }
+
+  /**
+   * Takes {@code role} from the account {@code id}; a role it does not have,
+   * or an unknown id, changes nothing.
+   *
+   * @param actorId the subject id of the administrator who takes the role,
+   *     audited as {@code RoleRevoked.revokedBy} (SL113); {@code null} only
+   *     for the system
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  void revokeRole(Long id, AuthorizationRole role, String actorId);
+
+  /**
+   * Takes {@code role} from the account {@code id} on behalf of the system.
+   *
+   * @deprecated since 00.87.00 (SL113): use
+   *     {@link #revokeRole(Long, AuthorizationRole, String)}
+   */
+  @Deprecated(since = "00.87.00")
+  default void revokeRole(Long id, AuthorizationRole role) {
+    revokeRole(id, role, null);
+  }
 
   /**
    * The password pipeline the directory hashes and verifies with — the one

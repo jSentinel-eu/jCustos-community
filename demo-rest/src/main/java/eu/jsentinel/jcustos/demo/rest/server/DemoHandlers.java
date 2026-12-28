@@ -1699,7 +1699,7 @@ public final class DemoHandlers {
     }
 
     Result<DemoUserStore.RoleChange, DemoUserStoreError> outcome =
-        userStore.setRole(username, role);
+        userStore.setRole(username, role, callerName(request));
     if (outcome.isFailure()) {
       // SL076: refused before anything is bumped or revoked
       refuseAccountChange(response, outcome.fold(ignored -> null, error -> error),
@@ -1871,7 +1871,8 @@ public final class DemoHandlers {
 
     DemoUser created;
     try {
-      created = userStore.create(username, password, displayName, role);
+      // SL113 (CWE-778): the acting administrator is audited as createdBy
+      created = userStore.create(username, password, displayName, role, callerName(request));
     } catch (IllegalStateException duplicate) {
       writeError(response, HttpStatus.CONFLICT);
       return;
@@ -1906,7 +1907,8 @@ public final class DemoHandlers {
       return;
     }
     String username = path.substring(prefix.length());
-    Result<DemoUser, DemoUserStoreError> removed = userStore.deleteUser(username);
+    Result<DemoUser, DemoUserStoreError> removed =
+        userStore.deleteUser(username, callerName(request));
     if (removed.isFailure()) {
       // SL076: refused before anything is bumped, revoked or removed
       refuseAccountChange(response, removed.fold(ignored -> null, error -> error),

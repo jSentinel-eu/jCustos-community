@@ -36,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * role list. SL107 adds the session inventory and the layout's sign-out; SL114 the audit view,
  * which shows the actor of a change. SL088 adds the password preflight and its online layer,
  * rendered with {@code {{HIBP_ENABLED}}=true}.
+ * SL104 adds the restriction annotation, whose Javadoc states the meaning of an empty role list.
  */
 @DisplayName("SB31 — skill templates render to the demo source")
 class SkillTemplateParityTest {
@@ -47,6 +48,7 @@ class SkillTemplateParityTest {
   @CsvSource({
       "jcustos-vaadin/references/AuthorizationService.java.tmpl, security/services/MyAuthorizationService.java",
       "jcustos-vaadin/references/RoleAccessEvaluator.java.tmpl, security/roles/RoleAccessEvaluator.java",
+      "jcustos-vaadin/references/VisibleFor.java.tmpl, security/roles/VisibleFor.java",
       "jcustos-vaadin-hardening/references/AdminRolesView.java.tmpl, views/admin/AdminRolesView.java",
       "jcustos-vaadin/references/AuthenticationService.java.tmpl, security/services/MyAuthenticationService.java",
       "jcustos-vaadin-persistence/references/PersistentUserDirectory.java.tmpl, security/model/PersistentUserDirectory.java",

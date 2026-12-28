@@ -77,6 +77,17 @@ extensions' checks always apply.
 Only the fixed-password seed accounts of the development switch are stored
 past the policy, through a path of `InMemoryUserDirectory` itself.
 
+Since 00.87.00 (SL113, CWE-778) `addUser`, `deleteUser`, `assignRole` and
+`revokeRole` take the subject id of the acting administrator as last
+parameter (`actorId`) and audit it as `createdBy`, `deletedBy`, `assignedBy`
+and `revokedBy`. A `null` actor means "anonymous or system" in the audit
+events of `jCustos-core`; the signatures without `actorId` are the system's
+path (seed accounts, set-up scripts), and those of `deleteUser`,
+`assignRole` and `revokeRole` are deprecated. `UserCreated` and `UserDeleted`
+name the account by user name, `RoleAssigned` and `RoleRevoked` by its id.
+Until 00.86.00 all four events carried `null`, and two administrators could
+not be told apart in the audit trail.
+
 Since 00.85.00 (SB80, CWE-307) `Main` asks up to `MAX_LOGIN_PROMPTS`
 (3) times per start; a lockout, a shed check or the end of the input
 ends the prompts at once. The login throttle of this layer is the

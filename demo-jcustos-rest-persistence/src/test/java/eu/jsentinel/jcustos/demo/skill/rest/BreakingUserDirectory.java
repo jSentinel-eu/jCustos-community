@@ -52,8 +52,9 @@ final class BreakingUserDirectory implements UserDirectory {
 
   @Override
   public Result<User, UserDirectoryError> createUser(String username, String plaintextPassword,
-                                                     String name, Set<AuthorizationRole> roles) {
-    return delegate.createUser(username, plaintextPassword, name, roles);
+                                                     String name, Set<AuthorizationRole> roles,
+                                                     String actorId) {
+    return delegate.createUser(username, plaintextPassword, name, roles, actorId);
   }
 
   @Override
@@ -72,8 +73,8 @@ final class BreakingUserDirectory implements UserDirectory {
   }
 
   @Override
-  public Result<User, UserDirectoryError> deleteUser(Long id) {
-    return delegate.deleteUser(id);
+  public Result<User, UserDirectoryError> deleteUser(Long id, String actorId) {
+    return delegate.deleteUser(id, actorId);
   }
 
   @Override
@@ -82,13 +83,13 @@ final class BreakingUserDirectory implements UserDirectory {
   }
 
   @Override
-  public Result<User, UserDirectoryError> assignRole(Long id, AuthorizationRole role) {
-    return delegate.assignRole(id, role);
+  public Result<User, UserDirectoryError> assignRole(Long id, AuthorizationRole role, String actorId) {
+    return delegate.assignRole(id, role, actorId);
   }
 
   @Override
-  public Result<User, UserDirectoryError> revokeRole(Long id, AuthorizationRole role) {
-    return delegate.revokeRole(id, role);
+  public Result<User, UserDirectoryError> revokeRole(Long id, AuthorizationRole role, String actorId) {
+    return delegate.revokeRole(id, role, actorId);
   }
 
   @Override
