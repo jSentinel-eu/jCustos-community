@@ -337,7 +337,9 @@ policy with `rejectNewerPolicyVersions(false)` that accepts the new
 parameters (raised maximum, added algorithm) but still prefers the old
 ones, and increment the version only once every node runs it. A refusal for the newer version alone shows up as
 `VERIFICATION_FAILED_NEWER_POLICY_VERSION` in the WARN line
-`credential/verification-system-failure`, with both version numbers.
+`credential/verification-system-failure`, with both version numbers - throttled
+per type and key since 00.87.00, at most one line a minute with `suppressedSinceLastLine`
+(SC038).
 
 ## Second factors in a hardened project (00.86.00)
 

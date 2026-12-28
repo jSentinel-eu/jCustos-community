@@ -646,6 +646,43 @@ deploy.
 | Docs | `docs/dx/5-minute-setup-eventbus.md` section 5 (storing what was accepted), section 6 (the persistent stores of 00.87.00 and `purgeExpired` on earlier releases, SC027; the 503 answer and the request deadline of the bridge, SC028/SC029); `docs/operations/backup-and-restore.md` (the enterprise event storage changes its stored format in 00.87.00 - back it up before the upgrade); Javadoc of `ConsumePipeline`, the two SPIs and the new types. |
 | Tests | `ConsumePipelineAcceptTest` (10, new): a refusing sink on a fresh scope and on a scope at `5` with a tolerated gap leaves `hasSeen == false` and the original sequence, and the retry is accepted; a fresh scope whose first envelope is `50` (`new SequenceValidator(100, 10)`) is empty afterwards and accepts the retry and the next envelope (the blocker of the first review of this item); a throwing sink and an `Error` of the sink; a replay store without `forget` (`REPLAY_MARK_KEPT`, sequence kept, the next envelope passes); a later envelope committed inside the sink (`SEQUENCE_MOVED_ON`); a replay store that throws in `markSeen`, through `verifyAndAccept` and through `verify`; rejections never reach the sink. `ReplayStoreWithoutForgetContractTest` and `SequenceStoreWithoutClearContractTest` (testkit) run the contracts against stores that keep the defaults. |
 
+### Calibration profiles are written without following links and loaded only from a trusted file (SC036, decision SC036-D1)
+
+| Area | Change |
+|---|---|
+| `CalibrationProfileStore.save` (CWE-59, CWE-377, CWE-732) | Writes a temporary file with a random name (`.<profile>.<random>.tmp`, `rw-------` on POSIX) next to the profile, forces it to the device and moves it over the profile in one atomic step; the directory is synchronised afterwards on POSIX, a filesystem that cannot move atomically is refused (no non-atomic fallback), and the temporary file is removed when the write fails. Missing parent directories are created `rwx------` on POSIX. A symbolic link or another non-regular entry at the profile path is refused with `IllegalStateException` (`calibration/profile-refused: ...`). Keys and values are escaped as `Properties.store` escapes them, so a value with a line break and a name with `\`, `=` or `:` survive the round trip; a non-integer parameter value is refused. Until now `save` wrote through the fixed name `<profile>.tmp` with a writer that followed a link there: another account that could write the directory could have an arbitrary file of the service account overwritten with the profile, and the link itself was then moved to the profile path. |
+| `CalibrationProfileStore.load` (CWE-732, CWE-59) | Reads a profile only when it is a regular file with a single name, judged without following a link, on POSIX owned by the process user and not writable by group or others (reading may stay open - the profile is no secret), opened without following a link, compared by identity and size with the checked entry, and at most 16 KiB (`MAX_PROFILE_BYTES`) long; every `param.*` value must be an integer. A refused file ends in `IllegalStateException` with `calibration/profile-refused` (`REFUSED_CODE`); a missing file is still an `UncheckedIOException`. On a filesystem without POSIX attributes owner and permissions are not checked and a WARN line says so (JS-SEC-016). The rules are those of `PepperSourceFiles`, repeated here (decision SC036-D1, option b). |
+| `CalibrationProfile.requireWithin(minimum, maximum)` (new, experimental, CWE-1284) | Checks every parameter of a profile against the bounds of the provider (for PBKDF2 `Pbkdf2Defaults.minimumParameters()` / `maximumParameters()`) and answers `Result<CalibrationProfile, String>` with a message naming algorithm, parameter, value and bound. The store stays algorithm-neutral; a policy built through `DefaultPasswordHashPolicy.builder()` with the reference minimum refuses such defaults already (SB24). |
+| Docs | Javadoc of `CalibrationProfileStore` and `CalibrationProfile`; `README.md` (phase 2). |
+| Tests | `CalibrationProfileStoreTest` (19, of which 11 new in `FileTrust`): a link at the old fixed temporary name is not followed (the target keeps its content, the profile is a regular `rw-------` file); a link at the profile path is refused by `save`; no temporary file remains; parent directories are `rwx------`; a profile writable by group or others is refused, a world-readable one is loaded; a link and a hard link are refused by `load`; a 64 KiB profile is refused; escaped names and values survive the round trip and a line break injects no parameter; a non-integer parameter is refused by `save` and `load`; `requireWithin` refuses `i=1` against the PBKDF2 minimum of 210000. |
+
+### The context-aware password validator documents the copies it cannot erase (SC037, addition to SL036)
+
+| Area | Change |
+|---|---|
+| `ContextAwarePasswordValidator` (CWE-226) | The comparison under NFKC and `Locale.ROOT` came with SL036. The class comment no longer promises that only zeroed copies are used: the normaliser turns the borrowed `char[]` into a `String` in the original spelling, the folded password is a `String` as well, and neither can be erased (see "JVM memory honesty" on `PasswordNormalizer`); it also names the remaining limit of the folding (`İ`, U+0130, lowers to `i` + U+0307 under `Locale.ROOT`). No behaviour change. |
+| Tests | `ContextAwarePasswordFoldingTest` (+4 cases): a user name `Ivan` matches `ivan-secret-2026` and an e-mail local part `maria` matches `MARIA-x-2026-long` under `tr-TR`, `az-AZ`, `und` and `en-US`. |
+
+### Lasting system-side verification failures are logged once a minute per key (SC038, decision SC038-D1)
+
+| Area | Change |
+|---|---|
+| `DefaultPasswordHashingService` (CWE-779, CWE-400; sibling of RF03, incomplete throttling of SB19) | The WARN line `credential/verification-system-failure` of the failures that hang on a stored hash - `UNKNOWN_PEPPER_KEY`, `UNKNOWN_PROVIDER`, `UNSUPPORTED_ALGORITHM`, `UNSUPPORTED_FORMAT_VERSION`, `INVALID_PARAMETERS`, `PROVIDER_ERROR`, `PROVIDER_NOT_ACCEPTED`, `PEPPER_REQUIRED`, `PEPPER_KEY_NOT_ACCEPTED`, `DECODE_ERROR` of a given stored hash and `NEWER_POLICY_VERSION` - is throttled per failure type, provider id, pepper key id and, for a newer policy version, the stored version: the first line of each key passes at once, then at most one line a minute (decision SC038-D1, option b), and every line carries `suppressedSinceLastLine`. The table holds at most 64 keys; further keys share one overflow throttle. A shed verification and an unavailable pepper source keep their one line a second. Until now every such verification wrote a line: after the removal of a pepper key (`pepper-compromise.md`, step 1) every sign-in of every peppered account did, in the channel the playbooks tell the operator to watch. |
+| `ShedLogThrottle`, `SystemFailureLogThrottle` (new, package-private) | The throttle takes its interval; the keyed table is a new internal class. No public API changes. |
+| Docs | Javadoc of `DefaultPasswordHashingService` and `ShedLogThrottle`; `docs/security/credentials/playbooks/pepper-compromise.md`, `algorithm-compromise.md`, `audit-review-checklist.md`, `docs/security/credentials/standards/pkcs11-hsm-pepper-key.md`, `README.md`, `FEATURES.md`, the hardening skill templates (`docs/skills/claude/jcustos-*-hardening`). |
+| Tests | `SystemFailureLogThrottleTest` (6, new; real PBKDF2 pipeline, real pepper service, fixed nano clock, `RecordingSlf4jLogger`): 300 verifications of a hash under a removed pepper key give one line, the line after the interval reports `suppressedSinceLastLine=300`; a second missing key id is logged at once; a damaged stored hash and a refused newer policy version are throttled the same way, a missing hash, a mismatch and the dummy path stay unlogged; 100 missing key ids give 65 lines (64 keys and the overflow) and none more within the interval; the table never holds more than 64 keys. Five of the six fail when the throttle lets every line through. |
+
+### An e-mail verification link can be bound to the account's current address (SC039, decision SC039-D1)
+
+| Area | Change |
+|---|---|
+| `EmailVerificationService.consume(plainToken, addressStillCurrent)` (new, experimental, CWE-863, CWE-640) | Runs the adapter's `BiPredicate<SubjectId, String>` on the open link after the token was verified and before it is consumed. A link whose address is no longer the account's - the check answers `false` or throws (fail-closed, WARN `email-verification/address-check-failed` with the exception class) - is not consumed, stays open and is audited as `EmailVerificationRejected` with the new reason `ADDRESS_CHANGED`. Until now `consume(String)` redeemed a link for any address, and a refused request for a new address (throttled, store full) left the link for the old address open: an adapter that set "verified" on the account's current address after `consume` marked an address the holder never controlled. |
+| `EmailVerificationService.consume(String)` | Unchanged in behaviour, now `consume(plainToken, (subject, address) -> true)` and `@Deprecated(since = "00.87.00")` (decision SC039-D1, option a). |
+| `EmailVerificationRejected.Reason.ADDRESS_CHANGED` (new) | A refused address check was mapped to `ALREADY_USED` and would have looked like a replay; it is now its own reason. |
+| Adapter duty | The class comment, `revokeAll` and `request` state it: call `revokeAll(subject)` on every change of the account's address, independently of whether a link for the new address is requested; never derive "the current address is verified" from a consumed record without comparing the two. |
+| Docs | Javadoc of `EmailVerificationService`, `EmailVerificationRejected`, comment on the unreachable `CheckFailed` branch of `accountlifecycle.PasswordResetService`; `docs/security/credentials/playbooks/reset-abuse.md` (section 2a), `README.md`, `FEATURES.md`. |
+| Tests | `AccountLifecycleSingleUseCoreTest.Verification` (+3): after six accepted requests for `old@example.org` the request for `new@example.net` is throttled, `consume(L1, ...)` with a check for the new address is empty, `L1` still validates, no `EmailVerified` is published and the refusal is `ADDRESS_CHANGED` for `alice` and the hash of `L1`; with a check for the old address it is consumed once, the second consume is `ALREADY_USED`; `revokeAll` on an address change closes the link (`RETIRED`); a check that throws consumes nothing. |
+
 ### The abuse detection counts an IPv6 client for its /64 (SL033)
 
 | Area | Change |
@@ -655,7 +692,7 @@ deploy.
 | Docs | Javadoc of `InMemoryAbuseDetectionService`, `AbuseLimitsPolicy.defaults()` and `AddressBucket`; `docs/security/credentials/playbooks/reset-abuse.md` (section "Throttle"), `docs/security/deployment/cluster.md` (abuse detection per node). |
 | Tests | `InMemoryAbuseDetectionServiceIpv6PrefixTest` (7, new, `jCustos-core`): 400 reset requests for 400 accounts from 400 addresses of one /64 - 30 pass, the block event names `2001:db8:0:1::/64`; two /64 keep two budgets; five spellings of one address share a counter; IPv4 stays exact and an IPv4-mapped address shares its counter; /128 restores one budget per address, /48 joins two /64, a length outside 32 to 128 is refused; an address text of 10 000 characters keeps a bounded key; the same through a real `PasswordResetService`. `DemoLoginIpv6PrefixTest` (1, new, `demo-rest`): 200 sign-ins for 200 accounts through a trusted loopback proxy, each with another `X-Forwarded-For` of one /64 - 120 reach the password check, 80 are answered `429`. Six of the seven core tests fail against the code before the fix. |
 
-### The pattern monitor forgets a purged key completely (SL048)
+### The pattern monitor forgets a purged key completely (SL048, also closes SC035)
 
 | Area | Change |
 |---|---|
@@ -2600,6 +2637,9 @@ maintainer's confirmation:
 | SC097-D1 (`ef33ae33`) | Does the list of pending revocations for restored sessions appear as a number of its own in a diagnosis? | (a) No, log lines only; no new public API (recommended, proposed) |
 | SC098-D1 (`25f964bd`) | Which message does the security key show when the pending login is no longer valid? | (a) A new key `jcustos.webauthn.second-factor.login-expired`, the text of the TOTP and recovery-code components (recommended, proposed) |
 | SC099-D1 (`314e41bc`) | How is an incomplete teardown of a current-session logout reported? | (a) The WARN line `logout/teardown-incomplete` with the failed steps; no new audit event (recommended, proposed) |
+| SC036-D1 (`f6740d1a`) | Are the file rules of the calibration profile moved into a shared helper or repeated in `CalibrationProfileStore`? | (b) Repeated in the store, as for the bootstrap token file and the storage tree; merging the copies is a refactoring of its own (recommended, proposed) |
+| SC038-D1 (`af2dfb5f`) | Which interval applies to the throttled line of lasting system-side verification failures? | (b) One minute per key for the states that hang on a stored hash; a shed and an unavailable pepper source keep one second (recommended, proposed) |
+| SC039-D1 (`c8867aee`) | Is `EmailVerificationService.consume(String)` without an address check deprecated? | (a) Yes, `@Deprecated(since = "00.87.00")`, not for removal; a flow without an account address passes `(subject, address) -> true` (recommended, proposed) |
 
 ## Upgrading
 
@@ -4360,6 +4400,25 @@ deploying, check:
   called last. A failing step no longer stops the others; the first failure still reaches the
   caller, but only after the teardown. Custom `VaadinLogoutGateway` implementations that relied
   on `invalidateHttpSession()` running before `closeVaadinSession()` have to be checked.
+- **Calibration profiles (SC036), behaviour change.** `CalibrationProfileStore.load` refuses a
+  profile that is a symbolic link, has a second name, belongs to another account, is writable by
+  group or others, is larger than 16 KiB or has a non-integer parameter
+  (`IllegalStateException`, `calibration/profile-refused`, or `IllegalArgumentException`);
+  `save` refuses a symbolic link at the profile path and writes the file `rw-------`. Give an
+  existing profile to the service account with `chmod 600` (or `644`); a profile produced under
+  an operator account is handed to the service account before the start. Check a loaded profile
+  with `CalibrationProfile.requireWithin(...)` before it becomes the defaults of a policy.
+- **System-side verification log lines (SC038), behaviour change.** `credential/verification-system-failure`
+  is now throttled for every system-side outcome: at most one line a minute per failure type,
+  provider id, pepper key id and stored policy version, each with `suppressedSinceLastLine`
+  (sheds and an unavailable pepper source: one a second, as before). Log-based alerting that
+  counted lines has to sum `suppressedSinceLastLine` or count the audit event
+  `CredentialVerificationFailed`.
+- **E-mail verification (SC039), new reason and deprecation.** `EmailVerificationRejected.Reason`
+  has the new value `ADDRESS_CHANGED`: an exhaustive `switch` over it in own code needs a branch.
+  `EmailVerificationService.consume(String)` is deprecated; consume through
+  `consume(token, (subject, address) -> ...)` with a check of the account's current address and
+  call `revokeAll(subject)` on every address change.
 - **Restored sessions (SC097).** With session persistence or replication, configure
   `.sessions(s -> s.storeBacked(...))`; without a store a restored session of a logged-out subject
   ends only at its next checked request on the node that holds it. For 24 hours after a logout

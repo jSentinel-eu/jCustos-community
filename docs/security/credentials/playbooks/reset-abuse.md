@@ -73,6 +73,11 @@ from that version on.
   `PasswordResetService.withAbuseDetection(...)` and admits it
   itself; in the second case the adapter must not record
   `RESET_REQUEST` outcomes a second time.
+- `AbusePatternMonitor` is an in-memory detector per node (see
+  `docs/security/deployment/cluster.md`). Call `purgeIdle(now)` from a
+  regular retention sweep; the purge and the capacity bound act on the
+  same structure, so a purged key leaves nothing behind (since
+  V00.87.00, SL048 / SC035).
 - Since V00.84.30 (SB02, CWE-367) an attempt is admitted with
   `admit`, which decides and counts in one step, and reported back
   exactly once with `complete(context, outcome)` - or with
@@ -282,7 +287,15 @@ from that version on.
   account first (an unknown account gets the same public answer and
   never reaches the service), configure the throttle or throttle per
   subject and per client address itself, and answer the client the
-  same way for every outcome (CWE-203). For "forgot password" over a
+  same way for every outcome (CWE-203). For the e-mail verification
+  it also owes the address binding (SC039, since 00.87.00): call
+  `revokeAll(subject)` on every change of the account's address - a
+  throttled or refused request for the new address leaves the link for
+  the old one open - and consume with
+  `consume(token, (subject, address) -> …)`, which refuses a link whose
+  address is no longer the account's (audited as `ADDRESS_CHANGED`, the
+  link stays open). Never mark the current address as verified from a
+  consumed record without comparing the two. For "forgot password" over a
   credential store, `credential.reset.PasswordResetService` remains
   the preferred service.
 - Since V00.86.00 (ER07-B) both services keep their links on the

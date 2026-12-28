@@ -34,7 +34,11 @@ non-zero means a broken audit path, not a quiet system. System-side
 verification failures (damaged stored hash, unknown provider or pepper
 key, provider error, KDF limiter rejection) are also logged at WARN as
 `credential/verification-system-failure`, whether the events are on or
-not.
+not. The line is throttled and carries `suppressedSinceLastLine`: a shed
+verification and an unavailable pepper source at most once a second,
+the failures that hang on a stored hash at most once a minute per type,
+provider id, pepper key id and stored policy version (SC038, since
+00.87.00). Count with the events, not with the lines.
 
 **Field names (ER34, since 00.87.00):** in the `LoggingAuditSink` line the
 account an event is about is always the first field and always named

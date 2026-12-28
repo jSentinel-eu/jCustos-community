@@ -45,6 +45,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BiPredicate;
 
 import static java.util.Objects.requireNonNull;
 
@@ -65,8 +66,9 @@ import static java.util.Objects.requireNonNull;
  *   <li>{@link #validate(String) validate(plain)} — looks the
  *       token up; returns the record only when live, in this
  *       tenant, neither consumed nor retired, not expired.</li>
- *   <li>{@link #consume(String) consume(plain)} — marks the token
- *       consumed exactly once, retires every other token of the
+ *   <li>{@link #consume(String, BiPredicate) consume(plain, addressStillCurrent)} — checks
+ *       that the address the token confirms is still the account's address, then marks the
+ *       token consumed exactly once, retires every other token of the
  *       subject and emits {@link EmailVerified}.</li>
  * </ol>
  *
@@ -108,6 +110,24 @@ import static java.util.Objects.requireNonNull;
  * subject and per client address itself. The answer to the client is the
  * same for an issued link and for every {@link TokenRequestRefusal}
  * (CWE-203).</p>
+ *
+ * <p><strong>Address changes (SC039, CWE-863, CWE-640, since 00.87.00).</strong> A link
+ * confirms {@link EmailVerificationTokenRecord#email()} for
+ * {@link EmailVerificationTokenRecord#subjectId()} - the address it was issued for, not the
+ * address the account holds when the link is opened. A refused request (throttled, store full)
+ * leaves the subject's open link valid, so after an address change the link for the old
+ * address can still be consumed. The adapter therefore</p>
+ * <ul>
+ *   <li>calls {@link #revokeAll(SubjectId)} on every change of the account's address, before
+ *       and independently of whether it requests a link for the new address, and</li>
+ *   <li>consumes through {@link #consume(String, BiPredicate)} with a check that the address
+ *       is still the account's address; a link for an address that is no longer current is
+ *       refused, audited as {@link EmailVerificationRejected.Reason#ADDRESS_CHANGED} and stays
+ *       open.</li>
+ * </ul>
+ * <p>It never derives "the current address is verified" from a consumed record without
+ * comparing the two. Up to and including 00.86.00 the service offered only
+ * {@link #consume(String)}, which consumes a link for any address.</p>
  */
 @ExperimentalJCustosApi
 public final class EmailVerificationService implements HasLogger {
@@ -187,7 +207,9 @@ public final class EmailVerificationService implements HasLogger {
    * and {@link AbuseDecision.RequireAdditionalCheck} refuse the request with
    * {@link TokenRequestRefusal.Throttled}: no token is minted, the subject's
    * open link stays valid and nothing is sent; since 00.86.00 the refusal is
-   * audited ({@link EmailVerificationRejected.Reason#THROTTLED}).
+   * audited ({@link EmailVerificationRejected.Reason#THROTTLED}). On an address
+   * change, call {@link #revokeAll(SubjectId)} first: a throttled request for the
+   * new address leaves the link for the old one open (SC039).
    * {@link AbuseDecision.Delay} lets the request pass; the pause is the
    * adapter's to apply. The service reports every admitted request back
    * through {@link AbuseDetectionService#complete} (or
@@ -240,7 +262,10 @@ public final class EmailVerificationService implements HasLogger {
    * links answers {@link TokenRequestRefusal.CapacityExceeded} instead of
    * throwing. A refused request changes nothing - no token, no notification,
    * and the subject's open link stays valid - and is audited as
-   * {@link EmailVerificationRejected} (since 00.86.00).</p>
+   * {@link EmailVerificationRejected} (since 00.86.00). When the request follows
+   * a change of the account's address, call {@link #revokeAll(SubjectId)} before
+   * it, so that a refused request does not leave the link for the old address
+   * open (SC039).</p>
    *
    * @param subjectId     subject whose email is being verified, resolved
    *                      from an existing account; non-null
@@ -324,17 +349,62 @@ public final class EmailVerificationService implements HasLogger {
   /**
    * Marks the token consumed exactly once, emits {@link EmailVerified}
    * and a {@link JCustosNotification.Kind#EMAIL_VERIFIED}
-   * notification.
+   * notification - without checking the address.
    *
    * <p>Since 00.86.00 (ER07-B) the verification retires the subject's other open
    * links in the same store step, and a refused token is audited as
    * {@link EmailVerificationRejected}.</p>
    *
+   * <p><strong>The result confirms {@code record.email()} for
+   * {@code record.subjectId()} only</strong> (SC039): it says nothing about the
+   * address the account holds now. Prefer
+   * {@link #consume(String, BiPredicate)}; an adapter that uses this method
+   * compares {@code record.email()} with the account's address itself before it
+   * marks anything as verified. It is the same as
+   * {@code consume(plainToken, (subject, address) -> true)}.</p>
+   *
    * @param plainToken plain token; null/blank yields empty
    * @return consumed record on the successful transition, empty
    *         otherwise
+   * @deprecated since 00.87.00 (SC039, decision SC039-D1): use
+   *             {@link #consume(String, BiPredicate)} with a check of the
+   *             account's current address; a flow without an account address
+   *             passes {@code (subject, address) -> true} to say so
    */
+  @Deprecated(since = "00.87.00")
   public Optional<EmailVerificationTokenRecord> consume(String plainToken) {
+    return consume(plainToken, (subject, address) -> true);
+  }
+
+  /**
+   * Marks the token consumed exactly once if {@code addressStillCurrent} accepts
+   * the subject and the address the link confirms, emits {@link EmailVerified}
+   * and a {@link JCustosNotification.Kind#EMAIL_VERIFIED} notification (SC039,
+   * CWE-863, CWE-640).
+   *
+   * <p>The check runs after the token was verified and before it is consumed, on
+   * the open link only. A refusal - the check answers {@code false} or throws -
+   * consumes nothing: the link stays open, can still be consumed once the
+   * address is current again, and the refusal is audited as
+   * {@link EmailVerificationRejected.Reason#ADDRESS_CHANGED}. A check that
+   * throws is logged as {@code email-verification/address-check-failed} with
+   * the class of the exception only. The other links of the subject are retired
+   * only by a successful verification.</p>
+   *
+   * <p>A typical check looks the account up by the subject id and compares its
+   * current address: {@code (subject, address) -> accounts.find(subject)
+   * .map(account -> account.email().equalsIgnoreCase(address)).orElse(false)}.</p>
+   *
+   * @param plainToken          plain token; null/blank yields empty
+   * @param addressStillCurrent whether {@code address} is still the address of
+   *                            the account of {@code subject}; non-null
+   * @return consumed record on the successful transition, empty otherwise
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Optional<EmailVerificationTokenRecord> consume(
+      String plainToken, BiPredicate<SubjectId, String> addressStillCurrent) {
+    requireNonNull(addressStillCurrent, "addressStillCurrent must not be null");
     Instant now = clock.instant();
     refusalAudit.sweepIfDue(now);
     if (plainToken == null || plainToken.isBlank()) {
@@ -343,7 +413,8 @@ public final class EmailVerificationService implements HasLogger {
     }
     Result<EmailVerificationToken, RedeemRefusal<EmailVerificationToken>> redeemed;
     try (SecretValue presented = SecretValue.ofString(plainToken)) {
-      redeemed = links.redeem(tenant, presented);
+      redeemed = links.redeem(tenant, presented,
+          record -> addressIsCurrent(addressStillCurrent, record));
     }
     if (redeemed instanceof Result.Failure<EmailVerificationToken,
         RedeemRefusal<EmailVerificationToken>> refused) {
@@ -359,6 +430,18 @@ public final class EmailVerificationService implements HasLogger {
     return Optional.of(record);
   }
 
+  /** SC039: asks the adapter's check; a check that throws refuses (fail-closed). */
+  private boolean addressIsCurrent(BiPredicate<SubjectId, String> addressStillCurrent,
+                                   EmailVerificationToken record) {
+    try {
+      return addressStillCurrent.test(new SubjectId(record.owner().key()), record.email());
+    } catch (RuntimeException checkFailed) {
+      logger().warn("email-verification/address-check-failed: the address check threw {};"
+          + " the link was not consumed", checkFailed.getClass().getName());
+      return false;
+    }
+  }
+
   /** Audits a refused verification with its reason (ER07-B, CWE-778). */
   private void auditRefusedVerification(RedeemRefusal<EmailVerificationToken> refusal,
                                         Instant now) {
@@ -369,8 +452,9 @@ public final class EmailVerificationService implements HasLogger {
           EmailVerificationRejected.Reason.UNKNOWN_TOKEN;
       case RedeemRefusal.Mismatch<EmailVerificationToken> mismatch ->
           EmailVerificationRejected.Reason.UNKNOWN_TOKEN;
+      // SC039: the only check is the address check of consume(String, BiPredicate)
       case RedeemRefusal.CheckFailed<EmailVerificationToken> checkFailed ->
-          EmailVerificationRejected.Reason.ALREADY_USED;
+          EmailVerificationRejected.Reason.ADDRESS_CHANGED;
       case RedeemRefusal.AlreadyUsed<EmailVerificationToken> used ->
           EmailVerificationRejected.Reason.ALREADY_USED;
       case RedeemRefusal.Expired<EmailVerificationToken> expired ->
@@ -385,6 +469,10 @@ public final class EmailVerificationService implements HasLogger {
 
   /**
    * Retires every open token of {@code subjectId} in this service's tenant.
+   *
+   * <p>Call it on every change of the account's address (SC039), before and
+   * independently of a request for a link to the new address: a throttled or
+   * refused request leaves the link for the old address open.</p>
    *
    * @param subjectId subject; non-null
    * @return number of tokens retired

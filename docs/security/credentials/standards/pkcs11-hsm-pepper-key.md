@@ -297,7 +297,10 @@ jCustos fails closed without counting a failed attempt:
   `VerificationUnavailable`;
 - the pipeline logs `credential/verification-system-failure` at WARN at
   most once per second, the source `pepper/keystore-rejected` at most once
-  per ten seconds, with the key id and the exception class only.
+  per ten seconds, with the key id and the exception class only. (A key
+  id the source does not hold, `UNKNOWN_PEPPER_KEY`, is a lasting state of
+  the stored hash; its line appears at most once a minute per key id,
+  SC038.)
 
 The pipeline records the failure itself, so the outcome holds even for a
 third-party `PasswordHashProvider` that folds the exception into a

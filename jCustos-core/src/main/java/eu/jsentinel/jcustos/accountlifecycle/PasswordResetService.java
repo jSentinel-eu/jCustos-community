@@ -399,6 +399,8 @@ public final class PasswordResetService implements HasLogger {
           PasswordResetRejected.Reason.UNKNOWN_SELECTOR;
       case RedeemRefusal.Mismatch<BasicSingleUseToken> mismatch ->
           PasswordResetRejected.Reason.VERIFIER_MISMATCH;
+      // unreachable today: redeem runs without a check, a reset record carries no address
+      // (SC039); a check added later chooses its reason here deliberately
       case RedeemRefusal.CheckFailed<BasicSingleUseToken> checkFailed ->
           PasswordResetRejected.Reason.NOT_ISSUED;
       case RedeemRefusal.AlreadyUsed<BasicSingleUseToken> used ->

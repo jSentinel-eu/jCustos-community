@@ -346,6 +346,67 @@ class AccountLifecycleSingleUseCoreTest {
           events(EmailVerificationRejected.class).getLast().reason());
       assertTrue(service(store).consume(plain).isPresent(), "the link still works at home");
     }
+
+    @Test
+    @DisplayName("SC039: a link for an address that is no longer current is refused as ADDRESS_CHANGED and stays open")
+    void staleAddressIsRefusedAndLinkStaysOpen() {
+      EmailVerificationService service = service(store).withAbuseDetection(
+          new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), audit));
+      EmailVerificationService.IssuedToken last = null;
+      Result<EmailVerificationService.IssuedToken, TokenRequestRefusal> result =
+          service.request(ALICE, "old@example.org", TTL, "192.0.2.1");
+      for (int i = 0; result.isSuccess() && i < 50; i++) {
+        last = result.getOrThrow();
+        result = service.request(ALICE, "old@example.org", TTL, "192.0.2.1");
+      }
+      String l1 = last.plainToken();
+      // the account's address changes; the request for the new address is throttled
+      assertInstanceOf(TokenRequestRefusal.Throttled.class,
+          refusal(service.request(ALICE, "new@example.net", TTL, "192.0.2.1")));
+      int verifiedBefore = events(EmailVerified.class).size();
+
+      assertTrue(service.consume(l1, (subject, address) -> address.equals("new@example.net"))
+          .isEmpty());
+      assertTrue(service.validate(l1).isPresent(), "a refused check leaves the link open");
+      assertEquals(verifiedBefore, events(EmailVerified.class).size());
+      EmailVerificationRejected rejected = events(EmailVerificationRejected.class).getLast();
+      assertEquals(EmailVerificationRejected.Reason.ADDRESS_CHANGED, rejected.reason());
+      assertEquals("alice", rejected.subjectId());
+      assertEquals(last.record().tokenHash(), rejected.tokenHash());
+
+      EmailVerificationTokenRecord consumed = service.consume(l1,
+          (subject, address) -> subject.equals(ALICE) && address.equals("old@example.org"))
+          .orElseThrow();
+      assertEquals("old@example.org", consumed.email());
+      assertTrue(service.consume(l1, (subject, address) -> true).isEmpty());
+      assertEquals(EmailVerificationRejected.Reason.ALREADY_USED,
+          events(EmailVerificationRejected.class).getLast().reason());
+    }
+
+    @Test
+    @DisplayName("SC039: revokeAll on an address change closes the link for the old address")
+    void revokeAllOnAddressChangeClosesTheLink() {
+      EmailVerificationService service = service(store);
+      String l1 = service.request(ALICE, "old@example.org", TTL).plainToken();
+      assertEquals(1, service.revokeAll(ALICE));
+      assertTrue(service.consume(l1, (subject, address) -> true).isEmpty());
+      assertEquals(EmailVerificationRejected.Reason.RETIRED,
+          events(EmailVerificationRejected.class).getLast().reason());
+    }
+
+    @Test
+    @DisplayName("SC039: an address check that throws consumes nothing and is refused")
+    void failingAddressCheckLeavesLinkOpen() {
+      EmailVerificationService service = service(store);
+      String l1 = service.request(ALICE, "old@example.org", TTL).plainToken();
+      assertTrue(service.consume(l1, (subject, address) -> {
+        throw new IllegalStateException("account store down");
+      }).isEmpty());
+      assertTrue(service.validate(l1).isPresent(), "the link stays open");
+      assertEquals(EmailVerificationRejected.Reason.ADDRESS_CHANGED,
+          events(EmailVerificationRejected.class).getLast().reason());
+      assertTrue(service.consume(l1, (subject, address) -> true).isPresent());
+    }
   }
 
   private static <T> TokenRequestRefusal refusal(Result<T, TokenRequestRefusal> result) {

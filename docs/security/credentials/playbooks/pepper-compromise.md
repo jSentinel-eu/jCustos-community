@@ -40,9 +40,14 @@ account whose stored hash is peppered with it:
   `VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY`, not "temporarily
   unavailable" - so the caller counts a failed attempt and the
   brute-force lock-out follows after a few of them;
-- every such attempt logs a WARN line
-  `credential/verification-system-failure` with the pepper key id, a
-  noise that hides real system failures in the same channel;
+- the attempts log a WARN line
+  `credential/verification-system-failure` with the pepper key id:
+  since 00.87.00 (SC038) the first one at once and then at most one line
+  a minute per pepper key id, with the number suppressed since the
+  previous line in `suppressedSinceLastLine` (up to 00.86.00 one line per
+  attempt, a noise that hid real system failures in the same channel).
+  Counts per account come from the audit event
+  `CredentialVerificationFailed`, not from the WARN line;
 - nothing is ever re-encoded, because only a successful verification
   yields the password for the new hash;
 - the password change refuses the current password

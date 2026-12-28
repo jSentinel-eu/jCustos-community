@@ -1374,7 +1374,7 @@ method the index lists as guarded.
 | Type | Module / package | Purpose |
 |---|---|---|
 | `PasswordResetTokenRecord`, `PasswordResetService` | `jCustos-core/.../accountlifecycle` | Phase 2c + 7a. Single-use hash-only reset tokens; tenant-scoped `request` / `validate` / `consume`. 00.86.00 (ER07-B): the service runs on the single-use token core (`SingleUseTokenStore`, e.g. `InMemorySingleUseTokenStore`), audits refusals as `PasswordResetRejected` and is deprecated in favour of `credential.reset.PasswordResetService` (no removal scheduled). The earlier `PasswordResetTokenStore` and its constructors were removed in 00.86.00 (RF08-D3). |
-| `EmailVerificationTokenRecord`, `EmailVerificationService` | `jCustos-core/.../accountlifecycle` | Phase 2c + 7a. Same lifecycle as password reset, carries the verified email on the record. 00.86.00 (ER07-B): runs on the single-use token core with `EmailVerificationToken` records and audits refusals as `EmailVerificationRejected`. The earlier `EmailVerificationTokenStore` and its constructors were removed in 00.86.00 (RF08-D3). |
+| `EmailVerificationTokenRecord`, `EmailVerificationService` | `jCustos-core/.../accountlifecycle` | Phase 2c + 7a. Same lifecycle as password reset, carries the verified email on the record. 00.86.00 (ER07-B): runs on the single-use token core with `EmailVerificationToken` records and audits refusals as `EmailVerificationRejected`. 00.87.00 (SC039, CWE-863): a link confirms the address it was issued for, not the account's current one - consume with `consume(token, (subject, address) -> …)`, which refuses a link for an address that is no longer current (`ADDRESS_CHANGED`, the link stays open), and call `revokeAll(subject)` on every address change; `consume(String)` is deprecated. The earlier `EmailVerificationTokenStore` and its constructors were removed in 00.86.00 (RF08-D3). |
 | `JCustosNotificationSender` + `LoggingNotificationSender`, `JCustosNotification` + `Kind` enum | `jCustos-core/.../accountlifecycle` | Phase 7a. Notification dispatcher — apps plug in mail / SMS / log transport. Default sender logs `NOTIFY type=…` lines. |
 | `BootstrapStateStore` + `StoreBackedBootstrapStateService` | `jCustos-core/.../bootstrap` | Phase 2b + 4b. Tenant-scoped "is the system bootstrapped?" state with idempotent `markCompleted`. Since 00.87.00 (ER38) both bootstrap-state services implement `BootstrapStateTracker`, which `BootstrapStartup` and `InitialAdminBootstrapService` accept; the latter records the completion once the first administrator exists. `BootstrapStateService` built with a `BootstrapStateStore` keeps the set-up closed after a recorded completion even when no administrator is left; `reset()` is audited as `BootstrapStateReset`. The persistence demos (`demo-jcustos-*-persistence`, `demo-jcustos-*-hardening`) and the `BootstrapWiring` templates of the persistence skills build it with `EclipseStoreJCustosStorage.bootstrapStateStore()`; the in-memory demos keep the two-argument constructor, which writes no record. Start an installation set up before 00.87.00 through `BootstrapStateService`: `StoreBackedBootstrapStateService.hasAdministrator()` reports the record, not the accounts, so `BootstrapStartup` cannot add the missing record through it. |
 
@@ -1576,7 +1576,13 @@ Headlines:
   with Unicode normalisation, post-KDF HMAC-SHA-256 pepper with
   rotation (`PepperReference`, `PEPPER_KEY_ROTATED` rehash reason),
   policy-version / format-version rejection lists, operator-driven
-  `Pbkdf2ParameterCalibrator` with reproducible persisted profiles,
+  `Pbkdf2ParameterCalibrator` with reproducible persisted profiles
+  (since 00.87.00, SC036, `CalibrationProfileStore` writes them owner-only
+  through a random temporary file and an atomic move, refuses a symbolic
+  link at the profile path, and loads only a regular file of the process
+  user that group and others cannot write, at most 16 KiB, integer
+  parameters only; check a loaded profile with
+  `CalibrationProfile.requireWithin(minimum, maximum)`),
   four new `AuditEvent` variants and a sink-failure-tolerant
   `CredentialAuditPublisher`. Until 00.84.20 nothing constructed the
   publisher, so `CredentialVerificationSucceeded`,
@@ -1590,9 +1596,10 @@ Headlines:
   audit service), login code passes it to
   `ConstantCostCredentialCheck.verify(storedHash, password, pipeline,
   publisher, username, clientAddress)` and calls `publishRehash(...)`
-  after a replaced hash, and `DefaultPasswordHashingService` logs every
-  system-side verification failure as
-  `credential/verification-system-failure` and reports every outcome to
+  after a replaced hash, and `DefaultPasswordHashingService` logs
+  system-side verification failures as
+  `credential/verification-system-failure` - throttled, with the number
+  suppressed in between (SC038) - and reports every outcome to
   an optional `CredentialVerificationObserver`.
 - **Phase 3** – Persistence-neutral `CredentialStore` with
   compare-and-swap updates, eight-state `CredentialLifecycleService`

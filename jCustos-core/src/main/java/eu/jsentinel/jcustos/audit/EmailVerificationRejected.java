@@ -79,7 +79,14 @@ public record EmailVerificationRejected(
      * The link was displaced by a newer link of the subject, retired by the verification with
      * another link of the subject, or retired by the application.
      */
-    RETIRED
+    RETIRED,
+    /**
+     * The link confirms an address that is no longer the account's address, or the check of
+     * the address failed; the link stays open (SC039, CWE-863, CWE-640).
+     *
+     * @since 00.87.00
+     */
+    ADDRESS_CHANGED
   }
 
   /** Validates the record components. */

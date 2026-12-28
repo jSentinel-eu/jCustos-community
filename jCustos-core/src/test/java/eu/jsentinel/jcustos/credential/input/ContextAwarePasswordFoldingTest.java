@@ -78,6 +78,20 @@ class ContextAwarePasswordFoldingTest {
   }
 
   @ParameterizedTest(name = "under {0}")
+  @ValueSource(strings = {"tr-TR", "az-AZ", "und", "en-US"})
+  @DisplayName("SC037: a capital I on the side of the user name and an upper-case e-mail local part are found")
+  void comparisonSideAndLocalPart(String locale) {
+    PasswordContext ivan = new PasswordContext("Ivan", Optional.empty(), Optional.empty(),
+        TenantId.DEFAULT, Set.of());
+    assertEquals(rejected(PasswordInputViolation.CONTAINS_USERNAME),
+        validateUnder(locale, "ivan-secret-2026", ivan));
+    PasswordContext maria = PasswordContext.fromEmail(
+        "bob", "maria@initech.example", TenantId.DEFAULT, Set.of());
+    assertEquals(rejected(PasswordInputViolation.CONTAINS_EMAIL_LOCAL_PART),
+        validateUnder(locale, "MARIA-x-2026-long", maria));
+  }
+
+  @ParameterizedTest(name = "under {0}")
   @ValueSource(strings = {"und", "tr-TR"})
   @DisplayName("a full-width user name and a ligature spelling of a forbidden term are found")
   void compatibilitySpellings(String locale) {

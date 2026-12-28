@@ -70,7 +70,12 @@ Since 00.84.30 a refusal caused by the newer version alone is reported
 internally as `VERIFICATION_FAILED_NEWER_POLICY_VERSION`, and the WARN line
 `credential/verification-system-failure` names the envelope's and the
 active policy version, so a lock-out by a rollback can be told apart from
-a wave of wrong passwords. Turning the refusal off is an explicit
+a wave of wrong passwords. Since 00.87.00 (SC038) the line is throttled per
+stored policy version and provider: the first one appears at once, then at
+most one a minute with the number suppressed in `suppressedSinceLastLine`;
+the same holds for `UNKNOWN_PROVIDER` and the other system-side failures
+after a provider was removed. Count affected accounts from the audit event
+`CredentialVerificationFailed`, not from the WARN lines. Turning the refusal off is an explicit
 decision: leave `rejectNewerPolicyVersions` at its default `true` where no
 node may accept a hash from a policy it does not know. With `false`, a
 single version can still be refused with `rejectPolicyVersion(n)`.
@@ -204,7 +209,9 @@ envelopes once a verification has rehashed them.
 - [ ] Deploy the new policy.
 - [ ] Watch for `VERIFICATION_FAILED_NEWER_POLICY_VERSION` in the
       `credential/verification-system-failure` WARN lines; it means a
-      node refuses hashes of the new policy version.
+      node refuses hashes of the new policy version. The line appears
+      at most once a minute per stored version, with
+      `suppressedSinceLastLine` (SC038).
 - [ ] Optionally force `MUST_CHANGE` via the mass helper, with
       `EmergencyPolicyOverride.Reason.ALGORITHM_COMPROMISE`.
 - [ ] Track the rehash audit stream until the old-algorithm count

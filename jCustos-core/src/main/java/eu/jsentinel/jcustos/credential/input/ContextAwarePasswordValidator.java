@@ -50,9 +50,20 @@ import java.util.Objects;
  * folded with {@link PasswordNormalizer#comparisonForm(CharSequence)}
  * (NFKC, then lower case under {@link java.util.Locale#ROOT}), the folding
  * the blocklist comparison uses. A value that folds to blank text is
- * skipped. The borrowed {@code char[]} copy is zeroed in a {@code finally}
- * block (CWE-226); the folded password is a {@code String}, with the
- * JVM-memory caveat documented on {@link PasswordNormalizer}.</p>
+ * skipped. The {@code char[]} copy the validator borrows from the
+ * {@link SecretValue} is zeroed in a {@code finally} block. The comparison
+ * itself cannot avoid {@code String} copies (SC037, CWE-226): the
+ * normaliser turns its input into a {@code String} in the original
+ * spelling, and the folded password is one as well. Neither can be erased;
+ * both stay on the heap until the garbage collector reclaims them - see
+ * "JVM memory honesty" on {@link PasswordNormalizer}. Up to and including
+ * 00.86.00 this comment promised that only zeroed copies were used.</p>
+ *
+ * <p>The folding is that of {@code comparisonForm}: under
+ * {@link java.util.Locale#ROOT} the dotted capital {@code İ} (U+0130)
+ * lowers to {@code i} followed by U+0307, so a user name {@code İlker}
+ * does not match a password {@code ilker-…}. The blocklist comparison
+ * shares this property.</p>
  *
  * <p>Up to and including 00.86.00 the comparison used
  * {@link String#toLowerCase()} under the JVM's default locale and no
@@ -94,23 +105,23 @@ public final class ContextAwarePasswordValidator {
     char[] chars = secret.asChars();
     try {
       // SL036 (CWE-178, CWE-176): locale-independent, compatibility-folded comparison form.
-      String lowered = PasswordNormalizer.comparisonForm(CharBuffer.wrap(chars));
-      if (containsCaseInsensitive(lowered, context.username())) {
+      String folded = PasswordNormalizer.comparisonForm(CharBuffer.wrap(chars));
+      if (containsCaseInsensitive(folded, context.username())) {
         return new PasswordInputValidationResult.Rejected(
             PasswordInputViolation.CONTAINS_USERNAME);
       }
       if (context.emailLocalPart().isPresent()
-          && containsCaseInsensitive(lowered, context.emailLocalPart().get())) {
+          && containsCaseInsensitive(folded, context.emailLocalPart().get())) {
         return new PasswordInputValidationResult.Rejected(
             PasswordInputViolation.CONTAINS_EMAIL_LOCAL_PART);
       }
       if (context.emailDomain().isPresent()
-          && containsCaseInsensitive(lowered, context.emailDomain().get())) {
+          && containsCaseInsensitive(folded, context.emailDomain().get())) {
         return new PasswordInputValidationResult.Rejected(
             PasswordInputViolation.CONTAINS_EMAIL_DOMAIN);
       }
       for (String term : context.forbiddenTerms()) {
-        if (containsCaseInsensitive(lowered, term)) {
+        if (containsCaseInsensitive(folded, term)) {
           return new PasswordInputValidationResult.Rejected(
               PasswordInputViolation.CONTAINS_FORBIDDEN_TERM);
         }

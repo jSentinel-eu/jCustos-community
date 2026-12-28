@@ -59,6 +59,7 @@ import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProviderReg
 import eu.jsentinel.jcustos.credential.password.provider.PasswordNotRepresentableException;
 import eu.jsentinel.jcustos.credential.password.provider.ResourceEstimate;
 import eu.jsentinel.jcustos.credential.password.rehash.RehashDecisionEngine;
+import org.slf4j.Logger;
 
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -66,6 +67,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.LongSupplier;
 
 /**
  * Reference {@link PasswordHashingService}.
@@ -209,9 +211,19 @@ import java.util.Set;
  * an undecodable stored hash (not a missing or blank one), an unsupported
  * format version or algorithm, an unknown provider or pepper key, parameters
  * outside the policy, a refused newer policy version (SB25, with both
- * version numbers) and a provider error. A shed verification is logged
- * with the same key, at most once per second with the number of sheds
- * suppressed in between. A mismatch and the dummy path are not logged
+ * version numbers) and a provider error. These states hang on a stored
+ * hash, not on a request, and last for every sign-in of the affected
+ * accounts; since 00.87.00 (SC038, CWE-779, decision SC038-D1) their line is
+ * therefore throttled per failure type, provider id, pepper key id and, for a
+ * newer policy version, the stored version: the first line of each passes at
+ * once, then at most one a minute, carrying {@code suppressedSinceLastLine}
+ * with the number held back since the previous one; counts per account come
+ * from the audit event, not from the log. Until 00.86.00 every such
+ * verification wrote a line, so after the removal of a pepper key the log
+ * followed the sign-in volume of every peppered account. A shed verification
+ * and an unavailable pepper source are logged with the same key, at most
+ * once per second with the number suppressed in between. A mismatch and the
+ * dummy path are not logged
  * &mdash; their volume follows the attacker, and a log line per unknown
  * user name would enumerate them. A provider's message is kept in
  * {@link CredentialVerificationResult.Failed#diagnostic()}; until 00.84.30
@@ -332,8 +344,11 @@ public final class DefaultPasswordHashingService
   private final CredentialVerificationObserver observer;
   private final PasswordInputPolicy inputPolicy;
   private final RawFormMatches rawFormMatches;
-  private final ShedLogThrottle shedLogThrottle = new ShedLogThrottle();
-  private final ShedLogThrottle pepperLogThrottle = new ShedLogThrottle();
+  private final LogSeams logSeams;
+  private final ShedLogThrottle shedLogThrottle;
+  private final ShedLogThrottle pepperLogThrottle;
+  /** SC038: the lines of the system-side failures that hang on a stored hash. */
+  private final SystemFailureLogThrottle systemFailureLogThrottle;
 
   /**
    * Wires the pipeline with a {@link VerificationCostFloor} calibrated
@@ -351,7 +366,7 @@ public final class DefaultPasswordHashingService
       DummyVerificationService dummyService) {
     this(codec, validator, providerRegistry, pepperService, policy, rehashEngine, limiter,
         dummyService, null, true, CredentialVerificationObserver.NONE,
-        PasswordInputPolicy.defaults(), new RawFormMatches());
+        PasswordInputPolicy.defaults(), new RawFormMatches(), LogSeams.SYSTEM);
   }
 
 
@@ -375,7 +390,8 @@ public final class DefaultPasswordHashingService
       VerificationCostFloor costFloor) {
     this(codec, validator, providerRegistry, pepperService, policy, rehashEngine, limiter,
         dummyService, Objects.requireNonNull(costFloor, "costFloor"), false,
-        CredentialVerificationObserver.NONE, PasswordInputPolicy.defaults(), new RawFormMatches());
+        CredentialVerificationObserver.NONE, PasswordInputPolicy.defaults(), new RawFormMatches(),
+        LogSeams.SYSTEM);
   }
 
   /**
@@ -404,7 +420,7 @@ public final class DefaultPasswordHashingService
       CredentialVerificationObserver observer) {
     this(codec, validator, providerRegistry, pepperService, policy, rehashEngine, limiter,
         dummyService, Objects.requireNonNull(costFloor, "costFloor"), false, observer,
-        PasswordInputPolicy.defaults(), new RawFormMatches());
+        PasswordInputPolicy.defaults(), new RawFormMatches(), LogSeams.SYSTEM);
   }
 
   private DefaultPasswordHashingService(
@@ -420,7 +436,13 @@ public final class DefaultPasswordHashingService
       boolean calibrate,
       CredentialVerificationObserver observer,
       PasswordInputPolicy inputPolicy,
-      RawFormMatches rawFormMatches) {
+      RawFormMatches rawFormMatches,
+      LogSeams logSeams) {
+    this.logSeams = Objects.requireNonNull(logSeams, "logSeams");
+    this.shedLogThrottle = new ShedLogThrottle(logSeams.nanoClock());
+    this.pepperLogThrottle = new ShedLogThrottle(logSeams.nanoClock());
+    this.systemFailureLogThrottle = new SystemFailureLogThrottle(logSeams.nanoClock(),
+        SystemFailureLogThrottle.PERSISTENT_STATE_INTERVAL);
     this.observer = Objects.requireNonNull(observer, "observer");
     this.inputPolicy = Objects.requireNonNull(inputPolicy, "inputPolicy");
     this.rawFormMatches = Objects.requireNonNull(rawFormMatches, "rawFormMatches");
@@ -517,7 +539,7 @@ public final class DefaultPasswordHashingService
   public DefaultPasswordHashingService withObserver(CredentialVerificationObserver observer) {
     return new DefaultPasswordHashingService(codec, validator, providerRegistry, pepperService,
         policy, rehashEngine, limiter, dummyService, costFloor, false, observer, inputPolicy,
-        rawFormMatches);
+        rawFormMatches, logSeams);
   }
 
   /**
@@ -538,7 +560,22 @@ public final class DefaultPasswordHashingService
   public DefaultPasswordHashingService withInputPolicy(PasswordInputPolicy inputPolicy) {
     return new DefaultPasswordHashingService(codec, validator, providerRegistry, pepperService,
         policy, rehashEngine, limiter, dummyService, costFloor, false, observer,
-        Objects.requireNonNull(inputPolicy, "inputPolicy"), rawFormMatches);
+        Objects.requireNonNull(inputPolicy, "inputPolicy"), rawFormMatches, logSeams);
+  }
+
+  /**
+   * Test seam (SC038): the same pipeline with the clock of its log throttles and the logger
+   * its lines go to. {@code logger} {@code null} keeps the class logger.
+   */
+  DefaultPasswordHashingService withLogSeams(LongSupplier nanoClock, Logger logger) {
+    return new DefaultPasswordHashingService(codec, validator, providerRegistry, pepperService,
+        policy, rehashEngine, limiter, dummyService, costFloor, false, observer, inputPolicy,
+        rawFormMatches, new LogSeams(nanoClock, logger));
+  }
+
+  @Override
+  public Logger logger() {
+    return logSeams.logger() != null ? logSeams.logger() : HasLogger.super.logger();
   }
 
   /**
@@ -1037,15 +1074,31 @@ public final class DefaultPasswordHashingService
     }
   }
 
+  /**
+   * SC038 (CWE-779): throttled per type, provider id and pepper key id - the first line of
+   * each passes at once, then at most one per
+   * {@link SystemFailureLogThrottle#PERSISTENT_STATE_INTERVAL} with the number suppressed.
+   */
   private void logSystemFailure(
       CredentialVerificationResult.Failed failed, Optional<PasswordHashEnvelope> envelope) {
-    logger().warn("{}: type={} providerId={} algorithm={} pepperKeyId={} message={}",
+    String providerId =
+        LogFieldScrubber.scrub(envelope.map(PasswordHashEnvelope::providerId).orElse("-"));
+    String pepperKeyId =
+        LogFieldScrubber.scrub(envelope.flatMap(PasswordHashEnvelope::pepperKeyId).orElse("-"));
+    long suppressed = systemFailureLogThrottle.tryAcquire(new SystemFailureLogThrottle.Key(
+        failed.internalAuditEventType(), providerId, pepperKeyId, "-"));
+    if (suppressed == ShedLogThrottle.SUPPRESSED) {
+      return;
+    }
+    logger().warn("{}: type={} providerId={} algorithm={} pepperKeyId={} message={}"
+            + " suppressedSinceLastLine={}",
         SYSTEM_FAILURE_LOG_KEY,
         failed.internalAuditEventType(),
-        LogFieldScrubber.scrub(envelope.map(PasswordHashEnvelope::providerId).orElse("-")),
+        providerId,
         LogFieldScrubber.scrub(envelope.map(PasswordHashEnvelope::algorithm).orElse("-")),
-        LogFieldScrubber.scrub(envelope.flatMap(PasswordHashEnvelope::pepperKeyId).orElse("-")),
-        LogFieldScrubber.scrub(failed.diagnostic().orElse("-")));
+        pepperKeyId,
+        LogFieldScrubber.scrub(failed.diagnostic().orElse("-")),
+        suppressed);
   }
 
   /**
@@ -1055,14 +1108,36 @@ public final class DefaultPasswordHashingService
    */
   private void logNewerPolicyVersion(
       CredentialVerificationResult.Failed failed, Optional<PasswordHashEnvelope> envelope) {
+    String envelopeVersion = envelope.map(e -> Integer.toString(e.policyVersion())).orElse("-");
+    String providerId =
+        LogFieldScrubber.scrub(envelope.map(PasswordHashEnvelope::providerId).orElse("-"));
+    // SC038: throttled per stored version and provider like the other system-side failures
+    long suppressed = systemFailureLogThrottle.tryAcquire(new SystemFailureLogThrottle.Key(
+        failed.internalAuditEventType(), providerId, "-", envelopeVersion));
+    if (suppressed == ShedLogThrottle.SUPPRESSED) {
+      return;
+    }
     logger().warn("{}: type={} envelopePolicyVersion={} activePolicyVersion={}"
-            + " providerId={} algorithm={}",
+            + " providerId={} algorithm={} suppressedSinceLastLine={}",
         SYSTEM_FAILURE_LOG_KEY,
         failed.internalAuditEventType(),
-        envelope.map(e -> Integer.toString(e.policyVersion())).orElse("-"),
+        envelopeVersion,
         policy.policyVersion(),
-        LogFieldScrubber.scrub(envelope.map(PasswordHashEnvelope::providerId).orElse("-")),
-        LogFieldScrubber.scrub(envelope.map(PasswordHashEnvelope::algorithm).orElse("-")));
+        providerId,
+        LogFieldScrubber.scrub(envelope.map(PasswordHashEnvelope::algorithm).orElse("-")),
+        suppressed);
+  }
+
+  /**
+   * SC038: the seams of the log lines - the monotonic clock of the throttles and, in tests,
+   * the logger the lines go to ({@code null} for the class logger).
+   */
+  record LogSeams(LongSupplier nanoClock, Logger logger) {
+    static final LogSeams SYSTEM = new LogSeams(System::nanoTime, null);
+
+    LogSeams {
+      Objects.requireNonNull(nanoClock, "nanoClock");
+    }
   }
 
   private CredentialVerificationResult verifyUnderLease(

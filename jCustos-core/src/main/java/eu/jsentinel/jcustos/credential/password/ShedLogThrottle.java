@@ -28,10 +28,13 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 /**
- * Lets at most one log line per {@link #INTERVAL} through for the
- * verifications the KDF limiter shed (SB19, CWE-779): a flood that keeps the
- * permits busy must not fill the log at its own pace. The line that passes
- * reports how many sheds were suppressed since the previous line.
+ * Lets at most one log line per interval through - {@link #INTERVAL} unless
+ * another is given - for the verifications the KDF limiter shed (SB19,
+ * CWE-779): a flood that keeps the permits busy must not fill the log at its
+ * own pace. The line that passes reports how many sheds were suppressed since
+ * the previous line. The first line passes at once. Since 00.87.00 (SC038)
+ * {@link SystemFailureLogThrottle} keeps one such throttle per kind of
+ * system-side verification failure.
  *
  * <p>Lock-free and thread-safe. A shed counted while another thread opens the
  * next interval may be reported one line late; none is lost while the
@@ -45,8 +48,7 @@ final class ShedLogThrottle {
   /** Returned by {@link #tryAcquire()} when the line is to be suppressed. */
   static final long SUPPRESSED = -1L;
 
-  private static final long INTERVAL_NANOS = INTERVAL.toNanos();
-
+  private final long intervalNanos;
   private final LongSupplier nanoClock;
   private final AtomicLong nextAllowed;
   private final AtomicLong suppressed = new AtomicLong();
@@ -57,7 +59,21 @@ final class ShedLogThrottle {
 
   /** @param nanoClock monotonic nanosecond clock, {@link System#nanoTime()} outside tests */
   ShedLogThrottle(LongSupplier nanoClock) {
+    this(nanoClock, INTERVAL);
+  }
+
+  /**
+   * @param nanoClock monotonic nanosecond clock, {@link System#nanoTime()} outside tests
+   * @param interval  the shortest distance between two lines; strictly positive
+   * @since 00.87.00
+   */
+  ShedLogThrottle(LongSupplier nanoClock, Duration interval) {
     this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
+    Objects.requireNonNull(interval, "interval");
+    if (interval.isNegative() || interval.isZero()) {
+      throw new IllegalArgumentException("interval must be positive");
+    }
+    this.intervalNanos = interval.toNanos();
     this.nextAllowed = new AtomicLong(nanoClock.getAsLong());
   }
 
@@ -70,7 +86,7 @@ final class ShedLogThrottle {
   long tryAcquire() {
     long now = nanoClock.getAsLong();
     long next = nextAllowed.get();
-    if (now - next >= 0 && nextAllowed.compareAndSet(next, now + INTERVAL_NANOS)) {
+    if (now - next >= 0 && nextAllowed.compareAndSet(next, now + intervalNanos)) {
       return suppressed.getAndSet(0);
     }
     suppressed.incrementAndGet();
