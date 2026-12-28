@@ -897,6 +897,16 @@ SecurityKeyAccountService keyAccounts = new DefaultSecurityKeyAccountService(
 add(new SecurityKeyManagementPanel(keyAccounts, KEYS));
 ```
 
+**A further key needs a second factor (SC049, 00.87.00).** The password alone opens only the first
+key of an account without a second factor. An account that already holds a usable key - or TOTP or
+recovery codes, reported by `otherSecondFactors(OtherSecondFactors.totp(totpStore)
+.or(OtherSecondFactors.recoveryCodes(recoveryCodes)))` on the ceremony service builder - registers
+another key only after a fresh proof with a key, TOTP or a recovery code; the panel then shows
+"Confirm with one of your security keys first." and its confirm-with-key button. A role that needs
+two keys registers the second one after that confirmation with the first. A registration whose
+ceremony began before an administrative reset of the keys is refused and started again
+(`webauthn/keys-reset`, SC048).
+
 A registration needs a fresh proof in the session (the `freshProof(...)` of the ceremony
 service). When the account's role demands two keys, the panel asks for the second one right
 after the first; the browser refuses a key that is already registered. The last key the role

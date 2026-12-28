@@ -380,7 +380,14 @@ keep working. Build the services the admin code uses with
 .versionStore(versionStore).rememberMe(...).refreshTokens(...).build())`
 (the version bump ends the session through the drift check) and, when
 password reset is enabled, `.withResetTokenStore(resetTokenStore)` so that
-open reset links die with `DISABLED` and `COMPROMISED`. Without that
+open reset links die with `DISABLED` and `COMPROMISED`. Since 00.87.00
+add `.stepUp(stepUpService)` (SC046: no step-up proof outlives a
+credential change) and, with security keys, `.enrolmentLinks(
+enrolmentLinkStore)` (SC045: the enrolment links die with `DISABLED` and
+`COMPROMISED`) to the listener. A further security key needs a
+confirmation with a registered key, TOTP or a recovery code (SC049);
+pass `otherSecondFactors(OtherSecondFactors.totp(totpStore))` to the
+ceremony service builder when TOTP is offered. Without that
 wiring, call `VersionBumper.bump(user)` after the status change and revoke
 the tokens by hand - see
 `docs/security/credentials/playbooks/account-takeover.md`.

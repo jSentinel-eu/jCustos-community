@@ -99,6 +99,7 @@ class WebAuthnCeremonyTypesTest {
     assertThrows(IllegalArgumentException.class,
         () -> new CeremonyError.FreshProofRequired(Duration.ofSeconds(-1)));
     assertEquals("webauthn/account-refused", new CeremonyError.AccountRefused().code());
+    assertEquals("webauthn/keys-reset", new CeremonyError.KeysReset().code());
     assertEquals("webauthn/assertion-rejected", CeremonyError.ASSERTION_REJECTED);
   }
 
@@ -111,7 +112,8 @@ class WebAuthnCeremonyTypesTest {
         new CeremonyError.ChallengeExpired(),
         new CeremonyError.ChallengeUnknownOrUsed(),
         new CeremonyError.BindingMismatch(),
-        new CeremonyError.AccountRefused());
+        new CeremonyError.AccountRefused(),
+        new CeremonyError.KeysReset());
     for (CeremonyError error : notCounted) {
       assertFalse(error.countsAsFailedFactor(), error.code());
     }

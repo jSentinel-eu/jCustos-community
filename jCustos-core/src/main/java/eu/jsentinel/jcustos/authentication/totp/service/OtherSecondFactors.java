@@ -20,16 +20,21 @@ import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeService;
+import eu.jsentinel.jcustos.authentication.totp.TotpCredentialRecord;
+import eu.jsentinel.jcustos.authentication.totp.TotpCredentialStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
- * Whether an account holds a second factor other than TOTP - an active security key or unused
- * recovery codes. {@link TotpEnrolmentService#start} asks it before it accepts the weaker fresh
+ * Whether an account holds a second factor other than the one being added - for a TOTP
+ * enrolment an active security key or unused recovery codes, for the registration of a security
+ * key (SC049, since 00.87.00) a TOTP credential ({@link #totp}) or unused recovery codes.
+ * {@link TotpEnrolmentService#start} asks it before it accepts the weaker fresh
  * proof of a first enrolment ({@link TotpEnrolmentService#DEFAULT_FIRST_ENROLMENT_PROOF}, which
  * accepts the password): an account that holds such a factor has to prove it, so that a hijacked
  * session plus the password cannot add a phishable, persistent second factor next to a
@@ -40,7 +45,11 @@ import java.util.Objects;
  * then answers {@link TotpEnrolmentError.Unavailable}. {@link #assumed()}, the default of
  * {@link TotpEnrolmentService}, treats every account as holding one (fail closed); an application
  * configures {@link #securityKeys}, {@link #recoveryCodes} or {@link #none()} with
- * {@link TotpEnrolmentService#withOtherSecondFactors}.</p>
+ * {@link TotpEnrolmentService#withOtherSecondFactors}. The WebAuthn ceremony service of
+ * {@code jCustos-webauthn} asks it before a registration from a session
+ * ({@code DefaultWebAuthnCeremonyService.Builder.otherSecondFactors}): an account that holds a
+ * second factor then registers a further key only with a fresh proof of a second factor, not with
+ * the password alone.</p>
  *
  * <pre>{@code
  * TotpEnrolmentService enrolment = new TotpEnrolmentService(...)
@@ -108,6 +117,32 @@ public interface OtherSecondFactors {
         return Result.failure("the security-key store answered null");
       }
       return Result.success(held.stream().anyMatch(WebAuthnCredentialRecord::usable));
+    };
+  }
+
+  /**
+   * The account holds an active TOTP credential (SC049) - for the registration of a security
+   * key, where TOTP is the other second factor.
+   *
+   * @param store the TOTP credential store; non-null
+   * @return the source; a failing store, or one that answers {@code null}, is a failure
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  static OtherSecondFactors totp(TotpCredentialStore store) {
+    Objects.requireNonNull(store, "store");
+    return (tenant, subject) -> {
+      Optional<TotpCredentialRecord> held;
+      try {
+        held = store.find(tenant, subject);
+      } catch (RuntimeException storeFailure) {
+        return Result.failure("the TOTP credential could not be read: "
+            + storeFailure.getClass().getName());
+      }
+      if (held == null) {
+        return Result.failure("the TOTP credential store answered null");
+      }
+      return Result.success(held.isPresent());
     };
   }
 

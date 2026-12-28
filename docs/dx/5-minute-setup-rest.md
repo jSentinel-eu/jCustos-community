@@ -515,10 +515,22 @@ RevokingCredentialChangeListener revoking = RevokingCredentialChangeListener.bui
     .versionStore(versionStore)                 // the JCustosVersionStore of .sessions(...)
     .refreshTokens(tokenService)                // the TokenService of .signIn(...)
     .pendingSignIns(interimTokens)              // 00.87.00: ends pending two-step sign-ins
+    .sessions(new StoreBackedSubjectSessionRegistry(sessionStore))  // 00.87.00 (SC047)
+    .stepUp(stepUp)                             // 00.87.00 (SC046): drops the step-up proofs
+    .enrolmentLinks(enrolmentLinks)             // 00.87.00 (SC045): with security keys
     .build();
 PasswordResetService resets = ...;              // and every other credential service:
                                                 // .withCredentialChangeListener(revoking)
 ```
+
+**A credential change revokes the session records, the step-up proofs and the enrolment links
+(SC045, SC046, SC047, 00.87.00).** With `.sessions(...)` the listener marks the subject's records
+in the session store `REVOKED`, so the session-store check refuses the session at its next request
+even on a route without `RestJCustosVersionFilter` (`failClosed()` still needs the version store).
+With `.stepUp(...)` it removes the subject's step-up assurances after every change, so a proof
+given with the old password or the revoked factor no longer satisfies a step-up. With
+`.enrolmentLinks(...)` it withdraws the open enrolment links when the account is disabled or
+marked compromised; a lock keeps them, as it keeps the reset links.
 
 ### The sign-in hook: the application's session of a token pair
 
@@ -706,6 +718,8 @@ RevokingCredentialChangeListener revoking = RevokingCredentialChangeListener.bui
     .versionStore(versionStore)                 // the JCustosVersionStore of .sessions(...)
     .refreshTokens(tokenService)
     .pendingSignIns(interimTokens)              // 00.87.00 (SC016): ends pending sign-ins
+    .sessions(new StoreBackedSubjectSessionRegistry(sessionStore))  // 00.87.00 (SC047)
+    .stepUp(stepUp)                             // 00.87.00 (SC046)
     .failClosed()                               // a failed revocation fails the reset
     .build();
 TotpEnrolmentService enrolment = new TotpEnrolmentService(totpCredentials, totpEnrolments,

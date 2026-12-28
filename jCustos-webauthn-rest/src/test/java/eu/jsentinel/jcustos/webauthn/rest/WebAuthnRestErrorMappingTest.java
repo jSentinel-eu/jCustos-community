@@ -59,6 +59,7 @@ class WebAuthnRestErrorMappingTest {
     table.put(new CeremonyError.DuplicateCredential(), HttpStatus.CONFLICT);
     table.put(new CeremonyError.ChallengeUnknownOrUsed(), HttpStatus.GONE);
     table.put(new CeremonyError.ChallengeExpired(), HttpStatus.GONE);
+    table.put(new CeremonyError.KeysReset(), HttpStatus.GONE);
     table.put(new CeremonyError.ChallengeMismatch(), HttpStatus.UNPROCESSABLE_CONTENT);
     table.put(new CeremonyError.RpIdMismatch(), HttpStatus.UNPROCESSABLE_CONTENT);
     table.put(new CeremonyError.SignatureInvalid(), HttpStatus.UNPROCESSABLE_CONTENT);

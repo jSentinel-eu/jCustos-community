@@ -94,7 +94,9 @@ class SingleUseRecordLayoutGuardTest {
 
 
   /**
-   * The stored shape of the single-use tables as of 00.86.00, in the form {@link #describe}
+   * The stored shape of the single-use tables as of 00.86.00 (00.87.00: the removal epoch of
+   * {@code CeremonyRecord}, SC048, read back by {@code CeremonyRecordLayoutCompatibilityTest}),
+   * in the form {@link #describe}
    * produces: a line with the type name and its kind, then one indented line per stored field,
    * enum constant, enum field or permitted subclass.
    */
@@ -213,6 +215,7 @@ class SingleUseRecordLayoutGuardTest {
         userVerification: eu.jsentinel.jcustos.credential.webauthn.UserVerification
         acceptedKeys: java.util.Optional<eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass>
         credentialIds: java.util.Set<eu.jsentinel.jcustos.credential.webauthn.CredentialId>
+        removalEpoch: long
       eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkRecord record
         purpose: eu.jsentinel.jcustos.credential.token.single.TokenPurpose
         owner: eu.jsentinel.jcustos.credential.token.single.TokenOwner

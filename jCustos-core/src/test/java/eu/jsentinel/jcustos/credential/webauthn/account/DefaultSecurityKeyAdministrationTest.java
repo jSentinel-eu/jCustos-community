@@ -49,6 +49,7 @@ import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
 import eu.jsentinel.jcustos.credential.token.TokenDigestService;
 import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.token.single.RedeemRefusal;
 import eu.jsentinel.jcustos.credential.webauthn.AttestationTrust;
 import eu.jsentinel.jcustos.credential.webauthn.CredentialId;
@@ -63,6 +64,7 @@ import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluato
 import eu.jsentinel.jcustos.credential.webauthn.recovery.DefaultRecoveryCodeService;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.IssuedRecoveryCodes;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeEligibility;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeError;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeRecord;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.SecurityKeyRequirementTracker;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.StoreSecondFactorInventorySource;
@@ -96,6 +98,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -381,6 +384,98 @@ class DefaultSecurityKeyAdministrationTest {
       assertEquals(Set.of(ProofMethod.SECURITY_KEY, ProofMethod.TOTP), administration
           .withFreshProofRequirement(StepUpRequirement.secondFactor(Duration.ofMinutes(5)))
           .freshProofRequirement().accepted());
+    }
+  }
+
+  @Nested
+  @DisplayName("SC048 - a reset against a recovery-code generation in flight")
+  class ResetAgainstInFlightIssuance {
+
+    /** Runs once, on the first call of {@code trigger} on the code store. */
+    private final AtomicReference<Runnable> beforeIssue = new AtomicReference<>();
+    private final AtomicReference<Runnable> afterRetire = new AtomicReference<>();
+
+    /** The real in-memory code store; the JDK proxy only runs the window actions. */
+    @SuppressWarnings("unchecked")
+    private final SingleUseTokenStore<RecoveryCodeRecord> racingStore =
+        (SingleUseTokenStore<RecoveryCodeRecord>) Proxy.newProxyInstance(
+            SingleUseTokenStore.class.getClassLoader(), new Class<?>[]{SingleUseTokenStore.class},
+            (proxy, method, args) -> {
+              if (method.getName().equals("issueReplacingOpen")) {
+                Runnable window = beforeIssue.getAndSet(null);
+                if (window != null) {
+                  window.run();
+                }
+              }
+              Object result;
+              try {
+                result = method.invoke(codeStore, args);
+              } catch (InvocationTargetException e) {
+                throw e.getCause();
+              }
+              if (method.getName().equals("retireOpen")) {
+                Runnable window = afterRetire.getAndSet(null);
+                if (window != null) {
+                  window.run();
+                }
+              }
+              return result;
+            });
+    private final DefaultRecoveryCodeService racingCodes = new DefaultRecoveryCodeService(
+        racingStore, kit.hashing, RecoveryCodeEligibility.byRoles(evaluator,
+        (tenant, subject) -> roles.findRoles(new RoleAssignmentKey(tenant, subject)),
+        () -> NoopRoleHierarchy.INSTANCE), stepUp,
+        SignInPathPolicies.of(new InMemoryLoginAttemptPolicy()))
+        .withClock(clock).withAudit(audit);
+    private final DefaultSecurityKeyAdministration racingAdministration =
+        new DefaultSecurityKeyAdministration(accounts, stepUp, links, racingCodes);
+
+    private void aliceWithKeyAndProof() {
+      grant(ALICE, EDITOR);
+      hardwareKey(ALICE);
+      assurances.recordProof(ALICE_SESSION, TENANT, ALICE,
+          AuthenticationProof.deviceBoundKey(clock.instant(), true), clock.instant()).getOrThrow();
+      adminProvesKey();
+    }
+
+    @Test
+    @DisplayName("a generation admitted before the reset and stored after it is retired and refused")
+    void generationStoredAfterTheReset_isRefused() {
+      aliceWithKeyAndProof();
+      List<KeysReset> resets = new ArrayList<>();
+      // the request passed its fresh-proof check; the whole reset runs before it stores codes
+      beforeIssue.set(() -> resets.add(success(racingAdministration.resetKeys(TENANT, ALICE,
+          action()))));
+
+      Result<IssuedRecoveryCodes, RecoveryCodeError> regenerated =
+          racingCodes.regenerate(TENANT, ALICE, ALICE_SESSION);
+
+      assertEquals(1, resets.size(), "the reset ran inside the window");
+      assertInstanceOf(RecoveryCodeError.FreshProofRequired.class,
+          ((Result.Failure<IssuedRecoveryCodes, RecoveryCodeError>) regenerated).error(),
+          "no code leaves the service after the reset");
+      assertEquals(0, racingCodes.remaining(TENANT, ALICE),
+          "the generation stored after the reset is retired");
+      assertTrue(keys.listFor(TENANT, ALICE, RP_ID).isEmpty());
+    }
+
+    @Test
+    @DisplayName("a generation stored between the removal of the keys and the end of the reset is retired")
+    void generationStoredDuringTheReset_isRetired() {
+      aliceWithKeyAndProof();
+      List<IssuedRecoveryCodes> inTheWindow = new ArrayList<>();
+      // the first retirement of the reset has run; the request stores and hands out codes
+      // before the reset removes the keys and the assurances
+      afterRetire.set(() -> inTheWindow.add(racingCodes.regenerate(TENANT, ALICE, ALICE_SESSION)
+          .getOrThrow()));
+
+      KeysReset reset = success(racingAdministration.resetKeys(TENANT, ALICE, action()));
+
+      assertEquals(1, inTheWindow.size(), "the generation was issued during the reset");
+      assertEquals(0, racingCodes.remaining(TENANT, ALICE),
+          "the second retirement takes the generation of the window");
+      assertEquals(inTheWindow.getFirst().codes().size(), reset.retiredRecoveryCodes());
+      assertTrue(assurances.find(ALICE_SESSION).isEmpty(), "the assurance is removed");
     }
   }
 
@@ -681,7 +776,8 @@ class DefaultSecurityKeyAdministrationTest {
       assertTrue(audited(EnrolmentLinkIssued.class).isEmpty());
       assertEquals(List.of(1), audited(SecurityKeysReset.class).stream()
           .map(SecurityKeysReset::revokedKeys).toList(), "the removed key stays traceable");
-      assertTrue(assurances.find(ALICE_SESSION).isPresent(), "not reached");
+      assertTrue(assurances.find(ALICE_SESSION).isEmpty(),
+          "SC048: the assurances go with the keys, before the revocation");
 
       // repeating the reset with a working listener completes the revocation
       KeysReset retried = success(administration.resetKeys(TENANT, ALICE, action()));

@@ -106,6 +106,19 @@ import java.util.Optional;
  * security version or leaves an assurance that the revocation then retires; revoking first
  * would let such a session, and the tokens issued to it, survive the reset.</p>
  *
+ * <p><strong>Issuance in flight</strong> (SC048, since 00.87.00, CWE-362, CWE-367): a request of
+ * the session being cut off may still be running when the reset starts. After the keys are
+ * removed the reset removes the account's step-up assurances and retires the open recovery codes
+ * a second time; {@link DefaultRecoveryCodeService#regenerate} checks the fresh proof again
+ * after it stored a generation and retires it when the proof is gone, so no generation of such a
+ * request survives the reset. A registration whose ceremony was opened before the removal is
+ * refused when it finishes, because the key store's
+ * {@linkplain eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialStore#removalEpoch()
+ * removal epoch} moved on ({@code CeremonyError.KeysReset}). The final removal of the
+ * assurances after the listener stays: another second factor, such as TOTP, may record a new
+ * assurance in between - a holder of that factor is outside what a reset of the security keys
+ * can cut off.</p>
+ *
  * <p>When retiring or removing fails, or the listener throws, or the assurances cannot be
  * removed, the new link is withdrawn and the reset reports
  * {@link KeyAdministrationError.Unavailable}. This is not a rollback: recovery codes already
@@ -230,7 +243,9 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
    * Reports at construction - not first during an incident - that a reset cannot end the
    * account's sessions (RF01): {@code webauthn/admin-reset-unavailable} (WARN) without a change
    * listener, {@code webauthn/admin-reset-not-fail-closed} (INFO) for a
-   * {@link RevokingCredentialChangeListener} that logs a failed step instead of throwing.
+   * {@link RevokingCredentialChangeListener} that logs a failed step instead of throwing, and
+   * {@code webauthn/admin-reset-session-records-kept} (INFO) for one without the session-record
+   * step (SC047).
    */
   private void reportResetWiring() {
     if (!accounts.hasChangeListener()) {
@@ -242,7 +257,15 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
       logger().info("webauthn/admin-reset-not-fail-closed: the change listener logs a failed "
           + "revocation instead of reporting it, or has no version store; a reset may complete "
           + "while sessions survive - build the RevokingCredentialChangeListener with "
-          + "versionStore(...) and failClosed()");
+          + "versionStore(...) and failClosed(), and with sessions(...) where the sessions are "
+          + "checked against the session store (REST)");
+    } else if (accounts.changeListener() instanceof RevokingCredentialChangeListener revoking
+        && !revoking.revokesSessionRecords()) {
+      logger().info("webauthn/admin-reset-session-records-kept: the change listener raises the "
+          + "security version but leaves the session records ACTIVE; a stack that checks its "
+          + "sessions against the session store only (REST without a version filter) keeps them "
+          + "- add sessions(subjectSessionRegistry) to the RevokingCredentialChangeListener "
+          + "(SC047)");
     }
   }
 
@@ -441,16 +464,42 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
       withdraw(tenant, subject, link);
       return unavailable("the keys could not be reset", storeFailure);
     }
+    // SC048 (CWE-362, CWE-367): a request of the account's session admitted before or during
+    // the reset must not leave codes behind. The assurances go first, so that a new generation
+    // either lies before the second retirement and is retired by it, or lies after it and fails
+    // the recovery-code service's check after its issue. The keys are protected by the removal
+    // epoch of the key store, which the removal above raised. The keys are gone at this point,
+    // so a failure here does not skip the audit and the revocation below: it fails the reset
+    // after them, and repeating the reset completes it.
+    String inFlightFailure = null;
+    try {
+      stepUp.removeAllFor(tenant, subject);
+    } catch (RuntimeException storeFailure) {
+      inFlightFailure = "the step-up assurances could not be removed ("
+          + storeFailure.getClass().getName() + ")";
+    }
+    try {
+      retiredCodes += recoveryCodes == null ? 0 : recoveryCodes.retireAll(tenant, subject);
+    } catch (RuntimeException storeFailure) {
+      if (inFlightFailure == null) {
+        inFlightFailure = "the recovery codes issued during the reset could not be retired ("
+            + storeFailure.getClass().getName() + ")";
+      }
+    }
     String session = action.actorSession().value();
     // the keys are gone: audited now, so that they stay traceable when the revocation fails
     accounts.publishAudit(tenant, new SecurityKeysReset(at, subject.value(),
         action.actor().value(), null, action.reason(), removedKeys, session));
     // the sessions last (RF01): a sign-in or key proof completed while a key still existed
-    // captured the old security version or left an assurance - both are retired here
+    // captured the old security version or left an assurance - both are retired here; the
+    // assurances once more, since another second factor (TOTP) may have recorded a new one
     if (!accounts.notifyChange(tenant, subject, at,
         CredentialChangeListener.Cause.SECURITY_KEYS_RESET)) {
       return incomplete(tenant, subject, link, action, removedKeys, "the sessions and tokens "
           + "could not be revoked");
+    }
+    if (inFlightFailure != null) {
+      return incomplete(tenant, subject, link, action, removedKeys, inFlightFailure);
     }
     int removedAssurances;
     try {

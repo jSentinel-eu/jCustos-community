@@ -80,6 +80,11 @@ import java.util.Set;
  * @param userVerification the UV requirement
  * @param acceptedKeys     the accepted key class of a registration
  * @param credentialIds    the excluded keys (registration) or allowed keys (sign-in)
+ * @param removalEpoch     for a registration, the {@link WebAuthnCredentialStore#removalEpoch()}
+ *                         read when it started; the key is stored only while the epoch is
+ *                         unchanged (SC048, since 00.87.00). {@code 0} for a sign-in, where it
+ *                         has no meaning. A ceremony stored before 00.87.00 reads as {@code 0}
+ *                         and is refused when it finishes.
  * @since 00.86.00
  */
 @ExperimentalJCustosApi
@@ -97,7 +102,8 @@ public record CeremonyRecord(TokenPurpose purpose,
                              Optional<UserHandle> userHandle,
                              UserVerification userVerification,
                              Optional<AcceptedKeyClass> acceptedKeys,
-                             Set<CredentialId> credentialIds)
+                             Set<CredentialId> credentialIds,
+                             long removalEpoch)
     implements SingleUseTokenRecord<CeremonyRecord> {
 
   /** Lower bound on the challenge length (WebAuthn Level 3, 13.4.3: at least 16 bytes). */
@@ -155,6 +161,24 @@ public record CeremonyRecord(TokenPurpose purpose,
     }
   }
 
+  /**
+   * The record without a removal epoch - the shape before 00.87.00; a registration built this
+   * way carries the epoch {@code 0} and is refused when it finishes, unless the store's epoch is
+   * {@code 0} by chance.
+   *
+   * @throws IllegalArgumentException for a combination a ceremony cannot have
+   */
+  public CeremonyRecord(TokenPurpose purpose, TokenOwner owner, String lookupKey,
+                        Instant issuedAt, Instant expiresAt, SingleUseState state, long version,
+                        CeremonyKind kind, String rpId, byte[] challenge,
+                        Optional<SubjectId> subject, Optional<UserHandle> userHandle,
+                        UserVerification userVerification,
+                        Optional<AcceptedKeyClass> acceptedKeys,
+                        Set<CredentialId> credentialIds) {
+    this(purpose, owner, lookupKey, issuedAt, expiresAt, state, version, kind, rpId, challenge,
+        subject, userHandle, userVerification, acceptedKeys, credentialIds, 0L);
+  }
+
   @Override
   public byte[] challenge() {
     return challenge.clone();
@@ -164,7 +188,7 @@ public record CeremonyRecord(TokenPurpose purpose,
   public CeremonyRecord withState(SingleUseState newState, long newVersion) {
     return new CeremonyRecord(purpose, owner, lookupKey, issuedAt, expiresAt, newState,
         newVersion, kind, rpId, challenge, subject, userHandle, userVerification, acceptedKeys,
-        credentialIds);
+        credentialIds, removalEpoch);
   }
 
   /**
@@ -197,7 +221,8 @@ public record CeremonyRecord(TokenPurpose purpose,
         && userHandle.equals(that.userHandle)
         && userVerification == that.userVerification
         && acceptedKeys.equals(that.acceptedKeys)
-        && credentialIds.equals(that.credentialIds);
+        && credentialIds.equals(that.credentialIds)
+        && removalEpoch == that.removalEpoch;
   }
 
   @Override

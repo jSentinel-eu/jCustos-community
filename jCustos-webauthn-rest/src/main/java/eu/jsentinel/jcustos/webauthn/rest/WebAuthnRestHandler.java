@@ -412,6 +412,10 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
   static final String MESSAGE_SESSION_ENDED = "the session was ended";
   /** Message of every refused recovery code; one text, so the refusals do not differ. */
   static final String MESSAGE_RECOVERY_CODE_REFUSED = "the recovery code was not accepted";
+  /** Message of a registration without a fresh proof (SC049). */
+  static final String MESSAGE_FRESH_PROOF_REQUIRED = "confirm the session with a second factor "
+      + "of the account - a registered key, TOTP or a recovery code; an account without one "
+      + "signs in again";
   static final String HEADER_CONTENT_TYPE = "Content-Type";
   static final String HEADER_CACHE_CONTROL = "Cache-Control";
   static final String HEADER_ALLOW = "Allow";
@@ -1409,10 +1413,11 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
    * The status of a refused registration: the key's holder is signed in, so the code of the
    * {@link CeremonyError} is answered as it is. A missing fresh proof ({@code 401}) carries
    * {@code WWW-Authenticate: StepUp method="REAUTH"}: an account registering its first key has
-   * no factor the REST endpoints could confirm, so signing in again is the answer that every
-   * account can meet; an account that holds a key may confirm the session through
-   * {@value #PATH_STEP_UP_OPTIONS} and {@value #PATH_STEP_UP} instead, whose key proof the
-   * fresh-proof check accepts.
+   * no factor the REST endpoints could confirm, so signing in again is its answer. An account
+   * that already holds a second factor needs a fresh proof of it (SC049): it confirms the
+   * session through {@value #PATH_STEP_UP_OPTIONS} and {@value #PATH_STEP_UP} with a registered
+   * key, or with its TOTP or a recovery code where the application offers those - signing in
+   * again with the password alone does not meet the check for such an account.
    *
    * @param error the refusal; non-null
    * @return the status
@@ -1429,6 +1434,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       case CeremonyError.DuplicateCredential ignored -> HttpStatus.CONFLICT;
       case CeremonyError.ChallengeUnknownOrUsed ignored -> HttpStatus.GONE;
       case CeremonyError.ChallengeExpired ignored -> HttpStatus.GONE;
+      case CeremonyError.KeysReset ignored -> HttpStatus.GONE;
       case CeremonyError.ChallengeMismatch ignored -> HttpStatus.UNPROCESSABLE_CONTENT;
       case CeremonyError.RpIdMismatch ignored -> HttpStatus.UNPROCESSABLE_CONTENT;
       case CeremonyError.SignatureInvalid ignored -> HttpStatus.UNPROCESSABLE_CONTENT;
@@ -1448,11 +1454,10 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     HttpStatus status = registrationStatus(error);
     switch (error) {
       case CeremonyError.Throttled throttled -> throttled(response, throttled);
-      // no REST factor confirms a session without a key: signing in again meets the check for
-      // every account (an account with a key may run the step-up endpoints instead)
+      // an account without a second factor signs in again; one that holds a factor confirms
+      // the session with it - the password alone does not meet the check then (SC049)
       case CeremonyError.FreshProofRequired ignored -> problemWithChallenge(response, status,
-          error.code(), "sign in again, or confirm the session with a registered key",
-          reauthChallenge());
+          error.code(), MESSAGE_FRESH_PROOF_REQUIRED, reauthChallenge());
       default -> problem(response, status, error.code(), messageOf(status));
     }
   }

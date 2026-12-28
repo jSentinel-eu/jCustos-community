@@ -367,6 +367,12 @@ final class RestFixture implements AutoCloseable {
     return token;
   }
 
+  /** Records a key proof now in the session of {@code token}, as a step-up with a key does. */
+  void keyProof(String token, String user) {
+    assurances.recordProof(sessionKey(token), TenantId.DEFAULT, SubjectId.of(user),
+        AuthenticationProof.deviceBoundKey(Instant.now(), true), Instant.now());
+  }
+
   /** A freshly signed-in session (password proof now). */
   String session(String user) {
     return session(user, 0);
@@ -406,9 +412,16 @@ final class RestFixture implements AutoCloseable {
   record TokenPairAnswer(String subjectId, String accessToken, String refreshToken) {
   }
 
-  /** Registers a key for {@code user} through the REST endpoints of a fresh session. */
+  /**
+   * Registers a key for {@code user} through the REST endpoints of a fresh session. A further
+   * key needs a proof of a second factor (SC049): the session of an account that holds a key
+   * gets a key proof as a step-up with that key would record it.
+   */
   String register(String user, EmulatedBrowser key) {
     String token = session(user);
+    if (!credentials.listFor(TenantId.DEFAULT, SubjectId.of(user), RP_ID).isEmpty()) {
+      keyProof(token, user);
+    }
     HttpResponse<String> options = post(WebAuthnRestHandler.PATH_REGISTRATION_OPTIONS, "{}", token);
     HttpResponse<String> finished = post(WebAuthnRestHandler.PATH_REGISTRATION,
         answer(ceremonyId(options), key.create(publicKey(options))), token);

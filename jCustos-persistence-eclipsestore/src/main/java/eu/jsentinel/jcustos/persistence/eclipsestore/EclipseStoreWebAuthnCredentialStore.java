@@ -120,6 +120,22 @@ final class EclipseStoreWebAuthnCredentialStore implements WebAuthnCredentialSto
   @Override
   public Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> add(
       WebAuthnCredentialRecord record) {
+    return add(record, false, 0L);
+  }
+
+  @Override
+  public long removalEpoch() {
+    return storage.read(storage::webAuthnRemovalEpoch);
+  }
+
+  @Override
+  public Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> addIfNotRemovedSince(
+      WebAuthnCredentialRecord record, long removalEpoch) {
+    return add(record, true, removalEpoch);
+  }
+
+  private Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> add(
+      WebAuthnCredentialRecord record, boolean conditional, long expectedEpoch) {
     requireNonNull(record, "record must not be null");
     if (record.status() != KeyStatus.ACTIVE || record.version() != 0) {
       throw new IllegalArgumentException("a new key is ACTIVE with version 0");
@@ -128,6 +144,10 @@ final class EclipseStoreWebAuthnCredentialStore implements WebAuthnCredentialSto
     SecurityKeyAccountKey account = account(record.tenant(), record.subject(), record.rpId());
     StoredWebAuthnCredential stored = StoredWebAuthnCredential.of(record);
     return storage.write(() -> {
+      // SC048: the epoch check and the insert under the same write lock as removeAllFor
+      if (conditional && storage.webAuthnRemovalEpoch() != expectedEpoch) {
+        return Result.failure(new SecurityKeyStoreRefusal.Stale());
+      }
       preserveIndex(); // SL196: rebuilt after a failed write was taken back
       if (table().containsKey(key)) {
         return Result.failure(new SecurityKeyStoreRefusal.Duplicate());
@@ -242,6 +262,7 @@ final class EclipseStoreWebAuthnCredentialStore implements WebAuthnCredentialSto
   public int removeAllFor(TenantId tenant, SubjectId subject, String rpId) {
     SecurityKeyAccountKey account = account(tenant, subject, rpId);
     return storage.writeRestriction(() -> {
+      storage.raiseWebAuthnRemovalEpoch(); // SC048: in every case, also without a key
       LinkedHashSet<WebAuthnCredentialKey> keys = byAccount().remove(account);
       if (keys == null) {
         return 0;

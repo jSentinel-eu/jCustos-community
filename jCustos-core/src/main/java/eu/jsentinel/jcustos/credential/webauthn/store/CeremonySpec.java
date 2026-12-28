@@ -41,6 +41,8 @@ import java.util.Set;
  * @param userVerification the UV requirement; non-null
  * @param acceptedKeys     the accepted key class; for a registration only
  * @param credentialIds    the excluded keys (registration) or allowed keys (sign-in)
+ * @param removalEpoch     for a registration, the {@link WebAuthnCredentialStore#removalEpoch()}
+ *                         read when it started (SC048, since 00.87.00); {@code 0} otherwise
  * @since 00.86.00
  */
 @ExperimentalJCustosApi
@@ -50,7 +52,8 @@ public record CeremonySpec(CeremonyKind kind,
                            Optional<UserHandle> userHandle,
                            UserVerification userVerification,
                            Optional<AcceptedKeyClass> acceptedKeys,
-                           Set<CredentialId> credentialIds) {
+                           Set<CredentialId> credentialIds,
+                           long removalEpoch) {
 
   /** Validates the components and copies the key list. */
   public CeremonySpec {
@@ -62,6 +65,37 @@ public record CeremonySpec(CeremonyKind kind,
     Objects.requireNonNull(acceptedKeys, "acceptedKeys must not be null");
     Objects.requireNonNull(credentialIds, "credentialIds must not be null");
     credentialIds = Set.copyOf(credentialIds);
+  }
+
+  /**
+   * The specification without a removal epoch ({@code 0}).
+   *
+   * @param kind             what the ceremony is for; non-null
+   * @param rpId             the RP ID; non-blank
+   * @param subject          the account; absent for a passwordless sign-in only
+   * @param userHandle       the account's {@code user.id}, when known
+   * @param userVerification the UV requirement; non-null
+   * @param acceptedKeys     the accepted key class; for a registration only
+   * @param credentialIds    the excluded keys (registration) or allowed keys (sign-in)
+   */
+  public CeremonySpec(CeremonyKind kind, String rpId, Optional<SubjectId> subject,
+                      Optional<UserHandle> userHandle, UserVerification userVerification,
+                      Optional<AcceptedKeyClass> acceptedKeys, Set<CredentialId> credentialIds) {
+    this(kind, rpId, subject, userHandle, userVerification, acceptedKeys, credentialIds, 0L);
+  }
+
+  /**
+   * The specification with the removal epoch of the key store, read when the registration
+   * started (SC048).
+   *
+   * @param epoch the {@link WebAuthnCredentialStore#removalEpoch()}
+   * @return the specification with {@code epoch}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public CeremonySpec withRemovalEpoch(long epoch) {
+    return new CeremonySpec(kind, rpId, subject, userHandle, userVerification, acceptedKeys,
+        credentialIds, epoch);
   }
 
   /**

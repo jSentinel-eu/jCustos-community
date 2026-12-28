@@ -731,6 +731,54 @@ deploy.
 | Docs | Javadoc of `fromFile` (the claim about "a device that never ends" is corrected: non-regular files are refused before they are opened), `FEATURES.md`, `README.md`, the `PasswordPreflight` Javadoc of the three hardening demos and of the three hardening skill templates (`docs/skills/claude/jcustos-*-hardening`). |
 | Tests | `LocalBlocklistFileTrustTest` (10, new; real files, explicit modes): a link in a world-writable directory is refused; a ConfigMap-like layout loads; `0666`/`0664` refused, `0644`/`0600` load; a `0777` directory is refused, `01777` loads; a hard link loads with the WARN line; a FIFO without a writer is refused within two seconds; `/dev/zero` is refused as not a regular file; a file of another owner and an undeterminable process user are refused; no message repeats a line. `LocalBlocklistLoaderTest` and `LocalBlocklistHardeningTest` set the list mode explicitly. |
 
+### Shutting an account down withdraws its enrolment links (SC045, CWE-613, CWE-640, decisions SC045-D1 and SC045-D2)
+
+| Area | Change |
+|---|---|
+| `RevokingCredentialChangeListener.Builder.enrolmentLinks(EnrolmentLinkStore)` (new, experimental) | After `ACCOUNT_DISABLED` and `ACCOUNT_COMPROMISED` (`DEFAULT_ENROLMENT_LINK_CAUSES`) the listener withdraws the open enrolment links of the subject, in the tenant of the change and for the subject the resolver names; a failure is the step `enrolment-links` of a fail-closed listener. The step lives in the listener, so `CredentialLifecycleService`, `MassCredentialStatusChange` and every other caller reach it (decision SC045-D2, option a). `ACCOUNT_LOCKED` and the other causes keep the links, as `LOCKED` keeps the password-reset links (SB20, decision SC045-D1, option a). Until now a link sent by a key reset before the account was disabled or marked compromised registered a key once the account was reactivated. |
+| Docs | Javadoc of `RevokingCredentialChangeListener`, `CredentialLifecycleService`, `MassCredentialStatusChange`, `EnrolmentLinkStore.withdraw`; `FEATURES.md`, `docs/security/credentials/playbooks/account-takeover.md`. |
+| Tests | `EnrolmentLinkWithdrawnOnShutdownTest` (12, new; real stores and services): `ACTIVE -> DISABLED -> ACTIVE` withdraws the link and the reactivated account cannot redeem it; `COMPROMISED` withdraws Alice's link and keeps Bob's; `MassCredentialStatusChange` withdraws both accounts' links; the subject resolver is honoured; `LOCKED`, `MUST_CHANGE` and the six other causes keep the link; a failing link store (JDK proxy) is reported with the step name. |
+
+### Credential changes remove the step-up assurances (SC046, CWE-613, CWE-672)
+
+| Area | Change |
+|---|---|
+| `RevokingCredentialChangeListener.Builder.stepUp(StepUpService)` (new, experimental) | After every cause the listener removes the step-up assurances of the subject (`StepUpService.removeAllFor`), last, as the administrative reset does - a proof recorded while the other steps ran goes as well. A failure is the step `step-up-assurance` of a fail-closed listener; the security version is raised regardless. `removesAssurances()` tells whether the step is configured. Until now a session that survived a password change, a reset, a lock or a key removal still met a step-up with a proof given with the old password or the revoked factor until the proof aged out. The emergency branch (`EnrolmentLinkRedemption.withStepUp`) was settled by SC040. |
+| Docs | Javadoc of `RevokingCredentialChangeListener`; `FEATURES.md`, `docs/security/credentials/playbooks/account-takeover.md`, `docs/dx/5-minute-setup-rest.md`, `docs/dx/5-minute-setup-vaadin.md`, the hardening skill templates. |
+| Tests | `RevokingListenerStepUpAssuranceTest` (11, new; real assurance store and `StoreBackedStepUpService`): for each of the eight causes Alice's assurance is removed and her step-up answers `Required`, Bob's stays `Satisfied`; tenant and resolver are honoured; a failing assurance store (JDK proxy) is reported and the version still raised; without the step nothing is removed. |
+
+### Credential changes mark the session records `REVOKED` (SC047, CWE-613, decision SC047-D1)
+
+| Area | Change |
+|---|---|
+| `RevokingCredentialChangeListener.Builder.sessions(SubjectSessionRegistry)` (new, experimental) | After every cause the listener calls `clearAll` of the registry - with the tenant of the change when there is one - so a `StoreBackedSubjectSessionRegistry` marks the subject's records `REVOKED`. The REST session-store check (`RestSessionRevocation`) then refuses the session at its next request even where no `RestJCustosVersionFilter` sits in the chain, and the session overview shows the truth. The step counts towards the revoked-nothing report (JS-SEC-128); a failure or a `null` answer is the step `session-records` of a fail-closed listener. `failClosed()` still needs the version store: the record step is an addition, not a replacement (decision SC047-D1, option a); `endsSessions()` keeps its meaning, `revokesSessionRecords()` is new. |
+| `DefaultSecurityKeyAdministration` | Reports `webauthn/admin-reset-session-records-kept` (INFO) at construction when its revoking listener has no session-record step. |
+| demo-rest | The shipped listener of `DemoRestServer` revokes the session records as well. |
+| Docs | Javadoc of `RevokingCredentialChangeListener` and `DefaultSecurityKeyAdministration`; `docs/dx/5-minute-setup-rest.md`, `docs/security/credentials/playbooks/account-takeover.md`, `FEATURES.md`, the REST skill templates. |
+| Tests | `RevokingListenerSessionRecordsTest` (13, new; real `InMemorySessionStore` and `StoreBackedSubjectSessionRegistry`): every cause revokes Alice's `ACTIVE` and `EXPIRED` records, not Bob's; a change with a tenant revokes in that tenant only; no record counts as an empty revocation; a failing session store (JDK proxy) and a `null` answer are reported; `failClosed()` without the version store is still refused. `RestStatusChangeRevokesSessionRecordHttpTest` (2, new, `jCustos-rest`; JDK `HttpServer` on loopback, no version filter): `200`, `ACTIVE -> COMPROMISED`, `401` with a `SessionInvalidated` of reason `Revoked`; without the step the session survives. |
+
+### A key reset is not overtaken by an issuance in flight (SC048, CWE-362, CWE-367, decision SC048-D1)
+
+| Area | Change |
+|---|---|
+| `WebAuthnCredentialStore.removalEpoch()` and `addIfNotRemovedSince(record, epoch)` (new, abstract, experimental) | Every `removeAllFor` raises the store's removal epoch, also when it finds no key; a single `remove`, `add` and `update` leave it alone. The conditional insert refuses a record with `SecurityKeyStoreRefusal.Stale` when the epoch moved on, atomically with the insert. One epoch per store, started at a random value (decision SC048-D1, option a). `InMemoryWebAuthnCredentialStore` and `EclipseStoreWebAuthnCredentialStore` implement it; the Eclipse Store keeps the epoch as working state of the process. |
+| `DefaultWebAuthnCeremonyService` registration | The start reads the epoch after the admission and stores it in the ceremony (`CeremonySpec.withRemovalEpoch`, new component `CeremonyRecord.removalEpoch`); the finish stores the key only with `addIfNotRemovedSince`. A key whose ceremony began before a reset or an emergency revocation of keys is refused with the new `CeremonyError.KeysReset` (`webauthn/keys-reset`, not counted as a failed factor), logged as WARN `webauthn/registration-overtaken-by-reset` and audited as `SecurityKeyRegistrationRejected`; REST answers `410`, the Vaadin panel the "expired" text. A registration that overlaps the reset of another account is refused the same way and started again. |
+| `DefaultSecurityKeyAdministration.resetKeys` | After the keys, the reset removes the step-up assurances and retires the recovery codes a second time, before the audit and the revocation. A failure of these two steps no longer skips the audit and the revocation: the reset then answers `Unavailable` after them and a repeat completes it. |
+| `DefaultRecoveryCodeService.regenerate` | Checks the fresh proof once more after the generation was stored; when it no longer holds, the generation is retired, nothing is handed out, and `FreshProofRequired` (or `Unavailable`) is answered (WARN `recovery-code/generation-overtaken`). Together with the order above, a reset leaves no generation that a request admitted before or during the reset produced. Until now a regeneration admitted just before the reset stored codes after it. |
+| Docs | Javadoc of `WebAuthnCredentialStore`, the two stores, `CeremonyRecord`, `CeremonySpec`, `CeremonyError`, `DefaultSecurityKeyAdministration`, `DefaultRecoveryCodeService`. |
+| Tests | `WebAuthnCredentialStoreContract` (+5: `removeAllFor` raises the epoch in every case, single changes keep it, a stale epoch is refused and stores nothing, the current one behaves as `add`, a conditional add never survives a concurrent `removeAllFor`), proved against two broken stores in `WebAuthnStoreContractsCatchBrokenStoresTest` (+2) and run for both stores. `CeremonyRecordLayoutCompatibilityTest` (1, new, `jCustos-persistence-eclipsestore`): a registration ceremony stored by the released 00.86.00 artefacts in a child JVM is read back with epoch `0`, consumed once, and its key refused as `Stale`; a ceremony started afterwards registers. `SingleUseRecordLayoutGuardTest` pins the new component. `DefaultWebAuthnCeremonyServiceTest` (+4, `RegistrationAgainstReset`): a reset between start and finish refuses the key with `keys-reset` and an audit event, also for an account without keys; a single removal and a ceremony after the reset register; an unreadable epoch is `Unavailable`. `DefaultSecurityKeyAdministrationTest` (+2, `ResetAgainstInFlightIssuance`; JDK proxy over the real code store): a reset that runs between the check and the store of a generation leaves no code and refuses the request; a generation issued between the removal of the keys and the end of the reset is retired. Both fail against the code before the fix. |
+
+### A further security key needs a proof of a second factor (SC049, CWE-308, decisions SC049-D1 and SC049-D2)
+
+| Area | Change |
+|---|---|
+| `DefaultWebAuthnCeremonyService` registration from a session | An account that already holds a second factor - a usable key of this RP ID, read from the service's own key store, or what `otherSecondFactors(...)` reports - registers a further key only with a fresh proof of `HELD_FACTOR_PROOF_METHODS` (security key, TOTP, recovery code), asked through the method-aware `FreshProofCheck.hasFreshProof(..., accepted)`. The password or a federated sign-in alone opens only the first key of an account without a second factor. A failing source of the held factors counts as holding one, and a check of the application that does not implement the method-aware variant refuses every further key (fail closed, decision SC049-D1, option c). Until now a hijacked session with the password planted a persistent key of its own next to the holder's. |
+| `Builder.otherSecondFactors(OtherSecondFactors)` (new, experimental), `OtherSecondFactors.totp(TotpCredentialStore)` (new, experimental) | The second factors besides the keys; default `none()`. Configure `OtherSecondFactors.totp(totpStore)`, with `.or(OtherSecondFactors.recoveryCodes(service))` where recovery codes are issued, so that an account with TOTP alone needs a TOTP proof for its first key as well. |
+| Second mandatory key (decision SC049-D2, option a) | A role that requires two keys registers the second one after a step-up with the first: the panel's confirm-with-key button and the REST step-up endpoints, both present already. |
+| REST | The `401 webauthn/fresh-proof-required` of a registration carries the message `MESSAGE_FRESH_PROOF_REQUIRED`; the challenge stays `StepUp method="REAUTH"`. |
+| Docs | Javadoc of `DefaultWebAuthnCeremonyService`, `FreshProofCheck`, `OtherSecondFactors`, `WebAuthnRestHandler`; `docs/dx/5-minute-setup-vaadin.md`, `docs/dx/5-minute-setup-rest.md`, `FEATURES.md`, the skill templates. |
+| Tests | `DefaultWebAuthnCeremonyServiceTest` (+8, `HeldFactorProof`): the first key with the password; with a key the password is refused and a key proof opens; TOTP and a recovery code count, an enrolment link does not; an old key proof is not fresh; revoked keys and keys of another account are no held factor; a configured `otherSecondFactors` source; failing sources (failure, exception, failing key store) fail closed; a method-blind check refuses a further key but opens a first one. `WebAuthnRestRegistrationHttpTest` (+1): a second key from a password session gets `401`, after a step-up with the first key over HTTP it is registered. `TotpServiceBuildingBlocksTest` (+1): `OtherSecondFactors.totp` per account and tenant, failing and `null`-answering stores are undecided. `SecurityKeyManagementPanelBrowserlessTest.addTwoKeys_withTwoKeyGuidance` now confirms with the first key before the second; the registration helpers of the webauthn tests record a key proof for a further key. |
+
 ### The abuse detection counts an IPv6 client for its /64 (SL033)
 
 | Area | Change |
@@ -2693,6 +2741,12 @@ maintainer's confirmation:
 | SC042-D1 (`fbaca77d`) | How strictly does the bootstrap report a process-wide token credential store? | (a) `SECURE_DEFAULT_OFF`: ERROR in STRICT (not installed), WARNING in PRODUCTION and without a mode, INFO in DEVELOPMENT (recommended, proposed) |
 | SC043-D1 (`924ac569`) | Argon2id floor: a single limit `t >= 2` or the OWASP table in the validator? | (a) `MIN_ITERATIONS = 2`; the OWASP table only as the advisory `credential/kdf-below-owasp-baseline` (recommended, proposed) |
 | SC044-D1 (`64f5ecbd`) | A reader of its own for the blocklist or a shared trusted-file helper; are hard links refused? | (a) Package-private `BlocklistFiles`, rules repeated; hard links logged as WARN (recommended, proposed) |
+| SC045-D1 (`b12c698e`) | Does `LOCKED` withdraw the open enrolment links as well? | (a) No, as for the reset links (SB20); `DISABLED` and `COMPROMISED` withdraw them (recommended, proposed) |
+| SC045-D2 (`9347e0e1`) | Where are the links withdrawn: in the revoking listener or in the status services? | (a) A step of `RevokingCredentialChangeListener` (recommended, proposed) |
+| SC047-D1 (`9b9e99c4`) | Does the session-record step alone satisfy `failClosed()`? | (a) No, the version store stays required; the step is an addition (recommended, proposed) |
+| SC048-D1 (`0e921cec`) | Which shape has the removal epoch of the key store? | (a) One epoch per store, raised by `removeAllFor`, random start, stored in the ceremony (recommended, proposed) |
+| SC049-D1 (`3cf6a7a9`) | How does the ceremony service learn that an account holds a second factor? | (c) It reads the keys itself and asks `otherSecondFactors(...)` for the rest; method-aware fresh-proof check, fail closed (recommended, proposed) |
+| SC049-D2 (`e108e56e`) | How does an account that needs two keys register the second? | (a) After a step-up with the first key (recommended, proposed) |
 
 ## Upgrading
 
@@ -4506,6 +4560,36 @@ deploying, check:
   root, in a directory only its owner can write; a read-only mount (Kubernetes ConfigMap) is
   accepted. Whoever loads a file deliberately without these rules reads it in the application and
   passes the lines to `fromLines(...)`.
+- **Enrolment links, assurances and session records in the revoking listener (SC045, SC046,
+  SC047), new steps.** Add `.enrolmentLinks(enrolmentLinkStore)`, `.stepUp(stepUpService)` and,
+  where sessions are checked against the session store, `.sessions(new
+  StoreBackedSubjectSessionRegistry(sessionStore))` to every `RevokingCredentialChangeListener`;
+  without them the links of a disabled account, the assurances of a changed account and the
+  session records stay as before. With `failClosed()` a failing step now fails the change.
+- **`WebAuthnCredentialStore` (SC048), breaking change.** The interface has two new abstract
+  methods, `removalEpoch()` and `addIfNotRemovedSince(record, epoch)`. A store of the
+  application implements them: raise the epoch in every `removeAllFor`, under the same lock as
+  the removal, and compare it atomically with the insert; run `WebAuthnCredentialStoreContract`.
+  `CeremonyRecord` and `CeremonySpec` have a new last component `removalEpoch` (the old
+  constructors remain and pass `0`). Code that switches exhaustively over `CeremonyError` handles
+  the new `KeysReset`.
+- **Open registrations at the upgrade (SC048), behaviour change.** The stored shape of
+  `CeremonyRecord` changed. A registration ceremony that is open while the Eclipse Store storage
+  moves from 00.86.00 to 00.87.00 is read with epoch `0` and refused as `webauthn/keys-reset`;
+  the holder starts it again. The same happens to a registration that is open across a restart.
+  Sign-in ceremonies are not affected.
+- **Key reset and recovery codes (SC048), behaviour change.** `resetKeys` now removes the
+  assurances before the revocation; a failure of that removal or of the second code retirement
+  answers `Unavailable` after the audit and the revocation, and a repeat completes the reset.
+  `regenerate` can answer `FreshProofRequired` although the check at its start passed, when a
+  reset ran meanwhile.
+- **A further key needs a second factor (SC049), behaviour change.** From a session, an account
+  that holds a usable key registers another one only after a fresh key, TOTP or recovery-code
+  proof; the password alone is answered `webauthn/fresh-proof-required`. Offer the step-up with
+  the registered key before the second registration (the Vaadin panel shows its confirm button;
+  REST clients call the step-up endpoints). Configure `otherSecondFactors(OtherSecondFactors.totp(
+  totpStore))` so that TOTP counts as a held factor. A custom `FreshProofCheck` must implement
+  `hasFreshProof(..., Set<ProofMethod> accepted)`, otherwise every further key is refused.
 - **Restored sessions (SC097).** With session persistence or replication, configure
   `.sessions(s -> s.storeBacked(...))`; without a store a restored session of a logged-out subject
   ends only at its next checked request on the node that holds it. For 24 hours after a logout

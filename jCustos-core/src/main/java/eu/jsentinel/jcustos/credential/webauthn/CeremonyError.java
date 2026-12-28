@@ -33,7 +33,8 @@ import java.util.Objects;
  * {@link WebAuthnCeremonyService} and the ceremony store can name it; S2b added
  * {@link CredentialNotUsable}, {@link FreshProofRequired}, {@link AccountRefused} and
  * {@link EnrolmentLinkRejected}
- * (Architecture 4.1); 00.87.00 added {@link EnrolmentPeriodEnded} (SC004). The interface is sealed: a {@code switch} over it must handle every
+ * (Architecture 4.1); 00.87.00 added {@link EnrolmentPeriodEnded} (SC004) and {@link KeysReset}
+ * (SC048). The interface is sealed: a {@code switch} over it must handle every
  * variant, and a later variant is a source break for such a {@code switch}.</p>
  *
  * @since 00.86.00
@@ -76,7 +77,7 @@ public sealed interface CeremonyError {
   default boolean countsAsFailedFactor() {
     return switch (this) {
       case Throttled _, Unavailable _, ChallengeExpired _, ChallengeUnknownOrUsed _,
-           BindingMismatch _, AccountRefused _ -> false;
+           BindingMismatch _, AccountRefused _, KeysReset _ -> false;
       case ChallengeMismatch _, OriginRejected _, RpIdMismatch _, SignatureInvalid _,
            UserVerificationMissing _, UserPresenceMissing _, SignCountRegressed _,
            CredentialUnknown _, AttestationRejected _, KeyClassRejected _,
@@ -329,6 +330,26 @@ public sealed interface CeremonyError {
   record EnrolmentPeriodEnded() implements CeremonyError {
     /** The stable code of this refusal. */
     public static final String CODE = "webauthn/enrolment-period-ended";
+
+    @Override
+    public String code() {
+      return CODE;
+    }
+  }
+
+  /**
+   * A registration whose ceremony was opened before the keys of an account were removed - by an
+   * administrative reset or an emergency revocation (SC048, CWE-362, CWE-367): the key store's
+   * {@linkplain eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialStore#removalEpoch()
+   * removal epoch} moved on, and the key is not stored. A registration that overlaps the reset of
+   * another account is refused the same way (one epoch per store); it is started again.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  record KeysReset() implements CeremonyError {
+    /** The stable code of this refusal. */
+    public static final String CODE = "webauthn/keys-reset";
 
     @Override
     public String code() {

@@ -179,6 +179,11 @@ With a second factor over REST add `.pendingSignIns(interimTokens)` too
 (SC016, 00.87.00): a change then retires the open interim tokens of the
 subject, so a password step taken before a reset cannot be finished
 after it. Keep `RestSecondFactorTokens` and `TokenService` on one `Clock`.
+Since 00.87.00 the listener also takes `.sessions(new
+StoreBackedSubjectSessionRegistry(sessionStore))` (SC047, session records
+`REVOKED`), `.stepUp(stepUpService)` (SC046, assurances removed on every
+cause) and `.enrolmentLinks(enrolmentLinkStore)` (SC045, links withdrawn
+after `DISABLED` and `COMPROMISED`); wire all three.
 
 **A status change alone revokes nothing (SB20).** Moving an account to
 `COMPROMISED`, `DISABLED` or `LOCKED` through `CredentialLifecycleService`

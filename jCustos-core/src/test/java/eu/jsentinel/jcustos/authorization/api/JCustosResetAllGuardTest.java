@@ -163,6 +163,9 @@ class JCustosResetAllGuardTest {
       // SC007: the immutable default causes of the API-key step
       Map.entry("eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener"
           + "#DEFAULT_API_KEY_CAUSES", CONSTANT),
+      // SC045: the immutable causes of the enrolment-link step
+      Map.entry("eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener"
+          + "#DEFAULT_ENROLMENT_LINK_CAUSES", CONSTANT),
       // SC003: the whitelist of the failures that make a stored PUK hash unverifiable
       Map.entry("eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyPukHasher"
           + "#UNVERIFIABLE_REASONS", CONSTANT),

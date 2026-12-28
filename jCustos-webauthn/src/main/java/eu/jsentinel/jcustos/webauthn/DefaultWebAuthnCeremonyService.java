@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.ProofUse;
 import eu.jsentinel.jcustos.audit.SecurityKeyRegistered;
 import eu.jsentinel.jcustos.audit.SecurityKeyRegistrationRejected;
@@ -31,6 +32,7 @@ import eu.jsentinel.jcustos.audit.SecurityKeySignInFailed;
 import eu.jsentinel.jcustos.audit.SecurityKeySignInSucceeded;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
+import eu.jsentinel.jcustos.authentication.totp.service.OtherSecondFactors;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentStore;
@@ -209,6 +211,19 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
   /** Maximum age of the proof a registration from a session needs, unless configured. */
   public static final Duration DEFAULT_FRESH_PROOF_MAX_AGE = StepUpRequirement.DEFAULT_MAX_AGE;
 
+  /**
+   * The methods whose fresh proof opens a registration from a session when the account already
+   * holds a second factor (SC049, CWE-308): a security key, TOTP or a recovery code - never the
+   * password or a federated sign-in alone, as for the first TOTP enrolment of an account with a
+   * key (T3-D1) and the removal of a key. {@code RECOVERY_CODE} stays, so that a holder who lost
+   * the key replaces it with the password and a code (Architecture 5.6).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final Set<ProofMethod> HELD_FACTOR_PROOF_METHODS = Set.copyOf(
+      EnumSet.of(ProofMethod.SECURITY_KEY, ProofMethod.TOTP, ProofMethod.RECOVERY_CODE));
+
   /** Prefix of the {@code LoginFailed} reason of a refused assertion. */
   static final String FAILURE_REASON_PREFIX = SignInPath.SECURITY_KEY.code() + ": ";
 
@@ -234,6 +249,7 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
   private final SignInPathPolicies paths;
   private final FreshProofCheck freshProof;
   private final Duration freshProofMaxAge;
+  private final OtherSecondFactors otherSecondFactors;
   private final SecurityKeyPolicyEvaluator enrolmentStatus;
   private final EnrolmentLinkStore enrolmentLinks;
   private final Supplier<JCustosAuditService> audit;
@@ -263,6 +279,7 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
         : SignInPathPolicies.of(JCustosServiceResolver.loginAttemptPolicy());
     this.freshProof = builder.freshProof;
     this.freshProofMaxAge = builder.freshProofMaxAge;
+    this.otherSecondFactors = builder.otherSecondFactors;
     this.enrolmentStatus = builder.enrolmentStatus != null
         ? builder.enrolmentStatus
         : rules instanceof PolicySecurityKeyRules policyRules
@@ -455,7 +472,11 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     }
     SecurityKeyAccountState state;
     List<WebAuthnCredentialRecord> existing;
+    long removalEpoch;
     try {
+      // SC048: read after the admission, before the ceremony opens - a removal of keys after
+      // this point refuses the key when the registration finishes
+      removalEpoch = credentials.removalEpoch();
       Result<SecurityKeyAccountState, SecurityKeyStoreRefusal> created = accounts.createIfAbsent(
           SecurityKeyAccountState.initial(tenant, request.subject(), configuration.rpId(),
               UserHandle.random(random)));
@@ -485,7 +506,8 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     Set<CredentialId> excluded = existing.stream().map(WebAuthnCredentialRecord::credentialId)
         .collect(Collectors.toUnmodifiableSet());
     return open(CeremonySpec.registration(request.kind(), configuration.rpId(), request.subject(),
-            state.userHandle(), userVerification, rule.acceptedKeys(), excluded),
+            state.userHandle(), userVerification, rule.acceptedKeys(), excluded)
+            .withRemovalEpoch(removalEpoch),
         request.binding(), record -> ceremonies.creationOptionsJson(record.challenge(), start));
   }
 
@@ -540,13 +562,23 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     return Optional.of(new CeremonyError.EnrolmentPeriodEnded());
   }
 
-  /** Fresh proof for a registration from a session; a confirmed link for an enrolment. */
+  /**
+   * Fresh proof for a registration from a session; a confirmed link for an enrolment. An
+   * account that already holds a second factor - an active key of this RP ID, or what
+   * {@link Builder#otherSecondFactors} reports - needs a fresh proof of one of
+   * {@link #HELD_FACTOR_PROOF_METHODS} (SC049); the password or a federated sign-in alone opens
+   * only the first registration of an account without one.
+   */
   private Optional<CeremonyError> admitRegistration(RegistrationRequest request) {
     if (request.kind() == CeremonyKind.REGISTRATION) {
+      Instant now = clock.instant();
       boolean fresh;
       try {
-        fresh = freshProof.hasFreshProof(tenant, request.subject(), request.binding(),
-            freshProofMaxAge, clock.instant());
+        fresh = holdsSecondFactor(request.subject())
+            ? freshProof.hasFreshProof(tenant, request.subject(), request.binding(),
+                freshProofMaxAge, now, HELD_FACTOR_PROOF_METHODS)
+            : freshProof.hasFreshProof(tenant, request.subject(), request.binding(),
+                freshProofMaxAge, now);
       } catch (RuntimeException checkFailure) {
         logger().warn("webauthn/fresh-proof-unavailable: {}", checkFailure.getClass().getName());
         fresh = false;
@@ -569,6 +601,39 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
       logger().warn("webauthn/enrolment-link-unavailable: {}", storeFailure.getClass().getName());
       return Optional.of(new CeremonyError.Unavailable());
     }
+  }
+
+  /**
+   * SC049: whether the account holds a second factor. A failure of either source counts as
+   * {@code true} (fail closed): the registration then needs a proof of a second factor.
+   */
+  private boolean holdsSecondFactor(SubjectId subject) {
+    try {
+      if (credentials.listFor(tenant, subject, configuration.rpId()).stream()
+          .anyMatch(WebAuthnCredentialRecord::usable)) {
+        return true;
+      }
+    } catch (RuntimeException storeFailure) {
+      logger().warn("webauthn/held-factors-unavailable: the keys of the account could not be "
+          + "read; a registration needs a proof of a second factor: {}",
+          storeFailure.getClass().getName());
+      return true;
+    }
+    Result<Boolean, String> other;
+    try {
+      other = otherSecondFactors.heldBy(tenant, subject);
+    } catch (RuntimeException sourceFailure) {
+      other = Result.failure(sourceFailure.getClass().getName());
+    }
+    if (other == null) {
+      other = Result.failure("the source answered null");
+    }
+    return other.fold(Boolean.TRUE::equals, reason -> {
+      logger().warn("webauthn/held-factors-unavailable: the other second factors of the account "
+          + "could not be read; a registration needs a proof of a second factor: {}",
+          LogFieldScrubber.scrub(String.valueOf(reason)));
+      return true;
+    });
   }
 
   @Override
@@ -625,7 +690,8 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
         DEFAULT_LABEL);
     Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> added;
     try {
-      added = credentials.add(stored);
+      // SC048 (CWE-362, CWE-367): stored only while no removal of keys ran since the start
+      added = credentials.addIfNotRemovedSince(stored, record.removalEpoch());
     } catch (RuntimeException storeFailure) {
       // an outage is no verdict on the registration: the admission is given back
       return unavailable("registration finish", storeFailure);
@@ -633,9 +699,17 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     if (added instanceof Result.Failure<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> no) {
       // the store refused the key (duplicate, capacity): a verdict, counted
       report.outcome = AttemptOutcome.FAILURE;
-      CeremonyError error = no.error() instanceof SecurityKeyStoreRefusal.Duplicate
-          ? new CeremonyError.DuplicateCredential()
-          : new CeremonyError.Unavailable();
+      CeremonyError error = switch (no.error()) {
+        case SecurityKeyStoreRefusal.Duplicate ignored -> new CeremonyError.DuplicateCredential();
+        // SC048: the account's keys were removed while the registration ran
+        case SecurityKeyStoreRefusal.Stale ignored -> new CeremonyError.KeysReset();
+        default -> new CeremonyError.Unavailable();
+      };
+      if (error instanceof CeremonyError.KeysReset) {
+        logger().warn("webauthn/registration-overtaken-by-reset: the keys were removed while a "
+            + "registration of subject '{}' ran; the key is not stored",
+            LogFieldScrubber.scrub(subject.value()));
+      }
       publish(new SecurityKeyRegistrationRejected(clock.instant(), subject.value(), error.code(),
           aaguidText(key.aaguid()), sessionRef));
       return Result.failure(error);
@@ -1403,6 +1477,7 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     private SignInPathPolicies paths;
     private FreshProofCheck freshProof = FreshProofCheck.refuseAll();
     private Duration freshProofMaxAge = DEFAULT_FRESH_PROOF_MAX_AGE;
+    private OtherSecondFactors otherSecondFactors = OtherSecondFactors.none();
     private SecurityKeyPolicyEvaluator enrolmentStatus;
     private EnrolmentLinkStore enrolmentLinks;
     private Supplier<JCustosAuditService> audit = JCustosServiceResolver::securityAuditService;
@@ -1478,6 +1553,28 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
         throw new IllegalArgumentException("maxAge must be positive");
       }
       this.freshProofMaxAge = maxAge;
+      return this;
+    }
+
+    /**
+     * The second factors of an account besides its security keys (SC049) - usually
+     * {@code OtherSecondFactors.totp(totpStore)}, with
+     * {@code .or(OtherSecondFactors.recoveryCodes(recoveryCodeService))} where recovery codes are
+     * issued. An account that holds one of them, or an active key of this RP ID (which the
+     * service reads itself), registers a further key from a session only with a fresh proof of
+     * {@link #HELD_FACTOR_PROOF_METHODS}; the password or a federated sign-in alone would let a
+     * hijacked session plant a persistent factor of its own (CWE-308). A failing source counts
+     * as holding a factor (fail closed).
+     *
+     * @param source the other second factors; default {@link OtherSecondFactors#none()} - only
+     *               the keys count, so an account that holds TOTP alone still registers its
+     *               first key with the password until the source is configured
+     * @return this builder
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Builder otherSecondFactors(OtherSecondFactors source) {
+      this.otherSecondFactors = Objects.requireNonNull(source, "source must not be null");
       return this;
     }
 

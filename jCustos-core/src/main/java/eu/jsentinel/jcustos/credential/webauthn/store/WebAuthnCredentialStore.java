@@ -49,6 +49,16 @@ import java.util.Optional;
  *   <li><strong>The last key.</strong> {@link #remove} counts the account's active keys and
  *       removes in the same atomic step, so two concurrent removals cannot together undercut
  *       the minimum the caller requires.</li>
+ *   <li><strong>Removal epoch</strong> (SC048, since 00.87.00). Every {@link #removeAllFor}
+ *       raises the {@link #removalEpoch()}, whether or not it found a key and for whichever
+ *       account; {@link #add} and the removal of a single key ({@link #remove}) leave it alone.
+ *       {@link #addIfNotRemovedSince} refuses a key once the epoch moved on - in the same atomic
+ *       step as the insert. The ceremony service reads the epoch when a registration starts and
+ *       stores with it when the registration finishes, so a registration that overlaps an
+ *       administrative reset or an emergency revocation never leaves a key behind (CWE-362,
+ *       CWE-367). The epoch need not survive a restart, but it must not start at a fixed value:
+ *       a stored ceremony can outlive a restart, and an epoch that falls back to the same start
+ *       value would let it match again. Start it at a random value.</li>
  * </ul>
  *
  * @since 00.86.00
@@ -57,7 +67,8 @@ import java.util.Optional;
 public interface WebAuthnCredentialStore {
 
   /**
-   * Stores a newly registered key.
+   * Stores a newly registered key. A registration from a ceremony stores with
+   * {@link #addIfNotRemovedSince} instead (SC048).
    *
    * @param record the key; {@link eu.jsentinel.jcustos.credential.webauthn.KeyStatus#ACTIVE}
    *               with version {@code 0}; non-null
@@ -65,6 +76,39 @@ public interface WebAuthnCredentialStore {
    * @throws IllegalArgumentException when the record is not active or its version is not 0
    */
   Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> add(WebAuthnCredentialRecord record);
+
+  /**
+   * The current removal epoch: a number that every call of {@link #removeAllFor} raises,
+   * whether or not it removed a key (SC048). A caller reads it before it commits to a
+   * registration - the ceremony service when the registration starts - and passes it to
+   * {@link #addIfNotRemovedSince}. One epoch for the whole store is enough: a registration that
+   * overlaps the reset of another account is refused as well and is repeated, which fails
+   * closed (decision SC048-D1). The epoch need not survive a restart; it starts at a random
+   * value.
+   *
+   * @return the epoch
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  long removalEpoch();
+
+  /**
+   * {@link #add} under a condition: only if no {@link #removeAllFor} has run since
+   * {@link #removalEpoch()} returned {@code removalEpoch} (SC048). The check and the insert are
+   * one atomic step, so a removal either happens before it - and the key is refused - or after
+   * it, and removes the new key.
+   *
+   * @param record       the key; {@link eu.jsentinel.jcustos.credential.webauthn.KeyStatus#ACTIVE}
+   *                     with version {@code 0}; non-null
+   * @param removalEpoch the epoch read before the caller committed to the registration
+   * @return the stored record; {@link SecurityKeyStoreRefusal.Stale} when a removal ran since;
+   *         otherwise as {@link #add}
+   * @throws IllegalArgumentException when the record is not active or its version is not 0
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> addIfNotRemovedSince(
+      WebAuthnCredentialRecord record, long removalEpoch);
 
   /**
    * The key with {@code credentialId} at {@code rpId}, if it belongs to {@code tenant}.
@@ -124,7 +168,8 @@ public interface WebAuthnCredentialStore {
                                                                    int keepActive);
 
   /**
-   * Removes every key of an account at an RP ID - the administrative reset (Architecture 5.8).
+   * Removes every key of an account at an RP ID - the administrative reset (Architecture 5.8)
+   * and the emergency revocation. Raises the {@link #removalEpoch()} in every case (SC048).
    *
    * @param tenant  the tenant; non-null
    * @param subject the account; non-null

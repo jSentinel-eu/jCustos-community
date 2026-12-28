@@ -240,7 +240,7 @@ public final class WebAuthnCeremonyStore implements HasLogger {
     CeremonyRecord record = new CeremonyRecord(purpose, owner,
         lookupKey(id), now, now.plus(ttl), SingleUseState.OPEN, 0L, spec.kind(), spec.rpId(),
         challenge, spec.subject(), spec.userHandle(), spec.userVerification(),
-        spec.acceptedKeys(), spec.credentialIds());
+        spec.acceptedKeys(), spec.credentialIds(), spec.removalEpoch());
     Result<Integer, TokenCapacityExceeded> stored;
     try {
       stored = store.issueReplacingOpen(owner, List.of(record), now, SiblingRule.NONE);

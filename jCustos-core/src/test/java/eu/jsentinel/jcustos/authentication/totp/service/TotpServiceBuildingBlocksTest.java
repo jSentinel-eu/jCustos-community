@@ -470,5 +470,28 @@ class TotpServiceBuildingBlocksTest {
           });
       assertTrue(OtherSecondFactors.recoveryCodes(down).heldBy(TENANT, ALICE).isFailure());
     }
+
+    @Test
+    @DisplayName("SC049: TOTP counts for a key registration; a failing or null-answering store is undecided")
+    void totp() {
+      TotpFixture f = new TotpFixture();
+      OtherSecondFactors totp = OtherSecondFactors.totp(f.credentials);
+      assertEquals(Boolean.FALSE, totp.heldBy(TENANT, ALICE).getOrThrow());
+      f.credentials.activate(TotpCredentialRecord.activated(TENANT, ALICE,
+          new TotpCredentialId("c-alice"), TotpParameters.DEFAULT,
+          new EncryptedSecret("totp-k1", new byte[12], new byte[36]), -1L, T0)).getOrThrow();
+      assertEquals(Boolean.TRUE, totp.heldBy(TENANT, ALICE).getOrThrow());
+      assertEquals(Boolean.FALSE, totp.heldBy(TENANT, BOB).getOrThrow());
+      assertEquals(Boolean.FALSE, totp.heldBy(new TenantId("other"), ALICE).getOrThrow(),
+          "a TOTP credential of another tenant does not count");
+
+      assertTrue(OtherSecondFactors.totp(failingFind(f.credentials)).heldBy(TENANT, ALICE)
+          .isFailure());
+      TotpCredentialStore nulling = (TotpCredentialStore) Proxy.newProxyInstance(
+          TotpCredentialStore.class.getClassLoader(), new Class<?>[] {TotpCredentialStore.class},
+          (proxy, method, args) -> null);
+      assertTrue(OtherSecondFactors.totp(nulling).heldBy(TENANT, ALICE).isFailure());
+      assertThrows(NullPointerException.class, () -> OtherSecondFactors.totp(null));
+    }
   }
 }

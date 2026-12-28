@@ -21,6 +21,7 @@ import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.RecoveryCodeRejected;
 import eu.jsentinel.jcustos.audit.RecoveryCodeUsed;
 import eu.jsentinel.jcustos.audit.RecoveryCodesGenerated;
@@ -302,10 +303,57 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
       return Result.failure(new RecoveryCodeError.Unavailable());
     }
     SingleUseTokenService.IssuedGeneration<RecoveryCodeRecord> codes = issued.getOrThrow();
+    Optional<RecoveryCodeError> overtaken = recheckAfterIssue(tenant, subject, freshSession,
+        owner);
+    if (overtaken.isPresent()) {
+      codes.destroyTokens();
+      return Result.failure(overtaken.get());
+    }
     Instant at = codes.records().getFirst().issuedAt();
     publish(tenant, new RecoveryCodesGenerated(at, subject.value(), codes.tokens().size(),
         generation, null, freshSession.value()));
     return Result.success(new IssuedRecoveryCodes(codes.tokens(), generation, at));
+  }
+
+  /**
+   * SC048 (CWE-362, CWE-367): the fresh proof is checked once more after the generation was
+   * stored, before a code leaves the service. An administrative reset of the security keys
+   * removes the account's step-up assurances before it retires the open codes a second time
+   * ({@code DefaultSecurityKeyAdministration.resetKeys}): a generation stored before that second
+   * retirement is retired by it, and one stored after it fails this check, which then retires
+   * the generation. A reset therefore never leaves a generation that a request admitted before
+   * or during the reset produced.
+   *
+   * @return empty when the proof still holds; otherwise the error to answer, with the new
+   *     generation retired
+   */
+  private Optional<RecoveryCodeError> recheckAfterIssue(TenantId tenant, SubjectId subject,
+                                                        SessionId freshSession,
+                                                        TokenOwner owner) {
+    RecoveryCodeError error;
+    try {
+      StepUpCheck again = stepUp.check(freshSession, tenant, subject, freshProof);
+      if (again instanceof StepUpCheck.Satisfied) {
+        return Optional.empty();
+      }
+      error = new RecoveryCodeError.FreshProofRequired(freshProof);
+    } catch (RuntimeException stepUpFailure) {
+      logger().warn("recovery-code/step-up-failed: the fresh proof could not be checked again "
+          + "after the issue: {}", stepUpFailure.getClass().getName());
+      error = new RecoveryCodeError.Unavailable();
+    }
+    try {
+      tokens.retireOpen(owner);
+    } catch (RuntimeException retireFailure) {
+      // the plain codes never leave the service, so a code of the generation cannot be known
+      logger().error("recovery-code/overtaken-generation-not-retired: a generation issued while "
+          + "the fresh proof was withdrawn could not be retired: {}",
+          retireFailure.getClass().getName());
+    }
+    logger().warn("recovery-code/generation-overtaken: the fresh proof was withdrawn while a new "
+        + "generation was issued for subject '{}'; the generation is retired",
+        LogFieldScrubber.scrub(subject.value()));
+    return Optional.of(error);
   }
 
   @Override

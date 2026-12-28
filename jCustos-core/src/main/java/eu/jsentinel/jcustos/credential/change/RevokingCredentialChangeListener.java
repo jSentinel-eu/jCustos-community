@@ -29,14 +29,18 @@ import eu.jsentinel.jcustos.authentication.ApiKeyRecord;
 import eu.jsentinel.jcustos.authentication.ApiKeyStore;
 import eu.jsentinel.jcustos.authentication.StoreBackedRememberMeService;
 import eu.jsentinel.jcustos.authentication.TokenService;
+import eu.jsentinel.jcustos.authentication.assurance.StepUpService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.logout.SubjectSessionRegistry;
 import eu.jsentinel.jcustos.session.JCustosVersionKey;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
@@ -77,6 +81,22 @@ import java.util.function.IntSupplier;
  *       ({@link Builder#pendingSignIns(PendingSignInRetirer)}, SC016, since
  *       00.87.00) - for every cause, so that a password step taken before the
  *       change cannot be finished after it.</li>
+ *   <li>It marks the subject's session records {@code REVOKED}
+ *       ({@link Builder#sessions(SubjectSessionRegistry)}, SC047, since 00.87.00) - for every
+ *       cause, so that the session store refuses the sessions on its own (the store channel of
+ *       the REST filters) and administration views over the store no longer list them as
+ *       active.</li>
+ *   <li>It withdraws the subject's open enrolment links
+ *       ({@link Builder#enrolmentLinks(EnrolmentLinkStore)}, SC045, since 00.87.00) - only when
+ *       the account was disabled or marked compromised ({@link #DEFAULT_ENROLMENT_LINK_CAUSES}),
+ *       so that a link issued before the shutdown cannot be redeemed once the account is
+ *       enabled again (CWE-613, CWE-640). A temporary lock keeps the links, as it keeps the
+ *       password-reset links (SB20; decision SC045-D1).</li>
+ *   <li>It removes the step-up assurances of every session of the subject
+ *       ({@link Builder#stepUp(StepUpService)}, SC046, since 00.87.00) - for every cause and
+ *       as the last step, so that no proof recorded with the old password or a revoked factor,
+ *       nor one recorded while the change ran, still meets a step-up requirement of a session
+ *       that survived the version bump.</li>
  * </ul>
  *
  * <p><strong>Grants of an embedded authorisation server</strong> (SC023, since
@@ -103,7 +123,9 @@ import java.util.function.IntSupplier;
  * reset of TOTP and the holder's removal of TOTP (SC009, since 00.87.00) and
  * the redemption of an emergency link - report that as a failure; every other
  * flow logs it and keeps its result, as for any listener that throws. A fail-closed
- * listener needs the version store, because without it no session ends.</p>
+ * listener needs the version store, because without it no session ends; the session-record
+ * step ({@link Builder#sessions}) is an addition to it, not a replacement (decision SC047-D1):
+ * only the version is evaluated by every adapter.</p>
  *
  * <p>The credential services identify the account by username. The listener
  * maps it to a {@link SubjectId} with {@link SubjectId#of(String)} unless
@@ -150,8 +172,28 @@ public final class RevokingCredentialChangeListener
   public static final Set<Cause> DEFAULT_API_KEY_CAUSES =
       Set.of(Cause.ACCOUNT_DISABLED, Cause.ACCOUNT_LOCKED, Cause.ACCOUNT_COMPROMISED);
 
+  /**
+   * The causes after which {@link Builder#enrolmentLinks(EnrolmentLinkStore)} withdraws the
+   * subject's open enrolment links: the account was disabled or marked compromised (SC045,
+   * decision SC045-D1). A lock keeps them, as it keeps the password-reset links (SB20).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final Set<Cause> DEFAULT_ENROLMENT_LINK_CAUSES =
+      Set.of(Cause.ACCOUNT_DISABLED, Cause.ACCOUNT_COMPROMISED);
+
   /** Name of the API-key step in the logs and in the fail-closed message. */
   private static final String API_KEY_STEP = "api-key";
+
+  /** Name of the session-record step in the logs and in the fail-closed message (SC047). */
+  static final String SESSION_RECORD_STEP = "session-records";
+
+  /** Name of the enrolment-link step in the logs and in the fail-closed message (SC045). */
+  static final String ENROLMENT_LINK_STEP = "enrolment-links";
+
+  /** Name of the step-up assurance step in the logs and in the fail-closed message (SC046). */
+  static final String STEP_UP_ASSURANCE_STEP = "step-up-assurance";
 
   /** Name of the pending-sign-in step in the logs and in the fail-closed message (SC016). */
   static final String PENDING_SIGN_IN_STEP = "pending-sign-in";
@@ -162,6 +204,9 @@ public final class RevokingCredentialChangeListener
   private final ApiKeyStore apiKeyStore;
   private final Set<Cause> apiKeyCauses;
   private final PendingSignInRetirer pendingSignIns;
+  private final SubjectSessionRegistry sessions;
+  private final EnrolmentLinkStore enrolmentLinks;
+  private final StepUpService stepUp;
   private final Map<TenantId, StoreBackedRememberMeService> rememberMeByTenant;
   private final Map<TenantId, TokenService> tokensByTenant;
   private final TenantId tenant;
@@ -180,6 +225,9 @@ public final class RevokingCredentialChangeListener
     this.apiKeyStore = builder.apiKeyStore;
     this.apiKeyCauses = builder.apiKeyCauses;
     this.pendingSignIns = builder.pendingSignIns;
+    this.sessions = builder.sessions;
+    this.enrolmentLinks = builder.enrolmentLinks;
+    this.stepUp = builder.stepUp;
     this.rememberMeByTenant = Map.copyOf(builder.rememberMeByTenant);
     this.tokensByTenant = Map.copyOf(builder.tokensByTenant);
     this.tenant = builder.tenant;
@@ -232,6 +280,15 @@ public final class RevokingCredentialChangeListener
     }
     int tokenSteps = 0;
     int revoked = 0;
+    if (sessions != null) {
+      tokenSteps++;
+      int count = count(SESSION_RECORD_STEP, username,
+          () -> revokeSessionRecords(changed, tenantPassed, subject));
+      if (count < 0) {
+        failedSteps.add(SESSION_RECORD_STEP);
+      }
+      revoked += Math.max(count, 0);
+    }
     StoreBackedRememberMeService rememberMe = rememberMeByTenant.get(changed);
     if (rememberMe != null || rememberMeService != null) {
       tokenSteps++;
@@ -276,8 +333,20 @@ public final class RevokingCredentialChangeListener
         && !retirePendingSignIns(changed, tenantPassed, subject, username, cause)) {
       failedSteps.add(PENDING_SIGN_IN_STEP);
     }
+    if (enrolmentLinks != null && DEFAULT_ENROLMENT_LINK_CAUSES.contains(cause)
+        && !attempt(ENROLMENT_LINK_STEP, username,
+            () -> enrolmentLinks.withdraw(changed, subject))) {
+      failedSteps.add(ENROLMENT_LINK_STEP);
+    }
+    // SC046: last, as in the administrative reset - a proof recorded while the steps above ran
+    // is removed as well
+    if (stepUp != null && !attempt(STEP_UP_ASSURANCE_STEP, username,
+        () -> stepUp.removeAllFor(changed, subject))) {
+      failedSteps.add(STEP_UP_ASSURANCE_STEP);
+    }
     boolean tokenStepFailed = failedSteps.contains("remember-me")
-        || failedSteps.contains("refresh-token") || failedSteps.contains(API_KEY_STEP);
+        || failedSteps.contains("refresh-token") || failedSteps.contains(API_KEY_STEP)
+        || failedSteps.contains(SESSION_RECORD_STEP);
     if (tokenSteps > 0 && !tokenStepFailed && revoked == 0) {
       reportEmptyRevocation(username, subject, cause);
     }
@@ -286,6 +355,22 @@ public final class RevokingCredentialChangeListener
           + failedSteps + " failed after the change " + cause + "; the artefacts of these steps "
           + "may still be valid");
     }
+  }
+
+  /**
+   * SC047: marks the subject's session records {@code REVOKED} - in the tenant of the change,
+   * or in the registry's own tenant for a change without one.
+   *
+   * @return the number of sessions this call ended
+   */
+  private int revokeSessionRecords(TenantId changed, boolean tenantPassed, SubjectId subject) {
+    Collection<String> ended = tenantPassed
+        ? sessions.clearAll(changed, subject)
+        : sessions.clearAll(subject);
+    if (ended == null) {
+      throw new IllegalStateException("the session registry answered null");
+    }
+    return ended.size();
   }
 
   /**
@@ -343,6 +428,36 @@ public final class RevokingCredentialChangeListener
   }
 
   /**
+   * @return whether the listener marks the subject's session records {@code REVOKED}
+   *     ({@link Builder#sessions}, SC047)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean revokesSessionRecords() {
+    return sessions != null;
+  }
+
+  /**
+   * @return whether the listener withdraws open enrolment links when the account is disabled or
+   *     marked compromised ({@link Builder#enrolmentLinks}, SC045)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean withdrawsEnrolmentLinks() {
+    return enrolmentLinks != null;
+  }
+
+  /**
+   * @return whether the listener removes the subject's step-up assurances
+   *     ({@link Builder#stepUp}, SC046)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean removesAssurances() {
+    return stepUp != null;
+  }
+
+  /**
    * SC002: services are registered per tenant, none for the tenant of the
    * change and no general one - the tokens of that tenant cannot be revoked.
    */
@@ -363,7 +478,10 @@ public final class RevokingCredentialChangeListener
 
   /**
    * @return whether the listener ends sessions: a {@link JCustosVersionStore} is
-   *     configured, whose version bump makes every earlier session stale
+   *     configured, whose version bump makes every earlier session stale. The bump reaches a
+   *     session only where an adapter checks the version - on REST the
+   *     {@code RestJCustosVersionFilter} the application puts into the chain itself;
+   *     {@link #revokesSessionRecords()} tells whether the store channel is fed as well (SC047)
    * @since 00.86.00
    */
   public boolean endsSessions() {
@@ -379,7 +497,7 @@ public final class RevokingCredentialChangeListener
   private void reportEmptyRevocation(String username, SubjectId subject, Cause cause) {
     emptyRevocations.incrementAndGet();
     String message = "credential/change-revoked-nothing: after the change {} of user '{}'"
-        + " no remember-me token, refresh token or API key of subject '{}' was found. If the tokens are issued"
+        + " no session record, remember-me token, refresh token or API key of subject '{}' was found. If the tokens are issued"
         + " for another subject id than this, they survived the change - configure"
         + " RevokingCredentialChangeListener.Builder.subjectResolver(...).";
     String user = LogFieldScrubber.scrub(username);
@@ -426,6 +544,9 @@ public final class RevokingCredentialChangeListener
     private ApiKeyStore apiKeyStore;
     private Set<Cause> apiKeyCauses = Set.of();
     private PendingSignInRetirer pendingSignIns;
+    private SubjectSessionRegistry sessions;
+    private EnrolmentLinkStore enrolmentLinks;
+    private StepUpService stepUp;
     private final Map<TenantId, StoreBackedRememberMeService> rememberMeByTenant = new HashMap<>();
     private final Map<TenantId, TokenService> tokensByTenant = new HashMap<>();
     private TenantId tenant = TenantId.DEFAULT;
@@ -521,6 +642,72 @@ public final class RevokingCredentialChangeListener
     @ExperimentalJCustosApi
     public Builder pendingSignIns(PendingSignInRetirer retirer) {
       this.pendingSignIns = Objects.requireNonNull(retirer, "retirer");
+      return this;
+    }
+
+    /**
+     * Marks the subject's session records {@code REVOKED} after every change (SC047, CWE-613),
+     * through {@link SubjectSessionRegistry#clearAll} - in the tenant of the change, or the
+     * registry's own tenant for a change without one. The version bump ends a session only
+     * where an adapter checks the version; on REST that is the {@code RestJCustosVersionFilter}
+     * the application puts into the chain itself. With this step the store channel of the REST
+     * filters ({@code RestSessionRevocation}) refuses the sessions as well, and administration
+     * views over {@code SessionStore.findAll()} show them as {@code REVOKED}.
+     *
+     * <p>A {@link eu.jsentinel.jcustos.logout.StoreBackedSubjectSessionRegistry} is bound to one
+     * tenant: bind it to the same tenant as {@link #tenant(TenantId)}, and let
+     * {@link #subjectResolver} answer the subject id the records are stored under. The number of
+     * ended sessions counts for {@code credential/change-revoked-nothing}; a failure counts as a
+     * failed step ({@link #failClosed()}). The step does not replace {@link #versionStore}: a
+     * fail-closed listener still needs it (decision SC047-D1).</p>
+     *
+     * @param registry the registry whose sessions of the subject are ended; non-null
+     * @return this builder
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Builder sessions(SubjectSessionRegistry registry) {
+      this.sessions = Objects.requireNonNull(registry, "registry");
+      return this;
+    }
+
+    /**
+     * Withdraws the subject's open enrolment links ({@link EnrolmentLinkStore#withdraw}) after
+     * the account was disabled or marked compromised ({@link #DEFAULT_ENROLMENT_LINK_CAUSES};
+     * SC045, CWE-613, CWE-640) - in the tenant of the change, or the builder tenant for a change
+     * without one. An {@code ADMIN_RESET} or {@code EMERGENCY} link issued before the shutdown
+     * is then no longer redeemable once the account is enabled again. A lock, a password change
+     * or reset and the change of a second factor keep the links - the administrative reset of
+     * the security keys issues its link and reports {@link Cause#SECURITY_KEYS_RESET} only
+     * afterwards. {@link #subjectResolver} has to answer the subject id the links were issued
+     * for. A failure counts as a failed step ({@link #failClosed()}).
+     *
+     * @param links the store whose open links of the subject are withdrawn; non-null
+     * @return this builder
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Builder enrolmentLinks(EnrolmentLinkStore links) {
+      this.enrolmentLinks = Objects.requireNonNull(links, "links");
+      return this;
+    }
+
+    /**
+     * Removes the step-up assurances of every session of the subject
+     * ({@link StepUpService#removeAllFor}) after every change (SC046, CWE-613), as the last
+     * step - in the tenant of the change, or the builder tenant for a change without one. A
+     * session that survives the version bump (a REST chain without the version filter, an
+     * adapter without the version check) then no longer meets a step-up requirement with a
+     * proof of the old password or of a revoked factor. A failure counts as a failed step
+     * ({@link #failClosed()}).
+     *
+     * @param stepUp the step-up service whose assurances of the subject are removed; non-null
+     * @return this builder
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Builder stepUp(StepUpService stepUp) {
+      this.stepUp = Objects.requireNonNull(stepUp, "stepUp");
       return this;
     }
 

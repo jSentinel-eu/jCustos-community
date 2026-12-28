@@ -181,13 +181,30 @@ class DefaultWebAuthnCeremonyServiceTest {
         TenantId.DEFAULT, subject, AuthenticationProof.password(clock.instant()), clock.instant()));
   }
 
+  /**
+   * SC049: the first key opens with the password; a further key needs a proof of a second
+   * factor - here the step-up with a registered key.
+   */
+  private void freshProof(SubjectId subject, CeremonyBinding binding) {
+    if (credentials.listFor(TenantId.DEFAULT, subject, RP_ID).isEmpty()) {
+      passwordProof(subject, binding);
+    } else {
+      keyProof(subject, binding);
+    }
+  }
+
+  private void keyProof(SubjectId subject, CeremonyBinding binding) {
+    success(assurances.recordProof(SessionId.of(binding.sessionRef()), TenantId.DEFAULT, subject,
+        AuthenticationProof.deviceBoundKey(clock.instant(), true), clock.instant()));
+  }
+
   private WebAuthnCredentialRecord register(SubjectId subject, EmulatedBrowser browser) {
     return register(subject, browser, SESSION);
   }
 
   private WebAuthnCredentialRecord register(SubjectId subject, EmulatedBrowser browser,
                                             CeremonyBinding binding) {
-    passwordProof(subject, binding);
+    freshProof(subject, binding);
     CeremonyOptions options = success(service.startRegistration(
         RegistrationRequest.forAccount(TenantId.DEFAULT, subject, subject.value(), binding)));
     return success(service.finishRegistration(options.id(), browser.create(options), binding));
@@ -266,7 +283,7 @@ class DefaultWebAuthnCeremonyServiceTest {
     @DisplayName("the options exclude the account's keys and ask for a discoverable key when passwordless is allowed")
     void optionsExcludeExistingKeys() {
       WebAuthnCredentialRecord first = register(ALICE, packedKey());
-      passwordProof(ALICE);
+      keyProof(ALICE, SESSION);
       CeremonyOptions options = success(service.startRegistration(
           RegistrationRequest.forAccount(TenantId.DEFAULT, ALICE, "alice", SESSION)));
       JsonNode tree = packedKey().tree(options);
@@ -274,6 +291,220 @@ class DefaultWebAuthnCeremonyServiceTest {
       assertEquals(first.credentialId().toBase64Url(),
           tree.get("excludeCredentials").get(0).get("id").asString());
       assertEquals("required", tree.get("authenticatorSelection").get("residentKey").asString());
+    }
+  }
+
+  @Nested
+  @DisplayName("SC048 - a registration that overlaps a removal of keys")
+  class RegistrationAgainstReset {
+
+    @Test
+    @DisplayName("keys removed between start and finish: keys-reset, no key, an audit event")
+    void resetBetweenStartAndFinishRefusesTheKey() {
+      register(ALICE, packedKey());
+      keyProof(ALICE, SESSION);
+      CeremonyOptions options = success(service.startRegistration(
+          RegistrationRequest.forAccount(TenantId.DEFAULT, ALICE, "alice", SESSION)));
+      // the administrative reset (or an emergency revocation) removes every key
+      assertEquals(1, credentials.removeAllFor(TenantId.DEFAULT, ALICE, RP_ID));
+
+      CeremonyError refusal = failure(service.finishRegistration(options.id(),
+          packedKey().create(options), SESSION));
+
+      assertEquals(new CeremonyError.KeysReset(), refusal);
+      assertEquals(List.of(), credentials.listFor(TenantId.DEFAULT, ALICE, RP_ID),
+          "the key planted after the reset is not stored");
+      SecurityKeyRegistrationRejected rejected =
+          audit.single(SecurityKeyRegistrationRejected.class);
+      assertEquals("alice", rejected.subjectId());
+      assertEquals(CeremonyError.KeysReset.CODE, rejected.failureCode());
+      assertFalse(refusal.countsAsFailedFactor());
+    }
+
+    @Test
+    @DisplayName("a reset of an account without keys refuses its ceremony as well")
+    void resetOfAnAccountWithoutKeysRefusesTheFirstKey() {
+      passwordProof(ALICE);
+      CeremonyOptions options = success(service.startRegistration(
+          RegistrationRequest.forAccount(TenantId.DEFAULT, ALICE, "alice", SESSION)));
+      credentials.removeAllFor(TenantId.DEFAULT, ALICE, RP_ID);
+
+      assertEquals(new CeremonyError.KeysReset(), failure(service.finishRegistration(
+          options.id(), packedKey().create(options), SESSION)));
+      assertEquals(List.of(), credentials.listFor(TenantId.DEFAULT, ALICE, RP_ID));
+    }
+
+    @Test
+    @DisplayName("the removal of a single key and a ceremony started after the reset do not refuse")
+    void singleRemovalAndLaterCeremonyRegister() {
+      WebAuthnCredentialRecord first = register(ALICE, packedKey());
+      register(ALICE, packedKey());
+      keyProof(ALICE, SESSION);
+      CeremonyOptions options = success(service.startRegistration(
+          RegistrationRequest.forAccount(TenantId.DEFAULT, ALICE, "alice", SESSION)));
+      success(credentials.remove(TenantId.DEFAULT, ALICE, RP_ID, first.credentialId(), 0));
+      success(service.finishRegistration(options.id(), packedKey().create(options), SESSION));
+      assertEquals(2, credentials.listFor(TenantId.DEFAULT, ALICE, RP_ID).size());
+
+      credentials.removeAllFor(TenantId.DEFAULT, ALICE, RP_ID);
+      register(ALICE, packedKey());
+      assertEquals(1, credentials.listFor(TenantId.DEFAULT, ALICE, RP_ID).size(),
+          "a ceremony started after the reset registers");
+    }
+
+    @Test
+    @DisplayName("a key store that cannot read its epoch refuses the start as unavailable")
+    void epochOutageIsUnavailable() {
+      WebAuthnCredentialStore failing = (WebAuthnCredentialStore) Proxy.newProxyInstance(
+          WebAuthnCredentialStore.class.getClassLoader(),
+          new Class<?>[] {WebAuthnCredentialStore.class},
+          (proxy, method, args) -> {
+            if (method.getName().equals("removalEpoch")) {
+              throw new IllegalStateException("store down");
+            }
+            try {
+              return method.invoke(credentials, args);
+            } catch (InvocationTargetException e) {
+              throw e.getCause();
+            }
+          });
+      service = builder(failing).build();
+      passwordProof(ALICE);
+      assertEquals(new CeremonyError.Unavailable(), failure(service.startRegistration(
+          RegistrationRequest.forAccount(TenantId.DEFAULT, ALICE, "alice", SESSION))));
+    }
+  }
+
+  @Nested
+  @DisplayName("SC049 - a further key needs a proof of a second factor")
+  class HeldFactorProof {
+
+    private RegistrationRequest request() {
+      return RegistrationRequest.forAccount(TenantId.DEFAULT, ALICE, "alice", SESSION);
+    }
+
+    private void proof(AuthenticationProof proof) {
+      success(assurances.recordProof(SessionId.of(SESSION.sessionRef()), TenantId.DEFAULT, ALICE,
+          proof, clock.instant()));
+    }
+
+    @Test
+    @DisplayName("an account without a second factor registers its first key with the password")
+    void firstKeyWithThePassword() {
+      passwordProof(ALICE);
+      success(service.startRegistration(request()));
+    }
+
+    @Test
+    @DisplayName("an account with a key: the password alone is refused, a fresh key proof opens")
+    void secondKeyNeedsAKeyProof() {
+      register(ALICE, packedKey());
+      clock.advance(Duration.ofMinutes(10));
+      passwordProof(ALICE);
+      assertEquals(new CeremonyError.FreshProofRequired(Duration.ofMinutes(5)),
+          failure(service.startRegistration(request())),
+          "a hijacked session with the password must not plant a persistent key");
+
+      keyProof(ALICE, SESSION);
+      success(service.startRegistration(request()));
+    }
+
+    @Test
+    @DisplayName("TOTP and a recovery code count as the proof, a federated sign-in does not")
+    void otherMethods() {
+      register(ALICE, packedKey());
+      clock.advance(Duration.ofMinutes(10));
+      proof(AuthenticationProof.totp(clock.instant()));
+      success(service.startRegistration(request()));
+
+      clock.advance(Duration.ofMinutes(10));
+      proof(AuthenticationProof.recoveryCode(clock.instant()));
+      success(service.startRegistration(request()));
+
+      clock.advance(Duration.ofMinutes(10));
+      proof(AuthenticationProof.enrolmentLink(clock.instant()));
+      assertInstanceOf(CeremonyError.FreshProofRequired.class,
+          failure(service.startRegistration(request())));
+    }
+
+    @Test
+    @DisplayName("an old key proof is not fresh")
+    void staleKeyProofIsRefused() {
+      register(ALICE, packedKey());
+      keyProof(ALICE, SESSION);
+      clock.advance(Duration.ofMinutes(6));
+      passwordProof(ALICE);
+      assertInstanceOf(CeremonyError.FreshProofRequired.class,
+          failure(service.startRegistration(request())));
+    }
+
+    @Test
+    @DisplayName("a revoked key is no held factor; a key of another account is not either")
+    void revokedAndForeignKeys() {
+      WebAuthnCredentialRecord only = register(ALICE, packedKey());
+      register(BOB, packedKey(), new CeremonyBinding("session-bob", ORIGIN, Optional.empty()));
+      success(credentials.update(only, only.withStatus(KeyStatus.REVOKED)));
+      clock.advance(Duration.ofMinutes(10));
+      passwordProof(ALICE);
+      success(service.startRegistration(request()));
+    }
+
+    @Test
+    @DisplayName("an account that holds TOTP: the password alone is refused once the source is configured")
+    void otherSecondFactorsSource() {
+      service = builder().otherSecondFactors((tenant, subject) ->
+          Result.success(subject.equals(ALICE))).build();
+      passwordProof(ALICE);
+      assertInstanceOf(CeremonyError.FreshProofRequired.class,
+          failure(service.startRegistration(request())));
+      proof(AuthenticationProof.totp(clock.instant()));
+      success(service.startRegistration(request()));
+    }
+
+    @Test
+    @DisplayName("a failing source of the held factors refuses the password alone (fail closed)")
+    void failingSourcesFailClosed() {
+      service = builder().otherSecondFactors((tenant, subject) -> Result.failure("down"))
+          .build();
+      passwordProof(ALICE);
+      assertInstanceOf(CeremonyError.FreshProofRequired.class,
+          failure(service.startRegistration(request())));
+
+      service = builder().otherSecondFactors((tenant, subject) -> {
+        throw new IllegalStateException("down");
+      }).build();
+      assertInstanceOf(CeremonyError.FreshProofRequired.class,
+          failure(service.startRegistration(request())));
+
+      WebAuthnCredentialStore failing = (WebAuthnCredentialStore) Proxy.newProxyInstance(
+          WebAuthnCredentialStore.class.getClassLoader(),
+          new Class<?>[] {WebAuthnCredentialStore.class},
+          (proxy, method, args) -> {
+            if (method.getName().equals("listFor")) {
+              throw new IllegalStateException("store down");
+            }
+            try {
+              return method.invoke(credentials, args);
+            } catch (InvocationTargetException e) {
+              throw e.getCause();
+            }
+          });
+      service = builder(failing).build();
+      assertInstanceOf(CeremonyError.FreshProofRequired.class,
+          failure(service.startRegistration(request())));
+    }
+
+    @Test
+    @DisplayName("a check that knows only the method-blind variant refuses a further key (fail closed)")
+    void methodBlindCheckRefusesAFurtherKey() {
+      register(ALICE, packedKey());
+      FreshProofCheck blind = (tenant, subject, binding, maxAge, now) -> true;
+      service = builder().freshProof(blind, Duration.ofMinutes(5)).build();
+      assertInstanceOf(CeremonyError.FreshProofRequired.class,
+          failure(service.startRegistration(request())));
+      // the first key of another account still opens with the method-blind check
+      success(service.startRegistration(RegistrationRequest.forAccount(TenantId.DEFAULT, BOB,
+          "bob", new CeremonyBinding("session-bob", ORIGIN, Optional.empty()))));
     }
   }
 
@@ -873,7 +1104,7 @@ class DefaultWebAuthnCeremonyServiceTest {
     }
 
     private CeremonyOptions startRegistration(SubjectId subject) {
-      passwordProof(subject);
+      freshProof(subject, SESSION);
       return success(service.startRegistration(
           RegistrationRequest.forAccount(TenantId.DEFAULT, subject, subject.value(), SESSION)));
     }
@@ -929,7 +1160,7 @@ class DefaultWebAuthnCeremonyServiceTest {
           WebAuthnCredentialStore.class.getClassLoader(),
           new Class<?>[] {WebAuthnCredentialStore.class},
           (proxy, method, args) -> {
-            if (method.getName().equals("add") && down.get()) {
+            if (method.getName().equals("addIfNotRemovedSince") && down.get()) {
               throw new IllegalStateException("store down");
             }
             try {

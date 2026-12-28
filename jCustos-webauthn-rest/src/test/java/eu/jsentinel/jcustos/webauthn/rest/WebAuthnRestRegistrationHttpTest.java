@@ -118,6 +118,26 @@ class WebAuthnRestRegistrationHttpTest {
   }
 
   @Test
+  @DisplayName("SC049: a second key from a password session gets 401 fresh-proof-required; a step-up with the first key opens it")
+  void secondKey_needsAStepUpWithTheFirstKey() {
+    EmulatedBrowser first = newKey();
+    fixture.register("alice", first);
+    String token = fixture.session("alice");
+
+    HttpResponse<String> refused = fixture.post(PATH_REGISTRATION_OPTIONS, "{}", token);
+    assertProblem(refused, HttpStatus.UNAUTHORIZED, "webauthn/fresh-proof-required");
+    assertEquals(WebAuthnRestHandler.MESSAGE_FRESH_PROOF_REQUIRED, json(refused).get("message"));
+
+    fixture.stepUp(token, first);
+    HttpResponse<String> options = fixture.post(PATH_REGISTRATION_OPTIONS, "{}", token);
+    HttpResponse<String> finished = fixture.post(PATH_REGISTRATION,
+        answer(ceremonyId(options), newKey().create(publicKey(options))), token);
+    assertEquals(HttpStatus.CREATED.code(), finished.statusCode(), finished.body());
+    assertEquals(2, fixture.credentials.listFor(TenantId.DEFAULT, SubjectId.of("alice"),
+        RestFixture.RP_ID).size());
+  }
+
+  @Test
   @DisplayName("a key whose credential id is registered already is refused with 409 duplicate-credential")
   void sameKeyTwice_isAConflict() {
     EmulatedBrowser first = newKey();
@@ -126,6 +146,7 @@ class WebAuthnRestRegistrationHttpTest {
         new CredentialIdReusingAuthenticator(new AAGUID(RestFixture.MODEL),
             CredentialId.fromBase64Url(registered).bytes()));
     String token = fixture.session("alice");
+    fixture.stepUp(token, first);
     HttpResponse<String> options = fixture.post(PATH_REGISTRATION_OPTIONS, "{}", token);
 
     HttpResponse<String> duplicate = fixture.post(PATH_REGISTRATION,
@@ -172,6 +193,7 @@ class WebAuthnRestRegistrationHttpTest {
       fixture.register("alice", newKey());
     }
     String token = fixture.session("alice");
+    fixture.keyProof(token, "alice");
     HttpResponse<String> options = fixture.post(PATH_REGISTRATION_OPTIONS, "{}", token);
     assertEquals(HttpStatus.OK.code(), options.statusCode(), options.body());
 
@@ -197,7 +219,7 @@ class WebAuthnRestRegistrationHttpTest {
         HttpStatus.SERVICE_UNAVAILABLE, "webauthn/unavailable");
 
     WebAuthnCredentialStore credentials = failing(WebAuthnCredentialStore.class,
-        fixture.credentials, "add");
+        fixture.credentials, "addIfNotRemovedSince");
     fixture.serve(handlerOver(credentials, fixture.accounts));
     HttpResponse<String> options = fixture.post(PATH_REGISTRATION_OPTIONS, "{}", token);
     assertProblem(fixture.post(PATH_REGISTRATION,

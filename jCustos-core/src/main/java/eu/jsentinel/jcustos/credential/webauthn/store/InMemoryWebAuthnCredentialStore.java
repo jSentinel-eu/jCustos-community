@@ -24,6 +24,7 @@ import eu.jsentinel.jcustos.credential.webauthn.KeyStatus;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.util.CapacityBound;
 
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -39,7 +40,8 @@ import java.util.Set;
  *
  * <p>Every operation runs under the store's lock, so the duplicate check and the insert of
  * {@link #add}, the compare-and-set of {@link #update} and the count and removal of
- * {@link #remove} are each one atomic step.</p>
+ * {@link #remove} are each one atomic step, as are the epoch check and the insert of
+ * {@link #addIfNotRemovedSince} (SC048).</p>
  *
  * <p>The keys live as long as the process: a restart loses every registration. That is fit for
  * tests, demos and as the reference of the contract, not for production; the DX bootstrap
@@ -62,6 +64,8 @@ public final class InMemoryWebAuthnCredentialStore implements WebAuthnCredential
   private final Map<AccountKey, Set<CredentialId>> byAccount = new HashMap<>();
   private final int maxEntries;
   private final int maxKeysPerAccount;
+  /** SC048: raised by every {@link #removeAllFor}; starts at a random value. */
+  private long removalEpoch = new SecureRandom().nextLong();
 
   /**
    * Bounded to {@link CapacityBound#DEFAULT_MAX_ENTRIES} keys and
@@ -78,6 +82,24 @@ public final class InMemoryWebAuthnCredentialStore implements WebAuthnCredential
   public InMemoryWebAuthnCredentialStore(int maxEntries, int maxKeysPerAccount) {
     this.maxEntries = CapacityBound.requirePositiveCapacity(maxEntries);
     this.maxKeysPerAccount = CapacityBound.requirePositiveCapacity(maxKeysPerAccount);
+  }
+
+  @Override
+  public synchronized long removalEpoch() {
+    return removalEpoch;
+  }
+
+  @Override
+  public synchronized Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal>
+      addIfNotRemovedSince(WebAuthnCredentialRecord record, long expectedEpoch) {
+    Objects.requireNonNull(record, "record must not be null");
+    if (record.status() != KeyStatus.ACTIVE || record.version() != 0) {
+      throw new IllegalArgumentException("a new key is ACTIVE with version 0");
+    }
+    if (expectedEpoch != removalEpoch) {
+      return Result.failure(new SecurityKeyStoreRefusal.Stale());
+    }
+    return add(record);
   }
 
   @Override
@@ -191,6 +213,7 @@ public final class InMemoryWebAuthnCredentialStore implements WebAuthnCredential
     AccountKey account = new AccountKey(Objects.requireNonNull(tenant, "tenant must not be null"),
         Objects.requireNonNull(subject, "subject must not be null"),
         Objects.requireNonNull(rpId, "rpId must not be null"));
+    removalEpoch++;
     Set<CredentialId> keys = byAccount.remove(account);
     if (keys == null) {
       return 0;

@@ -47,6 +47,15 @@ import java.util.function.Function;
  * an application that registers keys from a session configures
  * {@link #fromAssuranceStore(AuthenticationAssuranceStore, Function)} or its own check.</p>
  *
+ * <p><strong>An account that already holds a second factor</strong> (SC049, since 00.87.00):
+ * the ceremony service then asks the method-aware
+ * {@link #hasFreshProof(TenantId, SubjectId, CeremonyBinding, Duration, Instant, Set)} with
+ * {@link DefaultWebAuthnCeremonyService#HELD_FACTOR_PROOF_METHODS} - a fresh security key, TOTP
+ * or recovery code, never the password or a federated sign-in alone. A check of the application
+ * that does not implement that method refuses every further key of such an account (fail
+ * closed); {@link #fromAssuranceStore} implements it, and a step-up with the registered key
+ * meets it.</p>
+ *
  * @since 00.86.00
  */
 @ExperimentalJCustosApi

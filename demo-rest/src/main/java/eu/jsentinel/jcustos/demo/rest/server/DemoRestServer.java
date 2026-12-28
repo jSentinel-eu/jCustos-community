@@ -47,6 +47,7 @@ import eu.jsentinel.jcustos.ratelimiting.InMemoryRateLimitStore;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitPolicy;
 
 import java.time.Duration;
+import eu.jsentinel.jcustos.logout.StoreBackedSubjectSessionRegistry;
 import eu.jsentinel.jcustos.logout.SubjectClearingLogoutService;
 import eu.jsentinel.jcustos.net.ClientAddressResolver;
 import eu.jsentinel.jcustos.logout.SubjectId;
@@ -647,9 +648,12 @@ public final class DemoRestServer {
         .withSignInGate(new CredentialStatusSignInGate(users, statusDecisions));
     // ... and a status change that shuts the account revokes what it holds at once: the
     // shipped listener revokes its refresh tokens and the API keys it holds (SC007); SB32: the
-    // keys it issued for other subjects go with it through the demo's own listener.
+    // keys it issued for other subjects go with it through the demo's own listener. SC047: the
+    // session records are marked REVOKED as well, so the session-store check of the filters
+    // refuses them even where no version filter sits in the chain.
     CredentialChangeListener revokingListener = RevokingCredentialChangeListener.builder()
         .versionStore(versionStore)
+        .sessions(new StoreBackedSubjectSessionRegistry(sessionStore))
         .refreshTokens(tokenService)
         .apiKeys(apiKeyStore)
         .build();

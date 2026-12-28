@@ -49,6 +49,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -80,6 +81,22 @@ class WebAuthnStoreContractsCatchBrokenStoresTest {
     WebAuthnCredentialStoreContract contract =
         () -> new LooseCredentialStore(Defect.BLIND_UPDATE);
     assertThrows(AssertionError.class, contract::updateIsCompareAndSet);
+  }
+
+  @Test
+  @DisplayName("SC048: a credential store that ignores the removal epoch keeps a key the reset should have refused")
+  void ignoredEpochKeepsAStaleKey() {
+    WebAuthnCredentialStoreContract contract =
+        () -> new LooseCredentialStore(Defect.IGNORES_EPOCH);
+    assertThrows(AssertionError.class, contract::conditionalAddRefusesAStaleEpoch);
+  }
+
+  @Test
+  @DisplayName("SC048: a credential store that never raises the removal epoch fails the contract")
+  void frozenEpochFailsTheContract() {
+    WebAuthnCredentialStoreContract contract =
+        () -> new LooseCredentialStore(Defect.FROZEN_EPOCH);
+    assertThrows(AssertionError.class, contract::removeAllForRaisesTheEpoch);
   }
 
   @Test
@@ -183,7 +200,11 @@ class WebAuthnStoreContractsCatchBrokenStoresTest {
     /** Counts the active keys and removes in two steps. */
     SLOW_REMOVE,
     /** Counts the account's keys and inserts in two steps. */
-    SLOW_ACCOUNT_BOUND
+    SLOW_ACCOUNT_BOUND,
+    /** Adds under any removal epoch (SC048). */
+    IGNORES_EPOCH,
+    /** Never raises the removal epoch (SC048). */
+    FROZEN_EPOCH
   }
 
   /** Credential store with one check-then-act or blind-write defect. */
@@ -191,6 +212,7 @@ class WebAuthnStoreContractsCatchBrokenStoresTest {
     private final Map<String, WebAuthnCredentialRecord> records = new ConcurrentHashMap<>();
     private final Defect defect;
     private final int maxKeysPerAccount;
+    private final AtomicLong epoch = new AtomicLong();
 
     LooseCredentialStore(Defect defect) {
       this(defect, Integer.MAX_VALUE);
@@ -223,6 +245,23 @@ class WebAuthnStoreContractsCatchBrokenStoresTest {
       }
       records.put(key, record);
       return Result.success(record);
+    }
+
+    @Override
+    public long removalEpoch() {
+      return epoch.get();
+    }
+
+    @Override
+    public Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> addIfNotRemovedSince(
+        WebAuthnCredentialRecord record, long removalEpoch) {
+      if (record.status() != KeyStatus.ACTIVE || record.version() != 0) {
+        throw new IllegalArgumentException("a new key is ACTIVE with version 0");
+      }
+      if (defect != Defect.IGNORES_EPOCH && removalEpoch != epoch.get()) {
+        return Result.failure(new SecurityKeyStoreRefusal.Stale());
+      }
+      return add(record);
     }
 
     @Override
@@ -281,7 +320,12 @@ class WebAuthnStoreContractsCatchBrokenStoresTest {
 
     @Override
     public int removeAllFor(TenantId tenant, SubjectId subject, String rpId) {
-      throw new UnsupportedOperationException();
+      if (defect != Defect.FROZEN_EPOCH) {
+        epoch.incrementAndGet();
+      }
+      List<WebAuthnCredentialRecord> held = listFor(tenant, subject, rpId);
+      held.forEach(record -> records.remove(key(rpId, record.credentialId())));
+      return held.size();
     }
   }
 

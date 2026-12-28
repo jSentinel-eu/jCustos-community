@@ -35,6 +35,7 @@ import static org.junit.jupiter.api.Assertions.fail;
  * successor rules of {@link WebAuthnCredentialRecord#requireSuccessor}; atomic removal that never
  * undercuts the active keys the caller requires, also under concurrent removal; bounds per
  * account and in total that refuse and change nothing, also under concurrent registration;
+ * the removal epoch of {@code removeAllFor} and the conditional insert (SC048, since 00.87.00);
  * restart.
  *
  * <p>A binding implements {@link #newStore()} and declares its bounds
@@ -418,6 +419,80 @@ public interface WebAuthnCredentialStoreContract {
     assertEquals(List.of(bobs), store.listFor(TenantId.DEFAULT, BOB, RP_ID));
     assertEquals(List.of(foreign), store.listFor(OTHER_TENANT, ALICE, RP_ID));
     added(store, aliceKey(1));
+  }
+
+  // ---------------------------------------------------------------- removal epoch (SC048)
+
+  /** Every removeAllFor raises the epoch, also without a key and for another account. */
+  @Test
+  @DisplayName("SC048: removeAllFor raises the removal epoch in every case")
+  default void removeAllForRaisesTheEpoch() {
+    WebAuthnCredentialStore store = newStore();
+    long start = store.removalEpoch();
+    store.removeAllFor(TenantId.DEFAULT, ALICE, RP_ID);
+    long afterEmpty = store.removalEpoch();
+    assertTrue(afterEmpty != start, "a removal without a key raises the epoch");
+    added(store, key(TenantId.DEFAULT, BOB, RP_ID, 1));
+    store.removeAllFor(TenantId.DEFAULT, BOB, RP_ID);
+    assertTrue(store.removalEpoch() != afterEmpty, "the removal of another account raises it");
+  }
+
+  /** Adding and removing a single key leave the epoch alone (decision SC048-D1, option a). */
+  @Test
+  @DisplayName("SC048: add, update and the removal of one key leave the removal epoch alone")
+  default void singleChangesKeepTheEpoch() {
+    WebAuthnCredentialStore store = newStore();
+    long epoch = store.removalEpoch();
+    added(store, aliceKey(1));
+    WebAuthnCredentialRecord second = added(store, aliceKey(2));
+    assertTrue(store.remove(TenantId.DEFAULT, ALICE, RP_ID, second.credentialId(), 0)
+        .isSuccess());
+    assertEquals(epoch, store.removalEpoch());
+  }
+
+  /** A conditional add with a stale epoch is refused and stores nothing. */
+  @Test
+  @DisplayName("SC048: addIfNotRemovedSince refuses a stale epoch and stores nothing")
+  default void conditionalAddRefusesAStaleEpoch() {
+    WebAuthnCredentialStore store = newStore();
+    long epoch = store.removalEpoch();
+    store.removeAllFor(TenantId.DEFAULT, BOB, RP_ID);
+    refusal(store.addIfNotRemovedSince(aliceKey(1), epoch), SecurityKeyStoreRefusal.Stale.class);
+    assertEquals(List.of(), store.listFor(TenantId.DEFAULT, ALICE, RP_ID));
+    assertEquals(Optional.empty(),
+        store.find(TenantId.DEFAULT, RP_ID, aliceKey(1).credentialId()));
+  }
+
+  /** With the current epoch the conditional add behaves as add. */
+  @Test
+  @DisplayName("SC048: addIfNotRemovedSince with the current epoch behaves as add")
+  default void conditionalAddWithTheCurrentEpochAdds() {
+    WebAuthnCredentialStore store = newStore();
+    WebAuthnCredentialRecord first = aliceKey(1);
+    Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> added =
+        store.addIfNotRemovedSince(first, store.removalEpoch());
+    assertEquals(first, added.getOrThrow());
+    assertEquals(List.of(first), store.listFor(TenantId.DEFAULT, ALICE, RP_ID));
+    refusal(store.addIfNotRemovedSince(first, store.removalEpoch()),
+        SecurityKeyStoreRefusal.Duplicate.class);
+    assertThrows(IllegalArgumentException.class, () -> store.addIfNotRemovedSince(
+        aliceKey(2).withLabel("moved on"), store.removalEpoch()));
+  }
+
+  /** Of a conditional add and a concurrent removeAllFor, the key never survives both. */
+  @Test
+  @DisplayName("SC048: a key added with an epoch never survives a concurrent removeAllFor")
+  default void conditionalAddNeverSurvivesAConcurrentRemoval() throws Exception {
+    for (int round = 0; round < RACE_THREADS; round++) {
+      WebAuthnCredentialStore store = newStore();
+      long epoch = store.removalEpoch();
+      WebAuthnCredentialRecord key = aliceKey(1);
+      List<Object> results = ContractRace.<Object>run(2, i -> i == 0
+          ? (java.util.concurrent.Callable<Object>) () -> store.addIfNotRemovedSince(key, epoch)
+          : () -> store.removeAllFor(TenantId.DEFAULT, ALICE, RP_ID));
+      assertEquals(List.of(), store.listFor(TenantId.DEFAULT, ALICE, RP_ID),
+          () -> "the key survived the removal: " + results);
+    }
   }
 
   // ---------------------------------------------------------------- bounds

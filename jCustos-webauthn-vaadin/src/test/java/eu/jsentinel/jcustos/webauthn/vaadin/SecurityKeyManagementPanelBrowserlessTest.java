@@ -216,7 +216,8 @@ class SecurityKeyManagementPanelBrowserlessTest extends BrowserlessTest {
     assertTrue(text(SecurityKeyManagementPanel.STATUS_ID).startsWith("Your role requires 2"),
         text(SecurityKeyManagementPanel.STATUS_ID));
 
-    addWith(newKey(), "Nitrokey A");
+    EmulatedBrowser first = newKey();
+    addWith(first, "Nitrokey A");
 
     assertEquals(1, keys(fixture).size());
     assertEquals("Nitrokey A", keys(fixture).getFirst().label(), "the label typed is stored");
@@ -226,6 +227,17 @@ class SecurityKeyManagementPanelBrowserlessTest extends BrowserlessTest {
         "Architecture 5.1: the second key at once");
     SecurityKeyRegistered registered = audit.all(SecurityKeyRegistered.class).getFirst();
     assertEquals(liveSessionRef(), registered.sessionRef());
+
+    // SC049: the second key needs a proof of a second factor - the step-up with the first key
+    test($view(TextField.class).id(SecurityKeyManagementPanel.TF_NEW_LABEL_ID))
+        .setValue("Nitrokey B");
+    click(SecurityKeyManagementPanel.BTN_ADD_ID);
+    assertEquals("Confirm with one of your security keys first.",
+        text(SecurityKeyManagementPanel.MESSAGE_ID), "the password alone adds no further key");
+    assertEquals(1, keys(fixture).size());
+    assertTrue(button(SecurityKeyManagementPanel.BTN_CONFIRM_WITH_KEY_ID).isVisible());
+    click(SecurityKeyManagementPanel.BTN_CONFIRM_WITH_KEY_ID);
+    answerWithKey(bridgeCall(), first);
 
     addWith(newKey(), "Nitrokey B");
 

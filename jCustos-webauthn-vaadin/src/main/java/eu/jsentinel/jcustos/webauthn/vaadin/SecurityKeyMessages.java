@@ -99,6 +99,8 @@ public record SecurityKeyMessages(String key, String fallback) {
       case CeremonyError.ChallengeExpired ignored -> EXPIRED;
       case CeremonyError.ChallengeUnknownOrUsed ignored -> EXPIRED;
       case CeremonyError.BindingMismatch ignored -> EXPIRED;
+      // SC048: the keys were reset while the registration ran - it is started again
+      case CeremonyError.KeysReset ignored -> EXPIRED;
       default -> REJECTED;
     };
   }

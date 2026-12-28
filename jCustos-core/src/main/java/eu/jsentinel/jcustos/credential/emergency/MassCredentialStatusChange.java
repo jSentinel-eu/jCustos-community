@@ -112,6 +112,12 @@ import java.util.Optional;
  * by the same rule as {@code CredentialLifecycleService}
  * ({@link CredentialLifecycleService#retiresResetLinks}). A failure is logged
  * and counted in {@link Report#revocationFailures()}; the run continues.</p>
+ *
+ * <p>The enrolment links of the security keys are withdrawn by the listener: a
+ * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener} built with
+ * {@code enrolmentLinks(...)} withdraws them for every credential moved to
+ * {@link CredentialStatus#DISABLED} or {@link CredentialStatus#COMPROMISED} (SC045); a failure
+ * of that step under {@code failClosed()} is counted in {@link Report#revocationFailures()}.</p>
  */
 public final class MassCredentialStatusChange implements HasLogger {
 

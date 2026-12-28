@@ -461,6 +461,13 @@ retires the interim token. Build `RestSecondFactorTokens` and the
 `TokenService` of `.signIn(...)` on the same `Clock`; the handlers issue
 the pair for the instant of the password step, so the revocation mark
 refuses it even without that step.
+Since 00.87.00 add `.sessions(new StoreBackedSubjectSessionRegistry(sessionStore))`
+(SC047: the session records become `REVOKED`, so the session-store check
+refuses them without a version filter), `.stepUp(stepUpService)` (SC046:
+the step-up proofs go with every change) and, with security keys,
+`.enrolmentLinks(enrolmentLinkStore)` (SC045: a disabled or compromised
+account loses its open enrolment links). A second security key needs a
+step-up with the first one (SC049).
 `demo-rest` (`DemoRestServer`) shows both halves.
 
 ### Cookie sessions need the origin guard

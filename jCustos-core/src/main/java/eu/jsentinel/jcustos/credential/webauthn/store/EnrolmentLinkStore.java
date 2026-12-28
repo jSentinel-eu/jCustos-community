@@ -219,7 +219,11 @@ public final class EnrolmentLinkStore {
   }
 
   /**
-   * Withdraws the account's open links, for example when the account is locked.
+   * Withdraws the account's open links. The
+   * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener} calls it
+   * when it is built with {@code enrolmentLinks(...)} and the account is disabled or marked
+   * compromised (SC045); a temporary lock keeps the links (decision SC045-D1). The
+   * administrative reset withdraws the link of a reset that did not complete.
    *
    * @param tenant  the tenant; non-null
    * @param subject the account; non-null

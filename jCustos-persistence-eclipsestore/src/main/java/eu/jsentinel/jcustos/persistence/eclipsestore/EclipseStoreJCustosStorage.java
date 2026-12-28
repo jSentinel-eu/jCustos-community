@@ -321,6 +321,14 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * against a confirmation running in this process. Guarded by the write lock.
    */
   private long totpRemovalEpoch;
+  /**
+   * SC048: the removal epoch of the security-key store - raised by every
+   * {@code removeAllFor}, compared by a conditional insert. Working state, not persisted, but
+   * started at a random value: a stored registration ceremony can outlive a restart, and a
+   * counter that fell back to the same start value would let its epoch match again. Guarded by
+   * the write lock.
+   */
+  private long webAuthnRemovalEpoch = new java.security.SecureRandom().nextLong();
 
   /**
    * Package-private constructor used by both {@link #openAt(Path)}
@@ -1104,6 +1112,16 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   /** Raises the removal epoch of the TOTP credential store; caller holds the write lock. */
   void raiseTotpRemovalEpoch() {
     totpRemovalEpoch++;
+  }
+
+  /** @return the removal epoch of the security-key store (SC048); caller holds a lock */
+  long webAuthnRemovalEpoch() {
+    return webAuthnRemovalEpoch;
+  }
+
+  /** Raises the removal epoch of the security-key store (SC048); caller holds the write lock. */
+  void raiseWebAuthnRemovalEpoch() {
+    webAuthnRemovalEpoch++;
   }
 
   /** @return the instant a full store judges expiry against */

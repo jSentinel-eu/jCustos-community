@@ -137,6 +137,19 @@ import java.util.function.Supplier;
  * reads the status again after it stored a link and, since 00.84.30, retires
  * that link itself when the move retires links by the rule above
  * ({@code PasswordResetService.issue}, SB20, CWE-367).</p>
+ *
+ * <h2>Enrolment links (SC045, CWE-613, CWE-640)</h2>
+ * <p>The enrolment links of the security keys ({@code ADMIN_RESET}, {@code EMERGENCY}) are
+ * recovery artefacts as well; this service does not hold their store. The
+ * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener} withdraws
+ * them when it is built with
+ * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener.Builder#enrolmentLinks
+ * enrolmentLinks(...)} and wired with {@link #withCredentialChangeListener}: after every
+ * successful transition to {@link CredentialStatus#DISABLED} or
+ * {@link CredentialStatus#COMPROMISED} - without the {@code RESET_PENDING} exception of the
+ * reset links. {@link CredentialStatus#LOCKED} keeps them, as it keeps the reset links
+ * (decision SC045-D1). Without that step a link issued before the shutdown is redeemable again
+ * once the account is enabled within its lifetime.</p>
  */
 public final class CredentialLifecycleService implements HasLogger {
 

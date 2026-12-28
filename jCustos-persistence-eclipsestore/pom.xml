@@ -44,6 +44,7 @@
     <!-- ER07-B.3: the released version whose stored layout SingleUseTokenLayoutCompatibilityTest
          writes in a child JVM before it opens the storage with the code under test -->
     <jcustos.layout-0850.version>00.85.00</jcustos.layout-0850.version>
+    <jcustos.layout-0860.version>00.86.00</jcustos.layout-0860.version>
   </properties>
 
   <dependencies>
@@ -99,6 +100,30 @@
                 </artifactItem>
               </artifactItems>
               <outputDirectory>${project.build.directory}/released-${jcustos.layout-0850.version}</outputDirectory>
+            </configuration>
+          </execution>
+          <execution>
+            <!-- SC048: the released 00.86.00 artefacts, for the test that reads a registration
+                 ceremony stored by 00.86.00 (before the removal epoch of the ceremony record) -->
+            <id>copy-released-00.86.00-for-the-layout-test</id>
+            <phase>generate-test-resources</phase>
+            <goals>
+              <goal>copy</goal>
+            </goals>
+            <configuration>
+              <artifactItems>
+                <artifactItem>
+                  <groupId>eu.jsentinel</groupId>
+                  <artifactId>jCustos-core</artifactId>
+                  <version>${jcustos.layout-0860.version}</version>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>eu.jsentinel</groupId>
+                  <artifactId>jCustos-persistence-eclipsestore</artifactId>
+                  <version>${jcustos.layout-0860.version}</version>
+                </artifactItem>
+              </artifactItems>
+              <outputDirectory>${project.build.directory}/released-${jcustos.layout-0860.version}</outputDirectory>
             </configuration>
           </execution>
         </executions>
