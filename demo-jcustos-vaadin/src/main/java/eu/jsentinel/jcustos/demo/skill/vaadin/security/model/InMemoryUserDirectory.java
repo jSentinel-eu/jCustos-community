@@ -47,6 +47,16 @@ import java.util.stream.Stream;
  * {@code InitialAdminBootstrapService} (the {@code jcustos-vaadin-persistence}
  * layer) before any deployment.
  *
+ * <p>The switch is bound to the bootstrap mode (SL065, CWE-798, CWE-1188):
+ * the directory {@link UserDirectoryProvider} creates starts empty, and
+ * {@code JCustosBootstrapInitListener} calls {@link #seedInsecureDemoAccounts()}
+ * only after the bootstrap was installed in mode {@code DEVELOPMENT}. With
+ * the switch set and any other mode the listener refuses the start, so an
+ * application rendered with {@code productionDefaults} or
+ * {@code strictDefaults} never runs with {@code admin/admin}. Until 00.86.00
+ * the accounts were created when the provider class was loaded, in every
+ * mode.
+ *
  * <p>Passwords are hashed and verified through the credential pipeline the
  * bootstrap configured ({@link ConfiguredHashingService}, JS-SEC-134). An
  * unknown user name costs the same key derivation as a known one, so the
@@ -95,9 +105,29 @@ public final class InMemoryUserDirectory implements UserDirectory {
   /** The highest id ever issued; never goes down, so no id is reused (RF10). Guarded by {@code this}. */
   private long highestIssuedId;
 
+  /**
+   * An empty directory on the configured credential pipeline. It never creates the demo
+   * accounts itself, whatever the switch says; the bootstrap listener does that after it
+   * checked the mode (SL065).
+   */
   public InMemoryUserDirectory() {
-    this(ConfiguredHashingService.INSTANCE,
-        Boolean.getBoolean(INSECURE_DEMO_ACCOUNTS_PROPERTY));
+    this.hashing = ConfiguredHashingService.INSTANCE;
+    this.passwordPolicy = BootstrapBuilder.accountPasswordPolicy();
+    if (!insecureDemoAccountsRequested()) {
+      HasLogger.staticLogger().warn("InMemoryUserDirectory starts without accounts. "
+          + "Start the JVM with -D{}=true to create the demo accounts on a local "
+          + "development machine.", INSECURE_DEMO_ACCOUNTS_PROPERTY);
+    }
+  }
+
+  /**
+   * Tells whether the JVM was started with the development switch
+   * {@value #INSECURE_DEMO_ACCOUNTS_PROPERTY}{@code =true} (SL065).
+   *
+   * @return {@code true} when the switch is set
+   */
+  public static boolean insecureDemoAccountsRequested() {
+    return Boolean.getBoolean(INSECURE_DEMO_ACCOUNTS_PROPERTY);
   }
 
   /**
@@ -112,6 +142,18 @@ public final class InMemoryUserDirectory implements UserDirectory {
       HasLogger.staticLogger().warn("InMemoryUserDirectory starts without accounts. "
           + "Start the JVM with -D{}=true to create the demo accounts on a local "
           + "development machine.", INSECURE_DEMO_ACCOUNTS_PROPERTY);
+      return;
+    }
+    seedInsecureDemoAccounts();
+  }
+
+  /**
+   * Creates {@code admin/admin} (ADMIN + USER) and {@code user/user} (USER) unless they exist.
+   * Only the bootstrap listener calls it, after the bootstrap was installed in mode
+   * {@code DEVELOPMENT} with the switch set (SL065); never call it in a deployment.
+   */
+  public synchronized void seedInsecureDemoAccounts() {
+    if (byUsername.containsKey("admin") || byUsername.containsKey("user")) {
       return;
     }
     HasLogger.staticLogger().warn("INSECURE DEMO ACCOUNTS: {}=true creates accounts with "

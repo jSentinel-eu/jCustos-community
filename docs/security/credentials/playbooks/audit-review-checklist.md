@@ -63,6 +63,7 @@ such a route is a probe with an oversized request path. The WARN line
 | `CredentialVerificationFailed`     | Spike by `internalAuditEventType`; unknown user (`VERIFICATION_DUMMY_PATH`) vs malformed envelope (`VERIFICATION_FAILED_DECODE_ERROR`) vs limiter rejection (`VERIFICATION_REJECTED_KDF_LIMIT`). |
 | `CredentialRehashed`               | Rehash reason distribution: `ALGORITHM_DEPRECATED`, `PARAMETERS_OUTDATED`, `POLICY_VERSION_OUTDATED`, `PEPPER_KEY_ROTATED`. |
 | `CredentialStatusChanged`          | Bulk transitions; presence of an incident id in `reason` field. |
+| `CredentialMassStatusChanged`      | Since V00.87.00 (SL037): one summary per emergency mass status change. `authorisedBy=` names the operator who authorised the override (a value the caller declared, not an authenticated identity); `effectiveFrom=` / `effectiveTo=` its window, `ts=` the run - it lies inside the window, as runs outside it are refused. `changed=` must match the number of `CredentialStatusChanged` lines with the same `reason` prefix; `auditFailures=` greater than zero means per-account lines are missing. The line carries no `subject=`. |
 | `PasswordResetRequested` / `PasswordResetCompleted` | Volume; per-user cardinality. |
 | `PasswordResetRejected`            | Since V00.84.30 (SB23). Reason distribution; sum `refusals` instead of counting events (at most one event a second per reason, account and selector). `UNKNOWN_USER` across many names: user-name probing. `VERIFIER_MISMATCH` / `UNKNOWN_SELECTOR`: guessed links. `CAPACITY_EXCEEDED` (since V00.85.00, NB04-1): the reset-token store was full, so legitimate requests were refused; look for a request flood across many accounts. Empty `subjectId` and `selector`: the aggregate beyond 1024 keys per reason. Without `flushRefusalAudit()` on shutdown the last second's counts are lost. `RETIRED` (since V00.86.00, ER07-B): a displaced or retired link was presented - an intercepted older link or a user clicking an old mail. Since V00.86.00 the account-lifecycle reset service publishes this event too (`selector` then holds the token hash). |
 | `EmailVerificationRejected`        | Since V00.86.00 (ER07-B). Same bounding as `PasswordResetRejected`; sum `refusals`. `UNKNOWN_TOKEN` in volume: guessed links. `RETIRED` / `ALREADY_USED`: old or replayed confirmation links. `THROTTLED` / `CAPACITY_EXCEEDED`: request flood against the "send again" endpoint. |
@@ -97,7 +98,16 @@ such a route is a probe with an oversized request path. The WARN line
 6. **Verify status-change accountability.** Every
    `CredentialStatusChanged` must carry a non-empty `reason`. A
    blank reason indicates application code skipping the
-   `EmergencyPolicyOverride` discipline.
+   `EmergencyPolicyOverride` discipline. Since V00.87.00 (SL037)
+   every bulk run under an override also leaves one
+   `CredentialMassStatusChanged`: check that it names an operator in
+   `authorisedBy`, that `ts` lies inside `[effectiveFrom, effectiveTo)`,
+   that `changed` matches the per-account lines of the same incident,
+   and that the second sign-off required by `rollback-boundaries.md`
+   is in the incident record for that operator and run. Per-account
+   lines with an incident `reason` but no summary come from code that
+   wrote the statuses past the helper, or from a sink that refused the
+   summary (`Report.auditFailures()`).
 
 ## Data minimisation invariants
 

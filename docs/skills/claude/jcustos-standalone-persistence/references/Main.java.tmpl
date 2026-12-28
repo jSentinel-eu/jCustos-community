@@ -227,8 +227,9 @@ public final class Main implements HasLogger {
 
   /** Returns true iff the bootstrap succeeded. */
   private boolean runSetup() throws IOException {
-    out.println("Bootstrap token (look at " + BootstrapWiring.DEFAULT_TOKEN_FILE
-        + " or the startup log):");
+    // SL081: the token is only in the file - the console and the log carry its path at most
+    out.println("Bootstrap token (read it from "
+        + BootstrapWiring.DEFAULT_TOKEN_FILE.toAbsolutePath() + "):");
     // SL108: neither the token nor the password is echoed or kept as a String of the CLI
     char[] token = readSecret("Token");
     if (token == null) return false;

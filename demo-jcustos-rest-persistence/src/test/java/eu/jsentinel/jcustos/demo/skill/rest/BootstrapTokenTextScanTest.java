@@ -12,12 +12,16 @@ import java.util.List;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * SL100 (CWE-1059, CWE-532): no demo source, no skill template and no {@code SKILL.md} tells the
  * operator to look for the bootstrap token on stdout, claims that the token is printed, or keeps
  * the unresolved slot rest {@code true=true}. The bootstrap prints the path of the token file,
  * never the token.
+ *
+ * <p>SL081 adds the startup log and the server console as places the token was said to be, and
+ * the token path without its {@code jcustos-store/} directory.
  */
 @DisplayName("SL100 - no demo, template or skill text points to the bootstrap token on stdout")
 class BootstrapTokenTextScanTest {
@@ -30,7 +34,15 @@ class BootstrapTokenTextScanTest {
       "stdout / token file",
       "stdout / the token file",
       "console banner / token file",
-      "true=true");
+      "true=true",
+      // SL081
+      "startup log",
+      "server console",
+      "test-data/jcustos/bootstrap.token",
+      "./data/jcustos-rest-persistence/bootstrap.token",
+      "./data/jcustos-standalone-persistence/bootstrap.token",
+      "./data/jcustos-rest/bootstrap.token",
+      "./data/jcustos-standalone/bootstrap.token");
 
   @Test
   void noDemoOrTemplateCarriesTheOldStatements() throws IOException {
@@ -48,6 +60,22 @@ class BootstrapTokenTextScanTest {
           .toList();
     }
     assertEquals(List.of(), hits);
+  }
+
+  /**
+   * SL081: the slot tables of the REST and standalone persistence skills name the token file
+   * where {@code AppStoragePaths.bootstrapTokenFile()} puts it, below {@code jcustos-store/}.
+   */
+  @Test
+  void theSlotTablesNameTheTokenFileBelowTheFrameworkStore() throws IOException {
+    Path skills = repositoryRoot().resolve("docs").resolve("skills").resolve("claude");
+    for (String skill : List.of("jcustos-rest-persistence", "jcustos-standalone-persistence")) {
+      String row = Files.readAllLines(skills.resolve(skill).resolve("SKILL.md")).stream()
+          .filter(line -> line.startsWith("| `{{BOOTSTRAP_TOKEN_FILE}}`"))
+          .findFirst()
+          .orElseThrow(() -> new AssertionError(skill + ": no BOOTSTRAP_TOKEN_FILE row"));
+      assertTrue(row.contains("/jcustos-store/bootstrap.token"), skill + ": " + row);
+    }
   }
 
   private static Stream<Path> files(Path dir) {

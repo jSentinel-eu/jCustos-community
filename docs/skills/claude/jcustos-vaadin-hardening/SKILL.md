@@ -39,7 +39,11 @@ defaults" to "V00.71 production hardening" in three concerns:
    `productionDefaults` (JS-SEC-137). Together with the layer-1
    `denyByDefault(true)` and `.logout(...)` the bootstrap then reports
    no error; anything missing later surfaces as an error instead of
-   being suppressed.
+   being suppressed. With this profile the application refuses to
+   start while `-Djcustos.demo.insecureDemoAccounts=true` is set
+   (SL065): remove the development switch from the start script and
+   apply the persistence layer (token flow, first administrator)
+   before the first deployment.
 
 **The hashing service is the one the directory uses.** The layer-1 and
 layer-2 user directories and the first-administrator setup hash and
@@ -167,6 +171,15 @@ inherited from the previous skill output.
 | `AdminRolesView.java.tmpl` | OVERWRITE existing |
 | `services-JCustosVersionStore.tmpl` | `src/main/resources/META-INF/services/eu.jsentinel.jcustos.session.JCustosVersionStore` |
 | `services-SubjectIdResolver.tmpl` | `src/main/resources/META-INF/services/eu.jsentinel.jcustos.authorization.api.SubjectIdResolver` |
+
+**Render the whole set (SL087).** Since 00.87.00 `HardeningBootstrapExtension` refuses to start
+with an `IllegalStateException` when `services-JCustosVersionStore.tmpl` or
+`services-SubjectIdResolver.tmpl` was not rendered: without them no role change, password change
+or deletion ends a running session, and until 00.86.00 the layer then ran as if it were applied.
+`BootstrapBuilder` names every applied extension with its order on INFO
+(`security/bootstrap-extensions`), and `VersionBumper` logs `security/version-store-missing` on
+ERROR when a bump finds no store. A project rendered from an earlier version of this table lacks
+`services-BootstrapExtension.tmpl`: add its line, or the layer never runs.
 
 ## Drift-detection flow
 

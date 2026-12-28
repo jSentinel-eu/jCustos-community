@@ -22,6 +22,8 @@
  */
 package eu.jsentinel.jcustos.credential.emergency;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
 import java.time.Instant;
 import java.util.Objects;
 
@@ -40,13 +42,32 @@ import java.util.Objects;
  * change runtime behaviour. It is consumed by the operations
  * that explicitly require it.</p>
  *
+ * <h2>Window and audit (SL037, CWE-778, CWE-672)</h2>
+ * <p>{@link MassCredentialStatusChange#forceAllToStatus} accepts the
+ * override only while it is {@linkplain #isInEffectAt(Instant) in effect}
+ * - {@code effectiveFrom <= now < effectiveTo} by the helper's clock - and
+ * refuses a run outside the window before any status changes. Of the
+ * components, {@code incidentId} and {@code reason} reach every
+ * {@link eu.jsentinel.jcustos.audit.CredentialStatusChanged} of the run
+ * (as {@code "<incidentId>/<reason>"}); all five reach the run's
+ * {@link eu.jsentinel.jcustos.audit.CredentialMassStatusChanged} summary.
+ * Until 00.87.00 neither {@code authorisedBy} nor the window reached any
+ * audit record, and an expired override was accepted like a valid one.</p>
+ *
+ * <p>The record is an unsigned value the caller builds;
+ * {@code authorisedBy} is what the caller declares, not an authenticated
+ * identity. A second approval required by
+ * {@code docs/security/credentials/playbooks/rollback-boundaries.md}
+ * belongs in the incident record, outside the framework.</p>
+ *
  * @param incidentId    short stable identifier of the incident
  *                      (e.g. {@code "INC-2026-04-pepper-leak"})
  * @param reason        structured reason code
- * @param effectiveFrom start of the override window
- * @param effectiveTo   end of the override window — must be after
- *                      {@code effectiveFrom}; the framework does
- *                      not enforce expiry, callers do
+ * @param effectiveFrom start of the override window (inclusive)
+ * @param effectiveTo   end of the override window (exclusive) — must
+ *                      be after {@code effectiveFrom}; operations
+ *                      that consume the override refuse it from
+ *                      this instant on (since 00.87.00)
  * @param authorisedBy  operator subject id that authorised the
  *                      override; never the operator's password
  *                      or any other secret
@@ -74,6 +95,21 @@ public record EmergencyPolicyOverride(
       throw new IllegalArgumentException(
           "effectiveTo must be after effectiveFrom");
     }
+  }
+
+  /**
+   * Tells whether the override is in effect at {@code instant}: {@code effectiveFrom} is not
+   * after it and {@code effectiveTo} is after it - the window is half-open,
+   * {@code [effectiveFrom, effectiveTo)} (SL037).
+   *
+   * @param instant the instant to test; non-null
+   * @return {@code true} inside the window, {@code false} before it starts and from its end on
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean isInEffectAt(Instant instant) {
+    Objects.requireNonNull(instant, "instant");
+    return !instant.isBefore(effectiveFrom) && instant.isBefore(effectiveTo);
   }
 
   /**

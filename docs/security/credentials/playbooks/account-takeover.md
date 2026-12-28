@@ -77,6 +77,11 @@ were already revoked when it was marked.
   "<ticket id>")`.
 - A set of accounts: `MassCredentialStatusChange.forceAllToStatus(
   users, COMPROMISED, override)` with the incident id in the override.
+  The override must be in effect when the run starts, otherwise the
+  run is refused with an `IllegalStateException` and nothing changes
+  (since V00.87.00, SL037); the run ends with one
+  `CredentialMassStatusChanged` that names the operator
+  (`authorisedBy`) and the window.
   `Report.revocationFailures()` counts the accounts after which the
   listener or the reset-link retirement failed; the run continues with
   the next account.

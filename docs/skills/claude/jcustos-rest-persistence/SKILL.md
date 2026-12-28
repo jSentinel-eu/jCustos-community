@@ -50,7 +50,7 @@ Do this before anything else, and stop when it fails:
 | Slot | Default |
 |---|---|
 | `{{STORAGE_DIR}}` | `./data/jcustos-rest` |
-| `{{BOOTSTRAP_TOKEN_FILE}}` | `./data/jcustos-rest/bootstrap.token` |
+| `{{BOOTSTRAP_TOKEN_FILE}}` | none since 00.87.00 (SL081): not a slot of its own - the file is `AppStoragePaths.bootstrapTokenFile()`, that is `<app.storage.dir>/jcustos-store/bootstrap.token` (default `./data/jcustos-rest/jcustos-store/bootstrap.token`) |
 | `{{BOOTSTRAP_PROFILE}}` | `PRODUCTION` (this layer; `STRICT` in `jcustos-rest-hardening`) |
 
 `RestServer.java.tmpl` takes `{{BOOTSTRAP_PROFILE}}` from the base layer,
@@ -100,6 +100,7 @@ the Surefire block shipped in `pom-snippet.xml.tmpl`.
 | `PersistenceBootstrapExtension.java.tmpl` | `security/bootstrap/` | NEW (store-backed audit, sessions and login throttle, SL099) |
 | `BootstrapHandler.java.tmpl` | `handlers/` | NEW |
 | `RestServer.java.tmpl` | OVERWRITE | NEW (adds `.audit/.sessions storeBacked` + setup route + bootstrap guard; `.logout(...)`, `.discoverHandlers(...)`, `requireNoErrors`, banner that points to the token file, SL099/SL100) |
+| `services-BootstrapExtension.tmpl` | **APPEND** to `src/main/resources/META-INF/services/{{BASE_PACKAGE}}.security.bootstrap.BootstrapExtension` (deduplicated union) | registers `PersistenceBootstrapExtension` - without it the store-backed layer never runs (SL087) |
 
 ## Pitfalls
 
@@ -111,7 +112,7 @@ endpoint is registered first; do not reorder.
 
 ### Token file permissions
 
-`{{BOOTSTRAP_TOKEN_FILE}}` is a plaintext file containing a
+The token file (`AppStoragePaths.bootstrapTokenFile()`, below `jcustos-store/`) is a plaintext file containing a
 one-time admin grant. `FileBootstrapTokenStore` writes it with `rw-------`
 and, since jCustos 00.87.00 (SL004), only reads it from and writes it to a
 directory that belongs to the server user (or `root`) and is not writable by

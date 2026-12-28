@@ -64,7 +64,8 @@ import java.util.Objects;
  * (SL061). A directory rule can tighten the policy of the first administrator,
  * never loosen it.
  *
- * <p>The token file lives at {@code ./data/jcustos-standalone-persistence/bootstrap.token} —
+ * <p>The token file lives at {@link AppStoragePaths#bootstrapTokenFile()} -
+ * {@code ./data/jcustos-standalone-persistence/jcustos-store/bootstrap.token} unless {@code app.storage.dir} is set (SL081) —
  * deleting it together with the administrator rows no longer forces a
  * re-bootstrap (ER38), because the completion record keeps the set-up
  * closed. To re-bootstrap, delete the whole storage directory, or reset
@@ -77,8 +78,8 @@ public final class BootstrapWiring {
   public static final BootstrapMode DEFAULT_MODE = BootstrapMode.PERSISTENT_FILE;
   /**
    * Default token-file location. Reads {@link AppStoragePaths#PROPERTY}
-   * so test forks land in {@code target/test-data/jcustos/bootstrap.token}
-   * instead of the repo-rooted {@code ./data/jcustos-standalone-persistence/bootstrap.token}.
+   * so test forks land in {@code target/test-data/jcustos-store/bootstrap.token}
+   * instead of the repo-rooted {@code ./data/jcustos-standalone-persistence/jcustos-store/bootstrap.token}.
    */
   public static final Path DEFAULT_TOKEN_FILE =
       AppStoragePaths.bootstrapTokenFile();

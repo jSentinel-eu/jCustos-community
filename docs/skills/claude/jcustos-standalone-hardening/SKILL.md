@@ -62,8 +62,18 @@ Do this before anything else, and stop when it fails:
 | `VersionBumper.java.tmpl` | shared |
 | `PasswordPreflight.java.tmpl` | shared |
 | `HardeningBootstrapExtension.java.tmpl` | NEW — `BouncyCastleHashingServices.modern()` + sessions.securityVersion(...) + preflight for the first admin (`firstAdministratorPolicy`, `BLOCK`, SL095); contributes no login throttle, so the store-backed one of the persistence layer stays in force (SB80) |
-| `services-JCustosVersionStore.tmpl` | shared |
+| `services-BootstrapExtension.tmpl` | **APPEND** lines to `src/main/resources/META-INF/services/{{BASE_PACKAGE}}.security.bootstrap.BootstrapExtension` (deduplicated union with existing content); registers `HardeningBootstrapExtension` - without it layer 3 never runs (SL087) |
+| `services-JCustosVersionStore.tmpl` | `src/main/resources/META-INF/services/eu.jsentinel.jcustos.session.JCustosVersionStore` (shared) |
 | `services-SubjectIdResolver.tmpl` | shared |
+
+**Render the whole set (SL087).** Since 00.87.00 `HardeningBootstrapExtension` refuses to start
+with an `IllegalStateException` when `services-JCustosVersionStore.tmpl` or
+`services-SubjectIdResolver.tmpl` was not rendered: without them no role change, password change
+or deletion ends a running session, and until 00.86.00 the layer then ran as if it were applied.
+`BootstrapBuilder` names every applied extension with its order on INFO
+(`security/bootstrap-extensions`), and `VersionBumper` logs `security/version-store-missing` on
+ERROR when a bump finds no store. A project rendered from an earlier version of this table lacks
+`services-BootstrapExtension.tmpl`: add its line, or the layer never runs.
 
 ## Slots
 

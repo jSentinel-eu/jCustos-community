@@ -4,6 +4,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
 import eu.jsentinel.jcustos.dx.vaadin.bootstrap.VaadinSecurity;
 import eu.jsentinel.jcustos.logout.LogoutService;
@@ -11,6 +12,8 @@ import eu.jsentinel.jcustos.logout.vaadin.VaadinLogoutService;
 import eu.jsentinel.jcustos.starter.profile.VaadinJCustosStarter;
 import com.vaadin.flow.server.ServiceInitEvent;
 import com.vaadin.flow.server.VaadinServiceInitListener;
+import {{BASE_PACKAGE}}.security.model.InMemoryUserDirectory;
+import {{BASE_PACKAGE}}.security.model.UserDirectoryProvider;
 import {{BASE_PACKAGE}}.security.services.SessionInventory;
 import {{BASE_PACKAGE}}.views.{{SUBJECT_PREFIX}}LoginView;
 
@@ -44,6 +47,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       has no step-up view, and a configured step-up route without a view is
  *       an error in PRODUCTION and STRICT (JS-SEC-152).</li>
  * </ul>
+ *
+ * <p>The development switch
+ * {@value InMemoryUserDirectory#INSECURE_DEMO_ACCOUNTS_PROPERTY} is refused
+ * outside mode {@code DEVELOPMENT} (SL065, JS-SEC-137, CWE-798, CWE-1188): with
+ * the switch set, a profile other than {@code developmentDefaults} - or a
+ * {@link BootstrapExtension} that moves the mode - stops the start with an
+ * {@link IllegalStateException} before {@code serviceInit} wires anything, and
+ * no account with a publicly known password is created. The accounts are
+ * seeded only after the bootstrap was installed in {@code DEVELOPMENT}. Before
+ * deploying, remove the switch from the start script and create the first
+ * administrator with the {@code jcustos-vaadin-persistence} layer.
  */
 public class JCustosBootstrapInitListener implements VaadinServiceInitListener, HasLogger {
 
@@ -71,6 +85,22 @@ public class JCustosBootstrapInitListener implements VaadinServiceInitListener, 
     if (!DONE.compareAndSet(false, true)) {
       return;
     }
+    install(VaadinJCustosStarter.{{BOOTSTRAP_PROFILE}}());
+  }
+
+  /**
+   * Installs the bootstrap chain with {@code profile}, refuses the development switch outside
+   * {@code DEVELOPMENT} and seeds the demo accounts only in that mode (SL065).
+   *
+   * @param profile the starter profile the chain uses
+   * @throws IllegalStateException when the development switch is set and the mode is not
+   *         {@code DEVELOPMENT}
+   */
+  static void install(VaadinJCustosStarter profile) {
+    // SL065: refuse before anything is installed when the profile already names the mode ...
+    if (profile.preferredMode() != null) {
+      refuseInsecureDemoAccountsOutsideDevelopment(profile.preferredMode());
+    }
     AuthenticationService<?, ?> authn = ServiceLoader.load(AuthenticationService.class)
         .findFirst().orElse(null);
     AuthorizationService<?> authz = ServiceLoader.load(AuthorizationService.class)
@@ -80,14 +110,28 @@ public class JCustosBootstrapInitListener implements VaadinServiceInitListener, 
     }
     JCustosRuntime runtime = BootstrapBuilder.apply(
         VaadinSecurity.bootstrap()
-            .use(VaadinJCustosStarter.{{BOOTSTRAP_PROFILE}}())
+            .use(profile)
             .authentication(authn)
             .authorization(authz)
             .loginRoute("{{LOGIN_ROUTE}}")
             .denyByDefault(true)
             .logout(logoutService(authn))
     ).install();
+    // ... and again against the mode in force, which an extension may have set
+    refuseInsecureDemoAccountsOutsideDevelopment(runtime.mode());
+    if (InMemoryUserDirectory.insecureDemoAccountsRequested()
+        && UserDirectoryProvider.directory() instanceof InMemoryUserDirectory directory) {
+      directory.seedInsecureDemoAccounts();
+    }
     HasLogger.staticLogger().info("{}", runtime.log());
+  }
+
+  private static void refuseInsecureDemoAccountsOutsideDevelopment(JCustosBootstrapMode mode) {
+    if (InMemoryUserDirectory.insecureDemoAccountsRequested()
+        && mode != JCustosBootstrapMode.DEVELOPMENT) {
+      throw new IllegalStateException(InMemoryUserDirectory.INSECURE_DEMO_ACCOUNTS_PROPERTY
+          + " is a development switch and is refused in " + mode + " mode");
+    }
   }
 
   /**

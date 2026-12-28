@@ -75,7 +75,8 @@ final class AuditEventFields {
    *
    * @param principal the account the event is about; empty when the record has none
    *                  ({@link BootstrapTokenRejected}, {@link BootstrapStateReset},
-   *                  {@link BootstrapSetupRejected}, {@link BootstrapTokenDiscarded}) or the producer
+   *                  {@link BootstrapSetupRejected}, {@link BootstrapTokenDiscarded},
+   *                  {@link CredentialMassStatusChanged}) or the producer
    *                  could not determine it
    * @param fields    the fields in line order, the principal first under {@value #SUBJECT};
    *                  unmodifiable, never {@code null}
@@ -249,6 +250,21 @@ final class AuditEventFields {
           .put("from", e.fromStatus())
           .put("to", e.toStatus())
           .put("reason", e.reason());
+      // SL037: the summary of an emergency run names no single account; the operator who
+      // authorised it is a field of its own, not the principal
+      case CredentialMassStatusChanged e -> f.put("incident", e.incidentId())
+          .put("reason", e.reason())
+          .put("authorisedBy", e.authorisedBy())
+          .put("effectiveFrom", e.effectiveFrom())
+          .put("effectiveTo", e.effectiveTo())
+          .put("to", e.targetStatus())
+          .put("changed", e.changed())
+          .put("alreadyAtTarget", e.alreadyAtTarget())
+          .put("notFound", e.notFound())
+          .put("stale", e.stale())
+          .put("rotationRequired", e.rotationRequired())
+          .put("auditFailures", e.auditFailures())
+          .put("revocationFailures", e.revocationFailures());
       // 00.86.00: every record of the group lists its own fields under the same rules,
       // its subjectId() first under SUBJECT
       case MultiFactorAuditEvent e -> f.putAll(e.auditFields());

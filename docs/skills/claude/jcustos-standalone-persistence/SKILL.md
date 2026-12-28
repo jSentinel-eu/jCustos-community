@@ -54,13 +54,14 @@ Do this before anything else, and stop when it fails:
 | `UserDirectoryProvider.java.tmpl` | shared (wires `EclipseStoreUserDirectoryPersistence` + shutdown hook) |
 | `PersistenceBootstrapExtension.java.tmpl` | shared — store-backed audit, sessions and login throttle (SB80) |
 | `Main.java.tmpl` | OVERWRITE — adds the setup-token prompt path; up to three login prompts per start (SB80); registers a `SubjectClearingLogoutService` (SL092), refuses a runtime with an ERROR finding (`requireNoErrors`, SL086) and reads token and passwords through `SecretPrompt` without echo into `char[]` (SL108) |
+| `services-BootstrapExtension.tmpl` | **APPEND** to `src/main/resources/META-INF/services/{{BASE_PACKAGE}}.security.bootstrap.BootstrapExtension` (deduplicated union); registers `PersistenceBootstrapExtension` - without it the store-backed layer never runs (SL087) |
 
 ## Slots
 
 | Slot | Default |
 |---|---|
 | `{{STORAGE_DIR}}` | `./data/jcustos-standalone` |
-| `{{BOOTSTRAP_TOKEN_FILE}}` | `./data/jcustos-standalone/bootstrap.token` |
+| `{{BOOTSTRAP_TOKEN_FILE}}` | none since 00.87.00 (SL081): not a slot of its own - the file is `AppStoragePaths.bootstrapTokenFile()`, that is `<app.storage.dir>/jcustos-store/bootstrap.token` (default `./data/jcustos-standalone/jcustos-store/bootstrap.token`); the CLI prints only this path, never the token |
 
 The `{{STORAGE_DIR}}` slot only seeds `AppStoragePaths.DEFAULT`. At
 runtime the path is the value of the system property

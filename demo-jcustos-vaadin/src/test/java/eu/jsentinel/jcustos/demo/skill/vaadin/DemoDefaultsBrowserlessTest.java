@@ -145,10 +145,14 @@ class DemoDefaultsBrowserlessTest extends BrowserlessTest {
   }
 
   @Test
-  @DisplayName("the development switch creates the demo accounts, hashed through the configured pipeline")
+  @DisplayName("the development switch lets the bootstrap seed the demo accounts, hashed through the configured pipeline")
   void developmentSwitchSeedsTheAccounts() {
     System.setProperty(InMemoryUserDirectory.INSECURE_DEMO_ACCOUNTS_PROPERTY, "true");
     InMemoryUserDirectory seeded = new InMemoryUserDirectory();
+    // SL065: construction never seeds; the listener does after the DEVELOPMENT check
+    assertTrue(seeded.findByCredentials(new Credentials("admin", "admin")).isEmpty());
+
+    seeded.seedInsecureDemoAccounts();
 
     assertTrue(seeded.findByCredentials(new Credentials("admin", "admin")).isPresent());
     assertTrue(seeded.hashingService() instanceof ConfiguredHashingService);

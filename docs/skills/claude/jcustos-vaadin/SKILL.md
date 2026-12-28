@@ -305,7 +305,7 @@ Template-to-target file mapping (apply after substitution):
 | `pom-snippet.xml.tmpl` | merge into existing `pom.xml`; take `com.svenruppert:core` through `jCustos-core` (no version of your own) and declare the application's SLF4J backend yourself - jCustos ships no provider (SC032) |
 | `Application.java.tmpl` | `src/main/java/{{BASE_PATH}}/Application.java` |
 | `Subject.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/{{SUBJECT_TYPE}}.java` |
-| `Credentials.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/Credentials.java` |
+| `Credentials.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/Credentials.java` - keep the override of `toString()` that masks the password; log the user name, never the record, the password or a string built from them (SL071, CWE-532) |
 | `UserDirectory.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/UserDirectory.java` |
 | `UserDirectoryError.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/UserDirectoryError.java` |
 | `InMemoryUserDirectory.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/InMemoryUserDirectory.java` |
@@ -322,7 +322,7 @@ Template-to-target file mapping (apply after substitution):
 | `BootstrapExtension.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/BootstrapExtension.java` |
 | `BootstrapBuilder.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/BootstrapBuilder.java` |
 | `DefaultBootstrapExtension.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/DefaultBootstrapExtension.java` |
-| `JSentinelBootstrapInitListener.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/JCustosBootstrapInitListener.java` |
+| `JCustosBootstrapInitListener.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/JCustosBootstrapInitListener.java` |
 | `services-BootstrapExtension.tmpl` | `src/main/resources/META-INF/services/{{BASE_PACKAGE}}.security.bootstrap.BootstrapExtension` |
 | `LoginListenerImpl.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/{{SUBJECT_PREFIX}}LoginListener.java` |
 | `MyLoginView.java.tmpl` | `src/main/java/{{BASE_PATH}}/views/{{SUBJECT_PREFIX}}LoginView.java` |
@@ -433,7 +433,11 @@ not from the profile.
 `productionDefaults` sets mode `PRODUCTION`, `denyByDefault(true)` and,
 when it is unambiguous, the route of the one registered `LoginView` as
 login route (JS-SEC-168). Configuration errors are reported on the
-runtime; the app continues. Use for deployed builds.
+runtime; the app continues. Use for deployed builds. With
+`productionDefaults` or `strictDefaults` the application refuses to
+start while `-Djcustos.demo.insecureDemoAccounts=true` is set (SL065):
+remove the switch from the start script and apply the
+`jcustos-vaadin-persistence` layer before the first deployment.
 
 `strictDefaults` is the same in mode `STRICT`: a configuration error
 raises `JCustosBootstrapException` at `install()`. Right for
@@ -586,6 +590,19 @@ development machine. Real deployments wire the
 `InitialAdminBootstrapService` + `BootstrapWiring` token flow — the
 `jcustos-vaadin-persistence` layer.
 
+Since 00.87.00 the switch is bound to the mode (SL065, CWE-1188): the
+directory `UserDirectoryProvider` creates is always empty, and
+`JCustosBootstrapInitListener` seeds the two accounts
+(`seedInsecureDemoAccounts()`) only after the bootstrap was installed
+in `DEVELOPMENT`. With the switch set and `{{BOOTSTRAP_PROFILE}}` =
+`productionDefaults` or `strictDefaults` - or an extension that moves
+the mode - the listener throws `IllegalStateException`
+("`jcustos.demo.insecureDemoAccounts is a development switch and is
+refused in PRODUCTION mode`") before `serviceInit` wires anything.
+Applications generated before 00.87.00 re-render
+`JCustosBootstrapInitListener.java.tmpl`,
+`InMemoryUserDirectory.java.tmpl` and `UserDirectoryProvider.java.tmpl`.
+
 ### One hashing service for everything
 
 The directory hashes and verifies through `ConfiguredHashingService`,
@@ -719,7 +736,7 @@ would let any signed-in user fill the store until new logins are refused.
 Until 00.86.00 an ended session stayed `ACTIVE` in `/admin/sessions` for
 good. Projects generated from an older version take
 `SessionInventory.java.tmpl`, `MyLoginView.java.tmpl`, `MainLayout.java.tmpl`
-and `JSentinelBootstrapInitListener.java.tmpl` again, or add the three calls
+and `JCustosBootstrapInitListener.java.tmpl` again, or add the three calls
 to their own copies.
 
 ### Role changes end the user's sessions

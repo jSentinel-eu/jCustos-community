@@ -67,7 +67,7 @@ class PersistenceSkillTemplateParityTest {
     String rendered = Files.readString(skillsDirectory().resolve("jcustos-rest-persistence")
             .resolve("references").resolve(template))
         .replace("{{BASE_PACKAGE}}", "eu.jsentinel.jcustos.demo.skill.rest")
-        .replace("{{BOOTSTRAP_TOKEN_FILE}}", "./data/jcustos-rest-persistence/bootstrap.token");
+        .replace("{{STORAGE_DIR}}", "./data/jcustos-rest-persistence");
     assertEquals(rendered, Files.readString(SOURCE.resolveSibling(source)),
         template + " and the demo's " + source + " differ - regenerate the template from the demo");
   }

@@ -91,8 +91,13 @@ If a recovery step is conditionally reversible or one-way, the
 operator must:
 
 1. Confirm a written `EmergencyPolicyOverride` exists for the
-   incident.
-2. Get a second operator sign-off in the incident record.
+   incident, with a window that covers the step: since V00.87.00
+   (SL037) `MassCredentialStatusChange.forceAllToStatus` refuses an
+   override whose window has ended or not yet begun.
+2. Get a second operator sign-off in the incident record. The
+   framework carries only the override's `authorisedBy` into the
+   audit stream (in `CredentialMassStatusChanged`); the second
+   sign-off is recorded outside the framework.
 3. Snapshot the audit log up to the present moment before acting.
 4. Document the expected post-state and the success criterion.
 

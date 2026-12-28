@@ -64,7 +64,8 @@ class AuditEventFieldsTest {
   /** Records without a principal. */
   private static final Set<Class<?>> WITHOUT_PRINCIPAL =
       Set.of(BootstrapTokenRejected.class, BootstrapStateReset.class,
-          BootstrapSetupRejected.class, BootstrapTokenDiscarded.class);
+          BootstrapSetupRejected.class, BootstrapTokenDiscarded.class,
+          CredentialMassStatusChanged.class);
 
   static List<AuditEvent> classicEvents() {
     return List.of(
@@ -121,7 +122,9 @@ class AuditEventFieldsTest {
         new CredentialRehashed(T0, ALICE, "PBKDF2WithHmacSHA256", "Argon2id",
             RehashReason.ALGORITHM_DEPRECATED, 2),
         new CredentialStatusChanged(T0, ALICE, CredentialStatus.ACTIVE,
-            CredentialStatus.MUST_CHANGE, "INC-1"));
+            CredentialStatus.MUST_CHANGE, "INC-1"),
+        new CredentialMassStatusChanged(T0, "INC-1", "OTHER", "root", T0,
+            T0.plus(Duration.ofHours(1)), CredentialStatus.DISABLED, 3, 1, 0, 0, 0, 0, 0));
   }
 
   static List<AuditEvent> allEvents() {

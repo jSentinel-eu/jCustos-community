@@ -274,6 +274,8 @@ public class AuditView extends Composite<VerticalLayout> {
       case eu.jsentinel.jcustos.audit.CredentialVerificationFailed e -> e.username();
       case eu.jsentinel.jcustos.audit.CredentialRehashed e -> e.username();
       case eu.jsentinel.jcustos.audit.CredentialStatusChanged e -> e.username();
+      // SL037: a mass status change names no single account; the column shows its operator
+      case eu.jsentinel.jcustos.audit.CredentialMassStatusChanged e -> e.authorisedBy();
       // 00.86.00: security keys, TOTP, recovery codes, enrolment links, step-up, bridge
       case eu.jsentinel.jcustos.audit.MultiFactorAuditEvent e -> nullToDash(e.subjectId());
     };
@@ -379,6 +381,13 @@ public class AuditView extends Composite<VerticalLayout> {
           "from=" + e.fromStatus().name()
               + " to=" + e.toStatus().name()
               + " reason=" + nullToDash(e.reason());
+      case eu.jsentinel.jcustos.audit.CredentialMassStatusChanged e ->
+          "incident=" + e.incidentId()
+              + " reason=" + e.reason()
+              + " to=" + e.targetStatus().name()
+              + " window=[" + e.effectiveFrom() + ", " + e.effectiveTo() + ")"
+              + " changed=" + e.changed()
+              + " auditFailures=" + e.auditFailures();
       // 00.86.00: the records list their own fields; the subject is in its own column
       case eu.jsentinel.jcustos.audit.MultiFactorAuditEvent e -> e.auditFields().entrySet()
           .stream()

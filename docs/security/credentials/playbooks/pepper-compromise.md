@@ -199,7 +199,10 @@ user base, idle accounts):
   and changes it.
 - The override record carries
   `EmergencyPolicyOverride.Reason.PEPPER_COMPROMISE` so every
-  status change is auditable as part of the same incident.
+  status change is auditable as part of the same incident. Its window
+  has to cover the run - an expired override is refused (since
+  V00.87.00, SL037) - and the run's `CredentialMassStatusChanged`
+  records the operator who authorised it and the window.
 - Since V00.84.00 a failing audit sink no longer stops the run
   (JS-SEC-077): the helper goes on with the remaining accounts, and
   the returned `Report.auditFailures()` counts the status changes

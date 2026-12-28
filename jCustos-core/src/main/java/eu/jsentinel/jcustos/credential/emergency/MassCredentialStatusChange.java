@@ -23,6 +23,7 @@
 package eu.jsentinel.jcustos.credential.emergency;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.CredentialMassStatusChanged;
 import eu.jsentinel.jcustos.audit.CredentialStatusChanged;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
@@ -59,6 +60,19 @@ import java.util.Optional;
  * target status are skipped; records that are missing from the
  * store are recorded as {@link Report#notFound()} so the operator
  * can investigate residue.</p>
+ *
+ * <h2>Override window and run summary (SL037, CWE-778, CWE-672)</h2>
+ * <p>A run is accepted only while its {@link EmergencyPolicyOverride} is
+ * {@linkplain EmergencyPolicyOverride#isInEffectAt(java.time.Instant) in effect}
+ * by the helper's clock; an override whose window has ended or not yet begun
+ * is refused with an {@link IllegalStateException} before any status changes
+ * (decision SL037-D1). After the loop the helper publishes one
+ * {@link CredentialMassStatusChanged} per run: incident id, reason code, the
+ * operator who authorised the override, its window, the target status and the
+ * counts of the {@link Report}. A sink that refuses the summary is logged and
+ * counted in {@link Report#auditFailures()}; the status changes stay (as for
+ * JS-SEC-077). Until 00.87.00 an expired override was accepted, and neither
+ * the operator nor the window reached any audit record.</p>
  *
  * <h2>Compromised secrets (JS-SEC-161, CWE-284, CWE-620)</h2>
  * <p>The helper writes statuses directly, past the state machine of
@@ -167,12 +181,20 @@ public final class MassCredentialStatusChange implements HasLogger {
    *
    * @param usernames    subjects in scope
    * @param targetStatus the new status to set
-   * @param override     the operator-declared incident context; its
+   * @param override     the operator-declared incident context; it must
+   *                     be in effect at the helper's clock. Its
    *                     {@code incidentId} and {@code reason.name()}
-   *                     are recorded in the audit reason field
+   *                     are recorded in the reason field of every
+   *                     {@link CredentialStatusChanged}; all of its
+   *                     components, {@code authorisedBy} and the window
+   *                     included, in the run's
+   *                     {@link CredentialMassStatusChanged} (SL037)
    * @return a {@link Report} with per-username outcomes; the report
    *         carries counts only — never the secret data of any
    *         touched record
+   * @throws IllegalStateException when the override is not in effect at the
+   *         helper's clock - its window has ended or not yet begun; no status
+   *         changes and nothing is published (SL037, since 00.87.00)
    */
   public Report forceAllToStatus(
       Iterable<String> usernames,
@@ -193,6 +215,17 @@ public final class MassCredentialStatusChange implements HasLogger {
         CredentialChangeListener.Cause.forStatus(targetStatus);
     boolean admitsStoredSecret = admitsStoredSecret(targetStatus);
     Instant when = Instant.now(clock);
+    // SL037 (CWE-672): an expired or not yet effective override must not drive a run, so a
+    // forgotten script cannot reuse the override of an old incident
+    if (!override.isInEffectAt(when)) {
+      String incident = LogFieldScrubber.scrubAndBound(override.incidentId());
+      logger().warn("credential/mass-change-override-not-in-effect: override {} is valid in [{}, {})"
+          + " and was presented at {}; no status was changed", incident,
+          override.effectiveFrom(), override.effectiveTo(), when);
+      throw new IllegalStateException("emergency override " + incident + " is not in effect at "
+          + when + "; its window is [" + override.effectiveFrom() + ", "
+          + override.effectiveTo() + ")");
+    }
     String reason = override.incidentId()
         + "/" + override.reason().name();
 
@@ -259,8 +292,27 @@ public final class MassCredentialStatusChange implements HasLogger {
           + " links may still be valid",
           revocationFailures, targetStatus);
     }
+    // SL037 (CWE-778): one summary per run attributes it to the operator and its window
+    if (!publishSummary(new CredentialMassStatusChanged(when, override.incidentId(),
+        override.reason().name(), override.authorisedBy(), override.effectiveFrom(),
+        override.effectiveTo(), targetStatus, changed, alreadyAtTarget, notFound, stale,
+        rotationRequired, auditFailures, revocationFailures))) {
+      auditFailures++;
+    }
     return new Report(changed, alreadyAtTarget, notFound, stale, auditFailures, rotationRequired,
         revocationFailures);
+  }
+
+  private boolean publishSummary(CredentialMassStatusChanged event) {
+    try {
+      audit.publish(event);
+      return true;
+    } catch (RuntimeException auditFailure) {
+      logger().warn("audit sink failed to record the summary of emergency run {} ({} changed to {}):"
+          + " {}", event.incidentId(), event.changed(), event.targetStatus(),
+          auditFailure.getClass().getName());
+      return false;
+    }
   }
 
   private boolean notifyListener(String username, CredentialChangeListener.Cause cause,
@@ -328,7 +380,9 @@ public final class MassCredentialStatusChange implements HasLogger {
    * @param notFound         usernames without a credential (or blank)
    * @param stale            credentials whose status changed concurrently
    * @param auditFailures    changes whose audit event the sink refused; they
-   *                         are counted in {@code changed} as well
+   *                         are counted in {@code changed} as well. Since
+   *                         00.87.00 one more when the sink refused the run's
+   *                         {@link CredentialMassStatusChanged} summary (SL037)
    * @param rotationRequired credentials left alone because they still hold a
    *                         secret that was declared compromised and the target
    *                         would let it sign in (JS-SEC-161); since 00.84.00

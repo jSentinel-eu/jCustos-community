@@ -58,7 +58,7 @@ class SkillTemplateParityTest {
       "jcustos-vaadin/references/SessionStoreProvider.java.tmpl, security/services/SessionStoreProvider.java",
       "jcustos-vaadin/references/SessionInventory.java.tmpl, security/services/SessionInventory.java",
       "jcustos-vaadin/references/MainLayout.java.tmpl, views/MainLayout.java",
-      "jcustos-vaadin/references/JSentinelBootstrapInitListener.java.tmpl, security/bootstrap/JCustosBootstrapInitListener.java",
+      "jcustos-vaadin/references/JCustosBootstrapInitListener.java.tmpl, security/bootstrap/JCustosBootstrapInitListener.java",
       "jcustos-vaadin/references/AuditView.java.tmpl, views/admin/AuditView.java"
   })
   void templateRendersToTheDemoSource(String template, String source) throws IOException {

@@ -94,8 +94,8 @@ class MassCredentialStatusChangeTest {
     assertEquals(0, report.stale());
     assertEquals(4, report.total());
 
-    assertEquals(2, audit.events.size(),
-        "one audit event per real transition");
+    assertEquals(3, audit.events.size(),
+        "one audit event per real transition and the run summary (SL037)");
     CredentialStatusChanged firstAudit = assertInstanceOf(
         CredentialStatusChanged.class, audit.events.get(0));
     assertEquals(CredentialStatus.ACTIVE, firstAudit.fromStatus());
@@ -126,8 +126,9 @@ class MassCredentialStatusChangeTest {
         List.of("alice", "bob", "carol"), CredentialStatus.MUST_CHANGE, override());
 
     assertEquals(3, report.changed(), "every account must be processed despite the failing sink");
-    assertEquals(3, report.auditFailures(), "each failed publish is counted, none is hidden");
-    assertEquals(3, audit.attempts);
+    assertEquals(4, report.auditFailures(),
+        "each failed publish is counted, the run summary (SL037) included, none is hidden");
+    assertEquals(4, audit.attempts);
     for (String name : List.of("alice", "bob", "carol")) {
       assertEquals(CredentialStatus.MUST_CHANGE, store.findByUsername(name).orElseThrow().status(),
           name + " must be at the target status");
@@ -188,8 +189,9 @@ class MassCredentialStatusChangeTest {
 
     assertEquals(2, report.stale());
     assertEquals(0, report.changed());
-    assertTrue(audit.events.isEmpty(),
+    assertTrue(audit.events.stream().noneMatch(CredentialStatusChanged.class::isInstance),
         "Stale must not emit audit events for non-transitions");
+    assertEquals(1, audit.events.size(), "the run summary only (SL037)");
   }
 
   @Test

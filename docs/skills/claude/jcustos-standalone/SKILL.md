@@ -149,7 +149,7 @@ method that Lombok adds after the wrapper was generated fails the build with
 |---|---|
 | `pom-snippet.xml.tmpl` | merge; take `com.svenruppert:core` through `jCustos-core` (no version of your own) and declare the application's SLF4J backend yourself - jCustos ships no provider (SC032) |
 | `Subject.java.tmpl` | `security/model/{{SUBJECT_TYPE}}.java` |
-| `Credentials.java.tmpl` | `security/model/Credentials.java` |
+| `Credentials.java.tmpl` | `security/model/Credentials.java` - keep the override of `toString()` that masks the password; log the user name, never the record, the password or a string built from them (SL071, CWE-532) |
 | `UserDirectory.java.tmpl` | `security/model/UserDirectory.java` |
 | `InMemoryUserDirectory.java.tmpl` | `security/model/InMemoryUserDirectory.java` |
 | `UserDirectoryProvider.java.tmpl` | `security/model/UserDirectoryProvider.java` |
@@ -163,6 +163,10 @@ method that Lombok adds after the wrapper was generated fails the build with
 | `AuditReader.java.tmpl` | `services/AuditReader.java` (interface with `@RequiresPermission("audit:read")`) |
 | `SecurityAuditReader.java.tmpl` | `services/SecurityAuditReader.java` |
 | `Main.java.tmpl` | `Main.java` |
+| `BootstrapExtension.java.tmpl` | `security/bootstrap/BootstrapExtension.java` |
+| `BootstrapBuilder.java.tmpl` | `security/bootstrap/BootstrapBuilder.java` |
+| `DefaultBootstrapExtension.java.tmpl` | `security/bootstrap/DefaultBootstrapExtension.java` |
+| `services-BootstrapExtension.tmpl` | `src/main/resources/META-INF/services/{{BASE_PACKAGE}}.security.bootstrap.BootstrapExtension` (later layers **APPEND** their extension) |
 
 ## Slots
 

@@ -2185,6 +2185,22 @@ public final class DemoHandlers {
         map.put("toStatus", e.toStatus().name());
         map.put("reason", e.reason());
       }
+      // SL037: the summary of an emergency mass status change
+      case eu.jsentinel.jcustos.audit.CredentialMassStatusChanged e -> {
+        map.put("incidentId", e.incidentId());
+        map.put("reason", e.reason());
+        map.put("authorisedBy", e.authorisedBy());
+        map.put("effectiveFrom", e.effectiveFrom().toString());
+        map.put("effectiveTo", e.effectiveTo().toString());
+        map.put("toStatus", e.targetStatus().name());
+        map.put("changed", e.changed());
+        map.put("alreadyAtTarget", e.alreadyAtTarget());
+        map.put("notFound", e.notFound());
+        map.put("stale", e.stale());
+        map.put("rotationRequired", e.rotationRequired());
+        map.put("auditFailures", e.auditFailures());
+        map.put("revocationFailures", e.revocationFailures());
+      }
       // 00.86.00: security keys, TOTP, recovery codes, enrolment links, step-up, bridge;
       // the records list their own fields in a fixed order
       case eu.jsentinel.jcustos.audit.MultiFactorAuditEvent e -> {

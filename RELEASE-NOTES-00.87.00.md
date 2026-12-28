@@ -2100,6 +2100,51 @@ deploy.
 | `EclipseStoreUserDirectoryPersistence` (`demo-jcustos-vaadin-hardening`), CWE-276, CWE-59, behaviour change | The storage directory goes through `StorageTreeHardening.requireOwnerOnlyDirectory` (mode `0700`, no symbolic link, no foreign owner), the storage starts with `StorageTreeHardening.startOwnerOnly` (files `0600`), and `close()` restricts the files again. An existing store with wider modes is restricted when it is opened. A refusal is an `IllegalStateException` starting with `EclipseStoreUserDirectoryPersistence.STORAGE_PERMISSIONS_CODE` (new, experimental, `persistence/storage-permissions`). The path stays where it was (decision SL085-D1, option b: no data migration). Until 00.86.00 user names, password hashes and roles were written with the process's default modes and through a symbolic link. |
 | Tests | `EclipseStoreUserDirectoryPersistencePermissionsTest` (new, POSIX only): a new store under a `0755` parent is owner-only before and after a real login; a store with modes `0755`/`0644` becomes owner-only when opened; a symbolic link as the storage directory is refused and its target stays empty; the code matches the library's. |
 
+### Emergency status changes check the override window and leave a run summary (SL037, decision SL037-D1)
+
+| Area | Change |
+|---|---|
+| `MassCredentialStatusChange.forceAllToStatus`, CWE-672, behaviour change | The `EmergencyPolicyOverride` must be in effect at the moment of the run (`effectiveFrom <= now < effectiveTo`); an expired or not yet effective override is refused with an `IllegalStateException` before any account is touched, and a WARN line `credential/mass-change-override-not-in-effect` names the incident and the window (decision SL037-D1, option a). Until 00.86.00 the window was recorded but never checked, so an override of a closed incident could still lock or re-enable every listed account. |
+| `EmergencyPolicyOverride.isInEffectAt(Instant)` (new, experimental) | The window check on the record: start inclusive, end exclusive. The Javadoc states that `authorisedBy` is declared by the caller and not signed. |
+| `CredentialMassStatusChanged` (new `AuditEvent` record, experimental), CWE-778 | After every accepted run one summary event carries the incident id, the reason, the operator (`authorisedBy`), the window, the target status and the counts of the `Report` (changed, already at target, not found, stale, rotation required, audit failures, revocation failures). The operator and incident texts are scrubbed and bounded to 128 characters. The event has no principal; `AuditEventFields` lists it among those records, `RingBufferAuditSink` treats it as privileged. A refused summary counts as one more `auditFailures`. Until 00.86.00 the per-account `CredentialStatusChanged` events named neither the incident nor the operator, and a run without changes left no trace at all. |
+| Demos and playbooks | `demo-rest`, `demo-vaadin` and `demo-vaadin-rest-client` show the new event in their audit views. The playbooks `audit-review-checklist.md`, `rollback-boundaries.md`, `account-takeover.md` and `pepper-compromise.md` name the summary event and the window rule. |
+| Tests | `MassCredentialStatusChangeOverrideTest` (new): the summary names incident, reason, operator, window and counts; an expired and a future override are refused and nothing changes; the end of the window is refused and its start accepted; a refused summary is counted; a long operator id with control characters is scrubbed and bounded. `MassCredentialStatusChangeTest` counts the summary event; `AuditEventFieldsTest` covers the new record. |
+
+### The Vaadin skill seeds its demo accounts in development mode only (SL065, decision SL065-D1)
+
+| Area | Change |
+|---|---|
+| `JCustosBootstrapInitListener`, `InMemoryUserDirectory` (`demo-jcustos-vaadin`, `jcustos-vaadin` templates), CWE-1188, CWE-798, behaviour change | `-Djcustos.demo.insecureDemoAccounts=true` is refused outside `DEVELOPMENT`: the listener checks the preferred mode of the starter profile before the install and the mode of the running runtime after it, and stops the start with an `IllegalStateException` (`... is a development switch and is refused in <mode> mode`). The directory no longer seeds `admin/admin` and `user/user` in its constructor; the listener calls `seedInsecureDemoAccounts()` (new, idempotent) after the mode check. Until 00.86.00 a build switched to `productionDefaults()` or `strictDefaults()` still created both accounts when the property was set. |
+| Switch names | The Vaadin family keeps `jcustos.demo.insecureDemoAccounts`, the REST family `jcustos.demo.insecure-seed-accounts` (decision SL065-D1, option b). |
+| Skills | `jcustos-vaadin/SKILL.md` and `jcustos-vaadin-hardening/SKILL.md` describe the binding of the switch to the mode. |
+| Tests | `InsecureDemoAccountsModeBrowserlessTest` (new): production and strict refuse the switch, the directory of the provider starts empty, development seeds the two accounts once, and without the switch development and production start without accounts. `DemoDefaultsBrowserlessTest` checks that the constructor no longer seeds. `SkillTemplateParityTest` renders the changed templates. |
+
+### The skill templates mask the password of `Credentials` and say so (SL071)
+
+| Area | Change |
+|---|---|
+| `Credentials.java.tmpl` (`jcustos-rest`, `jcustos-standalone`, `jcustos-vaadin`), CWE-532 | The masked `toString()` came with SL070, SL072 and SL086 (commits `656a2598`, `cb432c98`, `8e8cabc1`). New: the template table of the three base skills tells the reader to keep the override and to log the user name, never the record or the password. |
+| Tests | `SkillTemplateSecretRecordTest` (new in `demo-jcustos-rest`): every record of a `*.java.tmpl` with a secret-bearing component declares `toString()`, and the three `Credentials.java.tmpl`, rendered and compiled with the JDK compiler, print the user name but not a synthetic password. |
+
+### The bootstrap texts name the token file and only the file (SL081, with SL100)
+
+| Area | Change |
+|---|---|
+| `Main` (`demo-jcustos-standalone-persistence`, `-standalone-hardening`, `Main.java.tmpl`), CWE-532 | The set-up prompt reads "Bootstrap token (read it from `<absolute path>`)"; until 00.86.00 it pointed to "the startup log" as well, which never carries the token. |
+| `SetupView` (`demo-jcustos-vaadin-persistence`, `-vaadin-hardening`, `SetupView.java.tmpl`) | The hint names the absolute path of `BootstrapWiring.DEFAULT_TOKEN_FILE`; "printed on the server console" is gone. |
+| `BootstrapWiring` (REST and standalone persistence and hardening demos, both templates), skill slot tables | The Javadoc refers to `AppStoragePaths.bootstrapTokenFile()`, which lies below `jcustos-store/`; the slot `BOOTSTRAP_TOKEN_FILE` of `jcustos-rest-persistence` and `jcustos-standalone-persistence` is documented as derived from it. The Vaadin persistence skill names its default with the jCustos directory name. |
+| Tests | `BootstrapTokenTextScanTest` rejects "startup log", "server console" and the token paths without `jcustos-store/`, and checks the two slot rows. |
+
+### The skill template sets are complete and the hardening layer refuses to run half-wired (SL087)
+
+| Area | Change |
+|---|---|
+| Template names | `services-JSentinelVersionStore.tmpl` is now `services-JCustosVersionStore.tmpl` (three hardening skills), `JSentinelStorageProvider.java.tmpl` is `JCustosStorageProvider.java.tmpl` (three persistence skills), `JSentinelBootstrapInitListener.java.tmpl` is `JCustosBootstrapInitListener.java.tmpl` (`jcustos-vaadin`). Until 00.86.00 the tables named the new names while the files carried the old ones. |
+| Template tables, CWE-636 | Every table names exactly the files of its `references` directory: `services-BootstrapExtension.tmpl` (APPEND) in the REST and standalone hardening and persistence layers, the bootstrap templates of `jcustos-rest` and `jcustos-standalone`, `AppStoragePaths.java.tmpl` of `jcustos-vaadin-persistence`. A project rendered from the old tables missed the registration of `HardeningBootstrapExtension` or `PersistenceBootstrapExtension`, and the layer did not run. |
+| `HardeningBootstrapExtension` (three hardening demos and templates), behaviour change | `contributeSessions` refuses the start with an `IllegalStateException` (`MISSING_VERSION_STORE`, `MISSING_SUBJECT_ID_RESOLVER`, new constants) when no `JCustosVersionStore` or no `SubjectIdResolver` is registered; until 00.86.00 it skipped the binding silently and no role change ended a session. |
+| `BootstrapBuilder` (all nine skill demos, three templates), `VersionBumper` (hardening) | `BootstrapBuilder` logs the applied extensions with their order on INFO (`APPLIED_EXTENSIONS_CODE` = `security/bootstrap-extensions`, new, experimental), and WARN when there is none. `VersionBumper.bump` logs ERROR `security/version-store-missing` (`MISSING_STORE_CODE`) when it finds no store. |
+| Tests | `SkillTemplateSetConformityTest` (new in `demo-jcustos-rest`): per skill, table and `references` agree, no template carries the jSentinel name, and every shipped `...BootstrapExtension.java.tmpl` is registered in its `services-BootstrapExtension.tmpl`. `HardeningRegistrationTest` (new in the three hardening demos): a missing store and a missing resolver are refused with nothing bound, both are bound when present, and the demo registers store, resolver and extension. The parity tests render the changed templates. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -2271,6 +2316,8 @@ maintainer's confirmation:
 | SL108-D1 (`3b92e01d`) | Where does the echo-free secret input of the standalone CLIs live? | (a) A library class `SecretPrompt` in `jCustos-dx-standalone` (recommended, proposed) |
 | SL066-D1 (`3c168db1`) | Which minimum length applies to accounts the role administration of the Vaadin skill demos creates? | (b) 12 code points for every account and the first administrator, as in REST and standalone (recommended, proposed) |
 | SL085-D1 (`6817a607`) | How is the user store of the Vaadin hardening demo restricted to its owner? | (b) Hardened in place with `StorageTreeHardening`, no move to `JCustosStoragePair` and no data migration (recommended, proposed) |
+| SL037-D1 (`89609e57`) | In which form does `forceAllToStatus` refuse an override outside its window? | (a) An `IllegalStateException` before any account is changed (recommended, proposed) |
+| SL065-D1 (`a3d05f2e`) | Is the name of the development switch for seed accounts unified across the demo families? | (b) No, both names stay; the refusal outside `DEVELOPMENT` is enforced and tested in every family (recommended, proposed) |
 
 ## Upgrading
 
@@ -3813,6 +3860,27 @@ deploying, check:
   `accountPasswordPolicy(base)` must keep `base`.
 - **`StoredUser` and `Credentials` print `***` for their secrets (SL070).** Code that parsed the
   record text gets the mask; copies take over the `toString()` overrides.
+- **Emergency status changes refuse an override outside its window (SL037), behaviour change.**
+  `MassCredentialStatusChange.forceAllToStatus` throws `IllegalStateException` for an override
+  that has expired or is not yet in effect, and changes nothing; issue a new override with a
+  current window. Every accepted run publishes the new `CredentialMassStatusChanged`, so an
+  exhaustive `switch` over `AuditEvent` needs a branch for it, and a sink that refuses it adds
+  one to `Report.auditFailures`.
+- **The demo accounts of the Vaadin skill exist in development mode only (SL065), behaviour
+  change.** An application generated from `jcustos-vaadin` that starts with
+  `productionDefaults()` or `strictDefaults()` and `-Djcustos.demo.insecureDemoAccounts=true`
+  refuses to start; drop the property. Copies take over `JCustosBootstrapInitListener` and
+  `InMemoryUserDirectory`; code that relied on the constructor seeding `admin` and `user` calls
+  `seedInsecureDemoAccounts()`.
+- **Renamed skill templates and a fail-closed hardening layer (SL087), behaviour change.** Render
+  `services-JCustosVersionStore.tmpl`, `JCustosStorageProvider.java.tmpl` and
+  `JCustosBootstrapInitListener.java.tmpl` under their new names. Check that
+  `META-INF/services/<base>.security.bootstrap.BootstrapExtension` of a generated project lists
+  the extension of every layer it uses; the INFO line `security/bootstrap-extensions` names the
+  applied ones. A hardened project without the `JCustosVersionStore` or `SubjectIdResolver`
+  registration now refuses to start instead of running without session invalidation.
+- **The bootstrap texts (SL081).** The standalone CLI prompt and the Vaadin `SetupView` name only
+  the token file; the token itself is never printed.
 - **The user store of the Vaadin hardening demo is owner-only (SL085), behaviour change.** A
   storage directory that is a symbolic link or belongs to another user is refused at the start
   with `persistence/storage-permissions`; point `USERS_STORAGE_DIR` at the real directory.

@@ -1,5 +1,6 @@
 package eu.jsentinel.jcustos.demo.skill.standalone.security.bootstrap;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.bootstrap.MinimumLengthPasswordPolicy;
 import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
@@ -38,6 +39,7 @@ public final class BootstrapBuilder {
 
   public static StandaloneJCustosBootstrap apply(StandaloneJCustosBootstrap builder) {
     List<BootstrapExtension> extensions = extensions();
+    logApplied(extensions);
     StandaloneJCustosBootstrap configured = builder
         .audit(a -> extensions.forEach(e -> e.contributeAudit(a)))
         .sessions(s -> extensions.forEach(e -> e.contributeSessions(s)))
@@ -167,5 +169,30 @@ public final class BootstrapBuilder {
     ServiceLoader.load(BootstrapExtension.class).forEach(extensions::add);
     extensions.sort(Comparator.comparingInt(BootstrapExtension::order));
     return extensions;
+  }
+
+  /**
+   * Code of the INFO line that names every applied extension with its
+   * {@link BootstrapExtension#order()} (SL087).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String APPLIED_EXTENSIONS_CODE = "security/bootstrap-extensions";
+
+  /**
+   * Writes which extensions the start applies (SL087, CWE-636): a layer whose
+   * {@code META-INF/services} line is missing shows up as a gap in this line instead of passing
+   * unnoticed. No extension at all is logged on WARN.
+   */
+  private static void logApplied(List<BootstrapExtension> extensions) {
+    if (extensions.isEmpty()) {
+      HasLogger.staticLogger().warn("{}: no BootstrapExtension is registered",
+          APPLIED_EXTENSIONS_CODE);
+      return;
+    }
+    HasLogger.staticLogger().info("{}: {}", APPLIED_EXTENSIONS_CODE, extensions.stream()
+        .map(e -> e.getClass().getSimpleName() + "(order " + e.order() + ")")
+        .toList());
   }
 }

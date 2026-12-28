@@ -26,9 +26,9 @@ import eu.jsentinel.jcustos.demo.skill.vaadin.security.bootstrap.BootstrapWiring
  * exists); on subsequent visits {@link #beforeEnter} forwards to
  * {@code MyLoginView}.
  *
- * <p>The bootstrap token is shown on the server console / written to
- * {@code ./data/jcustos-vaadin-persistence/bootstrap.token} by {@link BootstrapWiring} at JVM
- * start. The operator pastes it here together with a chosen admin
+ * <p>The bootstrap token is written to {@link BootstrapWiring#DEFAULT_TOKEN_FILE} (owner-only)
+ * by {@link BootstrapWiring} at JVM start; the console shows only the path of that file, never
+ * the token (SL081). The operator pastes it here together with a chosen admin
  * username + password.
  *
  * <p>The view is intentionally NOT embedded in {@code MainLayout}:
@@ -53,9 +53,9 @@ public class SetupView extends Composite<Div> implements BeforeEnterObserver {
   public SetupView() {
     H2 heading = new H2("Initial administrator setup");
     Paragraph hint = new Paragraph(
-        "The bootstrap token was printed on the server console at startup "
-            + "and stored at " + BootstrapWiring.DEFAULT_TOKEN_FILE
-            + ". It authorises the one-time creation of the first administrator. "
+        "The bootstrap token was written at startup to "
+            + BootstrapWiring.DEFAULT_TOKEN_FILE.toAbsolutePath()
+            + "; read it from that file. It authorises the one-time creation of the first administrator. "
             + "Paste it together with a chosen username and password.");
 
     tokenField.setWidthFull();

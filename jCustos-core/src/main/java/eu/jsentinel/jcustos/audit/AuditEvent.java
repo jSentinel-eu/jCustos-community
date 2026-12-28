@@ -36,7 +36,8 @@ import java.time.Instant;
  * exhaustive. 00.87.00 adds {@link BootstrapStateReset} (ER38) and
  * {@link CompromisedPasswordCheckFailed} (SL034), {@link LogoutIncomplete} (SL057),
  * {@link BootstrapSetupRejected} (SL001), {@link BootstrapTokenDiscarded} (SL002),
- * {@link ApiKeyIssued} and {@link ApiKeyRevoked} (SL073), which need a case of their own.
+ * {@link ApiKeyIssued} and {@link ApiKeyRevoked} (SL073) and {@link CredentialMassStatusChanged}
+ * (SL037), which need a case of their own.
  *
  * @see AuditSink
  */
@@ -62,6 +63,7 @@ public sealed interface AuditEvent
             CredentialVerificationFailed,
             CredentialRehashed,
             CredentialStatusChanged,
+            CredentialMassStatusChanged,
             MultiFactorAuditEvent {
 
   /** The UTC instant at which this event was created. Never {@code null}. */

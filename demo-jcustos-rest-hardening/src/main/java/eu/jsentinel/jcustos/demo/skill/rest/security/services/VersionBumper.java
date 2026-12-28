@@ -19,10 +19,17 @@ import java.util.Optional;
  *
  * <p>Call sites: every operation in {@code UsersHandler} that changes
  * an existing account — {@code assignRole}, {@code revokeRole},
- * {@code delete}, {@code changePassword}. The bumper itself is a no-op
- * when the SPI is absent — so the call sites can stay unconditional.
+ * {@code delete}, {@code changePassword}. When the SPI is absent the
+ * bumper changes nothing but logs an ERROR with {@link #MISSING_STORE_CODE}
+ * (SL087), so the call sites can stay unconditional without hiding the gap.
  */
 public final class VersionBumper implements HasLogger {
+
+  /**
+   * Code of the ERROR line written when a bump finds no version store (SL087): the change is
+   * stored, but the account's running sessions do not end.
+   */
+  public static final String MISSING_STORE_CODE = "security/version-store-missing";
 
   private VersionBumper() {
   }
@@ -31,7 +38,8 @@ public final class VersionBumper implements HasLogger {
    * Increments the per-subject version for {@code user}. Returns the
    * post-increment value, or empty when the
    * {@link JCustosVersionStore} SPI is not registered (e.g. the
-   * hardening skill was reverted).
+   * hardening skill was reverted); the absence is logged on ERROR
+   * (SL087).
    */
   public static Optional<Long> bump(User user) {
     if (user == null) {
@@ -40,6 +48,10 @@ public final class VersionBumper implements HasLogger {
     Optional<JCustosVersionStore> storeOpt =
         JCustosServiceResolver.findJCustosVersionStore();
     if (storeOpt.isEmpty()) {
+      // SL087 (CWE-636): the change stands, but no session of the account ends - say so
+      HasLogger.staticLogger().error("{}: no JCustosVersionStore is registered; the running"
+          + " sessions of account {} stay valid after this change", MISSING_STORE_CODE,
+          user.id());
       return Optional.empty();
     }
     JCustosVersionKey key = new JCustosVersionKey(

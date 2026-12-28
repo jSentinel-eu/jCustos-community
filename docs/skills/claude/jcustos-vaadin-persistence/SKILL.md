@@ -71,8 +71,8 @@ New for this skill:
 
 | Slot | Example | Default |
 |---|---|---|
-| `{{STORAGE_DIR}}` | `./data/jsentinel`, `/var/lib/myapp/jsentinel` | `./data/jsentinel` |
-| `{{BOOTSTRAP_TOKEN_FILE}}` | `./data/jsentinel/bootstrap.token` | `./data/jsentinel/bootstrap.token` |
+| `{{STORAGE_DIR}}` | `./data/jcustos`, `/var/lib/myapp/jcustos` | `./data/jcustos` |
+| `{{BOOTSTRAP_TOKEN_FILE}}` | `./data/jcustos/bootstrap.token` | `./data/jcustos/bootstrap.token` (becomes `BootstrapWiring.DEFAULT_TOKEN_FILE`; `SetupView` names this path, the token itself only stands in the file - SL081) |
 
 ## POM patch
 
@@ -91,6 +91,7 @@ Add ONE dependency under `<dependencies>`:
 | Template | Target |
 |---|---|
 | `pom-snippet.xml.tmpl` | merge into `pom.xml` |
+| `AppStoragePaths.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/storage/AppStoragePaths.java` (the storage paths `JCustosStorageProvider` resolves) |
 | `JCustosStorageProvider.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/JCustosStorageProvider.java` |
 | `AdministratorAccountStoreImpl.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/AdministratorAccountStoreImpl.java` |
 | `BootstrapWiring.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/BootstrapWiring.java` |

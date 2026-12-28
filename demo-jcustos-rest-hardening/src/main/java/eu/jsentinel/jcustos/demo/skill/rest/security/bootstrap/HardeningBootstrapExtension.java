@@ -29,19 +29,52 @@ import java.util.Optional;
  */
 public final class HardeningBootstrapExtension implements BootstrapExtension {
 
+  /** Message of the refusal when no {@link JCustosVersionStore} is registered (SL087). */
+  public static final String MISSING_VERSION_STORE = "hardening layer: no JCustosVersionStore is"
+      + " registered - add META-INF/services/eu.jsentinel.jcustos.session.JCustosVersionStore"
+      + " (services-JCustosVersionStore.tmpl)";
+
+  /** Message of the refusal when no {@link SubjectIdResolver} is registered (SL087). */
+  public static final String MISSING_SUBJECT_ID_RESOLVER = "hardening layer: no SubjectIdResolver"
+      + " is registered - add"
+      + " META-INF/services/eu.jsentinel.jcustos.authorization.api.SubjectIdResolver"
+      + " (services-SubjectIdResolver.tmpl)";
+
   @Override
   public void contributeCredentials(CredentialBootstrap c) {
     c.hashing(BouncyCastleHashingServices.modern());
   }
 
+  /**
+   * Binds the security version and the subject-id resolver (SL087, CWE-636). Both are the
+   * reason this layer exists: without them role changes, password changes and deletions end no
+   * running session. A missing {@code META-INF/services} registration therefore stops the start
+   * with an {@link IllegalStateException} instead of running as if the layer were applied; until
+   * 00.86.00 the binding was skipped without a word.
+   *
+   * @throws IllegalStateException when no {@link JCustosVersionStore} or no
+   *         {@link SubjectIdResolver} is registered
+   */
   @Override
   public void contributeSessions(SessionBootstrap s) {
-    Optional<JCustosVersionStore> versionStore =
-        JCustosServiceResolver.findJCustosVersionStore();
-    Optional<SubjectIdResolver<Object>> resolver =
-        JCustosServiceResolver.findSubjectIdResolver();
-    versionStore.ifPresent(s::securityVersion);
-    resolver.ifPresent(s::subjectIdResolver);
+    bindSessions(s, JCustosServiceResolver.findJCustosVersionStore(),
+        JCustosServiceResolver.findSubjectIdResolver());
+  }
+
+  /**
+   * The binding behind {@link #contributeSessions(SessionBootstrap)}, with the two registrations
+   * handed in, so a test can show the refusal for an absent one (SL087).
+   *
+   * @throws IllegalStateException when {@code versionStore} or {@code resolver} is empty
+   */
+  static void bindSessions(SessionBootstrap s, Optional<JCustosVersionStore> versionStore,
+                           Optional<SubjectIdResolver<Object>> resolver) {
+    JCustosVersionStore store = versionStore
+        .orElseThrow(() -> new IllegalStateException(MISSING_VERSION_STORE));
+    SubjectIdResolver<Object> subjects = resolver
+        .orElseThrow(() -> new IllegalStateException(MISSING_SUBJECT_ID_RESOLVER));
+    s.securityVersion(store);
+    s.subjectIdResolver(subjects);
   }
 
   /**

@@ -80,8 +80,18 @@ wiring did not start in `STRICT`.
 | `PasswordPreflight.java.tmpl` | `security/services/` | shared |
 | `HardeningBootstrapExtension.java.tmpl` | `security/bootstrap/` | NEW (Argon2id + securityVersion + preflight for the first admin and, through `accountPasswordPolicy`, for every account) |
 | `UsersHandler.java.tmpl` | OVERWRITE | NEW (VersionBumper.bump after every change to an existing account; `BootstrapBuilder.accountPasswordPolicy()` - length rule and preflight - on create and password change) |
-| `services-JCustosVersionStore.tmpl` | META-INF/services | shared |
+| `services-BootstrapExtension.tmpl` | **APPEND** lines to `src/main/resources/META-INF/services/{{BASE_PACKAGE}}.security.bootstrap.BootstrapExtension` (deduplicated union with existing content) | registers `HardeningBootstrapExtension` - without it layer 3 never runs (SL087) |
+| `services-JCustosVersionStore.tmpl` | `src/main/resources/META-INF/services/eu.jsentinel.jcustos.session.JCustosVersionStore` | shared |
 | `services-SubjectIdResolver.tmpl` | META-INF/services | shared |
+
+**Render the whole set (SL087).** Since 00.87.00 `HardeningBootstrapExtension` refuses to start
+with an `IllegalStateException` when `services-JCustosVersionStore.tmpl` or
+`services-SubjectIdResolver.tmpl` was not rendered: without them no role change, password change
+or deletion ends a running session, and until 00.86.00 the layer then ran as if it were applied.
+`BootstrapBuilder` names every applied extension with its order on INFO
+(`security/bootstrap-extensions`), and `VersionBumper` logs `security/version-store-missing` on
+ERROR when a bump finds no store. A project rendered from an earlier version of this table lacks
+`services-BootstrapExtension.tmpl`: add its line, or the layer never runs.
 
 ## Breach check unavailable (SL095)
 
@@ -377,7 +387,7 @@ The `RestJCustosVersionFilter` reads the snapshot from the token
 metadata. Layer-1's `TokenStore` records the snapshot at login time
 whenever a `JCustosVersionStore` is registered, and the layer-1
 `Router` runs the filter when one is — layer 3 only registers the
-store (`services-JSentinelVersionStore.tmpl`, `.securityVersion(...)`).
+store (`services-JCustosVersionStore.tmpl`, `.securityVersion(...)`).
 
 ## One length rule for every account (SL091)
 

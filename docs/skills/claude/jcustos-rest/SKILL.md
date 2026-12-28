@@ -88,7 +88,7 @@ Do this before anything else, and stop when it fails:
 |---|---|
 | `pom-snippet.xml.tmpl` | merge into `pom.xml`; take `com.svenruppert:core` through `jCustos-core` (no version of your own) and declare the application's SLF4J backend yourself - jCustos ships no provider (SC032) |
 | `Subject.java.tmpl` | `{{BASE_PATH}}/security/model/{{SUBJECT_TYPE}}.java` |
-| `Credentials.java.tmpl` | `{{BASE_PATH}}/security/model/Credentials.java` |
+| `Credentials.java.tmpl` | `{{BASE_PATH}}/security/model/Credentials.java` - keep the override of `toString()` that masks the password; log the user name, never the record, the password or a string built from them (SL071, CWE-532) |
 | `UserDirectory.java.tmpl` | `{{BASE_PATH}}/security/model/UserDirectory.java` |
 | `UserDirectoryError.java.tmpl` | `{{BASE_PATH}}/security/model/UserDirectoryError.java` |
 | `VerifiedLogin.java.tmpl` | `{{BASE_PATH}}/security/model/VerifiedLogin.java` |
@@ -110,6 +110,10 @@ Do this before anything else, and stop when it fails:
 | `SessionsHandler.java.tmpl` | `{{BASE_PATH}}/handlers/SessionsHandler.java` |
 | `UsersHandler.java.tmpl` | `{{BASE_PATH}}/handlers/UsersHandler.java` |
 | `RestServer.java.tmpl` | `{{BASE_PATH}}/RestServer.java` |
+| `BootstrapExtension.java.tmpl` | `{{BASE_PATH}}/security/bootstrap/BootstrapExtension.java` |
+| `BootstrapBuilder.java.tmpl` | `{{BASE_PATH}}/security/bootstrap/BootstrapBuilder.java` (applies every registered extension and logs each with its `order()`, SL087) |
+| `DefaultBootstrapExtension.java.tmpl` | `{{BASE_PATH}}/security/bootstrap/DefaultBootstrapExtension.java` |
+| `services-BootstrapExtension.tmpl` | `src/main/resources/META-INF/services/{{BASE_PACKAGE}}.security.bootstrap.BootstrapExtension` (later layers **APPEND** their extension) |
 
 ## Key design choices
 
