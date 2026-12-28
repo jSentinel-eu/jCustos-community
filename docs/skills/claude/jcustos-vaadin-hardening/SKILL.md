@@ -314,6 +314,19 @@ was signed in again on another node and is restored here by a failover is
 ended once as well (fail closed); the user signs in again. With session
 persistence or replication always configure `.sessions(s -> s.storeBacked(...))`.
 
+### The core listeners must survive packaging (SC103)
+
+Every hardening listener of this skill relies on the core listeners of
+`jCustos-vaadin` (`AuthorizationListener`, `SessionLifetimeListener`,
+`RetiredSessionIdGuard`, `ApplicationServiceInitListener`), which are
+registered only through its `META-INF/services` file. A shaded or assembled
+jar that keeps the application's file of the same name instead loses them:
+no route is authorised, no session lifetime or revocation is checked. Merge
+the service files when packaging and check the jar with
+`unzip -p app.jar META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener`.
+Since 00.87.00 STRICT refuses the start with `vaadin/core-listener-missing`,
+and the starter's guard refuses every navigation.
+
 ### Drift detection requires BOTH SPIs
 
 `JCustosVersionStore` + `SubjectIdResolver` must BOTH be SPI-registered

@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.net.vaadin;
 
+import eu.jsentinel.jcustos.session.vaadin.CoreListeners;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.vaadin.flow.server.ServiceInitEvent;
 import com.vaadin.flow.server.VaadinRequest;
@@ -136,6 +137,8 @@ public final class VaadinAuditCorrelation
 
   @Override
   public void serviceInit(ServiceInitEvent event) {
+    // SC103: the bootstrap and the diagnostics read the mark
+    CoreListeners.markRegistered(event.getSource(), VaadinAuditCorrelation.class);
     event.addVaadinRequestInterceptor(this);
   }
 

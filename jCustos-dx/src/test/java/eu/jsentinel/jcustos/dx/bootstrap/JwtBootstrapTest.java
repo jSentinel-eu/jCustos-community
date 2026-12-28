@@ -16,6 +16,7 @@ import eu.jsentinel.jcustos.jwt.api.ValidatedJwt;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.net.URI;
@@ -27,7 +28,15 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 
+import javax.tools.DiagnosticCollector;
+import javax.tools.JavaCompiler;
+import javax.tools.JavaFileObject;
+import javax.tools.StandardJavaFileManager;
+import javax.tools.ToolProvider;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -48,6 +57,12 @@ class JwtBootstrapTest {
       List<JCustosBootstrapWarning> warnings = new ArrayList<>();
       applyJwtConfiguration(services, warnings);
       return warnings;
+    }
+
+    List<RegisteredJCustosService> applyJwtServices() {
+      List<RegisteredJCustosService> services = new ArrayList<>();
+      applyJwtConfiguration(services, new ArrayList<>());
+      return services;
     }
 
     /** SB42: writes past RecordingJwtBootstrap, as a foreign JwtBootstrap could. */
@@ -132,9 +147,168 @@ class JwtBootstrapTest {
         .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
             .algorithmAllowList(AlgorithmProfile.STRICT_MODERN.toAllowList())
             .issuer("https://idp.example/")
-            .audience("rp-client"))
+            .audience("api.example"))
         .applyJwt();
     assertFalse(hasInfo(warnings, "claims/audience-empty"));
+  }
+
+  // ── SC101: the audience remedy and the typ hint ──
+
+  @Test
+  @DisplayName("SC101: the remedy of claims/audience-empty names the API, not the OIDC client id")
+  void audienceEmptyRemedyDoesNotRecommendClientId() {
+    List<JCustosBootstrapWarning> warnings = new TestBootstrap()
+        .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+            .algorithmAllowList(AlgorithmProfile.STRICT_MODERN.toAllowList())
+            .issuer("https://idp.example/"))
+        .applyJwt();
+    JCustosBootstrapWarning finding = warnings.stream()
+        .filter(w -> w.code().equals("claims/audience-empty")).findFirst().orElseThrow();
+    assertEquals(AbstractJCustosBootstrap.AUDIENCE_EMPTY_REMEDY, finding.suggestedFix());
+    assertFalse(finding.suggestedFix().contains("<your-client-id>"), finding.suggestedFix());
+    assertTrue(finding.suggestedFix().contains("not the OIDC client id"), finding.suggestedFix());
+  }
+
+  @Test
+  @DisplayName("SC101: .jwt(...) without .tokenType(...) emits the jwt/token-type-unset INFO")
+  void tokenTypeUnsetEmitsInfo() {
+    List<JCustosBootstrapWarning> warnings = new TestBootstrap()
+        .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+            .algorithmAllowList(AlgorithmProfile.STRICT_MODERN.toAllowList())
+            .issuer("https://idp.example/")
+            .audience("api.example"))
+        .applyJwt();
+    JCustosBootstrapWarning finding = warnings.stream()
+        .filter(w -> w.code().equals("jwt/token-type-unset")).findFirst().orElseThrow();
+    assertEquals(Severity.INFO, finding.severity());
+    assertEquals(AbstractJCustosBootstrap.TOKEN_TYPE_UNSET_REMEDY, finding.suggestedFix());
+    assertFalse(warnings.stream().anyMatch(w -> w.code().equals("jwt/audience-is-client-id")),
+        warnings.toString());
+  }
+
+  @Test
+  @DisplayName("SC101: .tokenType(\"at+jwt\") suppresses jwt/token-type-unset")
+  void tokenTypeSetSuppressesInfo() {
+    List<JCustosBootstrapWarning> warnings = new TestBootstrap()
+        .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+            .algorithmAllowList(AlgorithmProfile.STRICT_MODERN.toAllowList())
+            .issuer("https://idp.example/")
+            .audience("api.example")
+            .tokenType("at+jwt"))
+        .applyJwt();
+    assertFalse(warnings.stream().anyMatch(w -> w.code().startsWith("jwt/token-type")),
+        warnings.toString());
+  }
+
+  @Test
+  @DisplayName("SC101: an audience equal to the recorded OIDC client id without tokenType warns, ERROR in STRICT")
+  void audienceEqualToOidcClientIdWarns() {
+    for (JCustosBootstrapMode mode : JCustosBootstrapMode.values()) {
+      List<JCustosBootstrapWarning> warnings = new TestBootstrap()
+          .mode(mode)
+          .oidc(o -> o.issuer("https://idp.example/").clientId("my-rp-client"))
+          .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+              .algorithmProfile(AlgorithmProfile.STRICT_MODERN)
+              .issuer("https://idp.example/")
+              .audience("my-rp-client"))
+          .applyJwt();
+      Severity expected = mode == JCustosBootstrapMode.STRICT ? Severity.ERROR : Severity.WARNING;
+      JCustosBootstrapWarning finding = warnings.stream()
+          .filter(w -> w.code().equals("jwt/audience-is-client-id")).findFirst()
+          .orElseThrow(() -> new AssertionError(mode + ": " + warnings));
+      assertEquals(expected, finding.severity(), mode.toString());
+      assertTrue(finding.message().contains("my-rp-client"), finding.message());
+      assertEquals(AbstractJCustosBootstrap.AUDIENCE_IS_CLIENT_ID_REMEDY, finding.suggestedFix());
+      assertFalse(warnings.stream().anyMatch(w -> w.code().equals("jwt/token-type-unset")),
+          "the WARNING replaces the INFO: " + warnings);
+    }
+  }
+
+  @Test
+  @DisplayName("SC101: an audience equal to the recorded OAuth2 client id is reported as well")
+  void audienceEqualToOAuth2ClientIdWarns() {
+    List<JCustosBootstrapWarning> warnings = new TestBootstrap()
+        .oauth2(o -> o.clientId("my-client"))
+        .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+            .algorithmProfile(AlgorithmProfile.STRICT_MODERN)
+            .issuer("https://idp.example/")
+            .audience("api.example", "my-client"))
+        .applyJwt();
+    assertTrue(warnings.stream().anyMatch(w -> w.code().equals("jwt/audience-is-client-id")),
+        warnings.toString());
+  }
+
+  @Test
+  @DisplayName("SC101: the client id as audience with .tokenType(\"at+jwt\"), or an API audience, is no such finding")
+  void clientIdAudienceWithTokenTypeOrApiAudienceIsNoFinding() {
+    List<JCustosBootstrapWarning> withTokenType = new TestBootstrap()
+        .oidc(o -> o.issuer("https://idp.example/").clientId("my-rp-client"))
+        .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+            .algorithmProfile(AlgorithmProfile.STRICT_MODERN)
+            .issuer("https://idp.example/")
+            .audience("my-rp-client")
+            .tokenType("at+jwt"))
+        .applyJwt();
+    assertFalse(withTokenType.stream().anyMatch(w -> w.code().equals("jwt/audience-is-client-id")),
+        withTokenType.toString());
+    List<JCustosBootstrapWarning> apiAudience = new TestBootstrap()
+        .oidc(o -> o.issuer("https://idp.example/").clientId("my-rp-client"))
+        .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+            .algorithmProfile(AlgorithmProfile.STRICT_MODERN)
+            .issuer("https://idp.example/")
+            .audience("api.example"))
+        .applyJwt();
+    assertFalse(apiAudience.stream().anyMatch(w -> w.code().equals("jwt/audience-is-client-id")),
+        apiAudience.toString());
+    assertTrue(hasInfo(apiAudience, "jwt/token-type-unset"), apiAudience.toString());
+  }
+
+  @Test
+  @DisplayName("SC101-D2: .tokenType(\"JWT\") keeps no ID token out and counts as unset")
+  void genericJwtTokenTypeCountsAsUnset() {
+    for (String generic : List.of("JWT", "jwt", "application/JWT", " application/jwt ")) {
+      List<JCustosBootstrapWarning> clientIdAudience = new TestBootstrap()
+          .mode(JCustosBootstrapMode.STRICT)
+          .oidc(o -> o.issuer("https://idp.example/").clientId("my-rp-client"))
+          .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+              .algorithmProfile(AlgorithmProfile.STRICT_MODERN)
+              .issuer("https://idp.example/")
+              .audience("my-rp-client")
+              .tokenType(generic))
+          .applyJwt();
+      JCustosBootstrapWarning finding = clientIdAudience.stream()
+          .filter(w -> w.code().equals("jwt/audience-is-client-id")).findFirst()
+          .orElseThrow(() -> new AssertionError(generic + ": " + clientIdAudience));
+      assertEquals(Severity.ERROR, finding.severity(), generic);
+      assertTrue(finding.message().contains("which ID tokens carry as well"), finding.message());
+
+      List<JCustosBootstrapWarning> apiAudience = new TestBootstrap()
+          .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+              .algorithmProfile(AlgorithmProfile.STRICT_MODERN)
+              .issuer("https://idp.example/")
+              .audience("api.example")
+              .tokenType(generic))
+          .applyJwt();
+      assertTrue(hasInfo(apiAudience, "jwt/token-type-unset"), generic + ": " + apiAudience);
+    }
+  }
+
+  @Test
+  @DisplayName("SC101-D2: a specific token type other than JWT still suppresses both findings")
+  void specificTokenTypeSuppressesFindings() {
+    for (String specific : List.of("at+jwt", "application/at+jwt", "AT+JWT")) {
+      List<JCustosBootstrapWarning> warnings = new TestBootstrap()
+          .mode(JCustosBootstrapMode.STRICT)
+          .oidc(o -> o.issuer("https://idp.example/").clientId("my-rp-client"))
+          .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+              .algorithmProfile(AlgorithmProfile.STRICT_MODERN)
+              .issuer("https://idp.example/")
+              .audience("my-rp-client")
+              .tokenType(specific))
+          .applyJwt();
+      assertFalse(warnings.stream().anyMatch(w -> w.code().equals("jwt/audience-is-client-id")
+          || w.code().equals("jwt/token-type-unset")), specific + ": " + warnings);
+    }
   }
 
   @Test
@@ -319,13 +493,164 @@ class JwtBootstrapTest {
     assertEquals(1, CountingJwtValidatorFactory.CREATED.get());
   }
 
-  /** Applies a jwksUri configuration with {@code providers} visible to the ServiceLoader. */
-  private static List<JCustosBootstrapWarning> withFactories(String... providers)
-      throws IOException {
-    Path dir = Files.createTempDirectory("sc076-factories");
+  @Test
+  @DisplayName("SC100: a JwtValidatorFactory registration that cannot be loaded is an ERROR, not a ServiceConfigurationError")
+  void unloadableFactoryIsError() throws IOException {
+    List<JCustosBootstrapWarning> warnings = withFactories("does.not.Exist");
+
+    JCustosBootstrapWarning unloadable = warnings.stream()
+        .filter(w -> w.code().equals("jwt/factory-unloadable")).findFirst()
+        .orElseThrow(() -> new AssertionError(warnings.toString()));
+    assertEquals(Severity.ERROR, unloadable.severity());
+    assertTrue(unloadable.message().contains("does.not.Exist"), unloadable.message());
+    assertFalse(warnings.stream().anyMatch(w -> w.code().equals("jwt/factory-missing")),
+        warnings.toString());
+    assertTrue(JCustosServiceResolver.findJwtValidator().isEmpty(), "no validator installed");
+  }
+
+  @Test
+  @DisplayName("SC100: a factory whose constructor fails is jwt/factory-unloadable, not an Error out of the bootstrap")
+  void failingFactoryConstructorIsError() throws IOException {
+    List<JCustosBootstrapWarning> warnings =
+        withFactories(CountingJwtValidatorFactory.Failing.class.getName());
+
+    assertTrue(hasError(warnings, "jwt/factory-unloadable"), warnings.toString());
+    assertTrue(JCustosServiceResolver.findJwtValidator().isEmpty(), "no validator installed");
+  }
+
+  @Test
+  @DisplayName("SC100: a registered factory whose superclass is missing is jwt/factory-unloadable, not a NoClassDefFoundError")
+  void factoryWithMissingSuperclassIsError(@TempDir Path dir) throws IOException {
+    Path classes = compileBrokenFactories(dir);
+    List<JCustosBootstrapWarning> warnings = assertDoesNotThrow(
+        () -> withFactoriesIn(classes, "sc100.BaseLessFactory"),
+        "a LinkageError must not escape the bootstrap past the ER46 rollback");
+
+    JCustosBootstrapWarning unloadable = warnings.stream()
+        .filter(w -> w.code().equals("jwt/factory-unloadable")).findFirst()
+        .orElseThrow(() -> new AssertionError(warnings.toString()));
+    assertEquals(Severity.ERROR, unloadable.severity());
+    assertTrue(unloadable.message().contains("NoClassDefFoundError"), unloadable.message());
+    assertTrue(unloadable.message().contains("MissingBase"), unloadable.message());
+    assertFalse(warnings.stream().anyMatch(w -> w.code().equals("jwt/factory-missing")),
+        warnings.toString());
+    assertTrue(JCustosServiceResolver.findJwtValidator().isEmpty(), "no validator installed");
+  }
+
+  @Test
+  @DisplayName("SC100: a factory that cannot build the validator for a missing class is jwt/factory-unloadable")
+  void factoryWithMissingDependencyInCreateIsError(@TempDir Path dir) throws IOException {
+    Path classes = compileBrokenFactories(dir);
+    List<JCustosBootstrapWarning> warnings = assertDoesNotThrow(
+        () -> withFactoriesIn(classes, "sc100.HelperLessFactory"),
+        "a LinkageError out of create(...) must not escape the bootstrap");
+
+    JCustosBootstrapWarning unloadable = warnings.stream()
+        .filter(w -> w.code().equals("jwt/factory-unloadable")).findFirst()
+        .orElseThrow(() -> new AssertionError(warnings.toString()));
+    assertEquals(Severity.ERROR, unloadable.severity());
+    assertTrue(unloadable.message().contains("sc100.HelperLessFactory"), unloadable.message());
+    assertTrue(unloadable.message().contains("MissingHelper"), unloadable.message());
+    assertTrue(JCustosServiceResolver.findJwtValidator().isEmpty(), "no validator installed");
+  }
+
+  /**
+   * SC100: compiles two real factories with the system compiler and deletes a class each of
+   * them needs - the superclass of {@code sc100.BaseLessFactory} and the helper that
+   * {@code sc100.HelperLessFactory.create(...)} calls - as a stale entry in a shaded jar or
+   * jCustos-jwt without its JOSE library leaves them.
+   */
+  private static Path compileBrokenFactories(Path dir) throws IOException {
+    Path sources = Files.createDirectories(dir.resolve("src/sc100"));
+    Path classes = Files.createDirectories(dir.resolve("classes"));
+    String api = "import eu.jsentinel.jcustos.jwt.api.JwtValidator;\n"
+        + "import eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory;\n"
+        + "import eu.jsentinel.jcustos.jwt.api.JwtValidatorSpec;\n";
+    Files.writeString(sources.resolve("MissingBase.java"),
+        "package sc100;\npublic abstract class MissingBase {}\n", StandardCharsets.UTF_8);
+    Files.writeString(sources.resolve("BaseLessFactory.java"),
+        "package sc100;\n" + api
+            + "public class BaseLessFactory extends MissingBase implements JwtValidatorFactory {\n"
+            + "  public JwtValidator create(JwtValidatorSpec spec) {\n"
+            + "    throw new UnsupportedOperationException();\n  }\n}\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(sources.resolve("MissingHelper.java"),
+        "package sc100;\n" + api
+            + "final class MissingHelper {\n"
+            + "  static JwtValidator build() { throw new UnsupportedOperationException(); }\n}\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(sources.resolve("HelperLessFactory.java"),
+        "package sc100;\n" + api
+            + "public class HelperLessFactory implements JwtValidatorFactory {\n"
+            + "  public JwtValidator create(JwtValidatorSpec spec) {\n"
+            + "    return MissingHelper.build();\n  }\n}\n",
+        StandardCharsets.UTF_8);
+
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+    String classPath = System.getProperty("java.class.path") + java.io.File.pathSeparator
+        + Path.of(URI.create(eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory.class
+            .getProtectionDomain().getCodeSource().getLocation().toString()));
+    try (StandardJavaFileManager files =
+             compiler.getStandardFileManager(diagnostics, Locale.ROOT, StandardCharsets.UTF_8);
+         java.util.stream.Stream<Path> listed = Files.list(sources)) {
+      boolean compiled = compiler.getTask(null, files, diagnostics,
+          List.of("-classpath", classPath, "-d", classes.toString(), "-proc:none"), null,
+          files.getJavaFileObjectsFromPaths(listed.toList())).call();
+      assertTrue(compiled, diagnostics.getDiagnostics().toString());
+    }
+    Files.delete(classes.resolve("sc100/MissingBase.class"));
+    Files.delete(classes.resolve("sc100/MissingHelper.class"));
+    return classes;
+  }
+
+  @Test
+  @DisplayName("SC100: the factory that built the validator is listed in the services")
+  void usedFactoryIsListed() throws IOException {
+    Path dir = serviceDirectory(CountingJwtValidatorFactory.class.getName());
+    Thread thread = Thread.currentThread();
+    ClassLoader previous = thread.getContextClassLoader();
+    try (URLClassLoader loader = new URLClassLoader(new URL[]{dir.toUri().toURL()},
+        JwtBootstrapTest.class.getClassLoader())) {
+      thread.setContextClassLoader(loader);
+      List<RegisteredJCustosService> services = new TestBootstrap()
+          .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+              .algorithmProfile(AlgorithmProfile.STRICT_MODERN).issuer("https://idp.example/"))
+          .applyJwtServices();
+      assertTrue(services.stream().anyMatch(s ->
+              s.impl() == CountingJwtValidatorFactory.class),
+          services.toString());
+    } finally {
+      thread.setContextClassLoader(previous);
+    }
+  }
+
+  /** Writes a {@code META-INF/services} file for {@code providers} into a fresh directory. */
+  private static Path serviceDirectory(String... providers) throws IOException {
+    return serviceDirectoryIn(Files.createTempDirectory("sc076-factories"), providers);
+  }
+
+  /** Writes a {@code META-INF/services} file for {@code providers} into {@code dir}. */
+  private static Path serviceDirectoryIn(Path dir, String... providers) throws IOException {
     Path file = dir.resolve("META-INF/services/eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory");
     Files.createDirectories(file.getParent());
     Files.writeString(file, String.join("\n", providers) + "\n", StandardCharsets.UTF_8);
+    return dir;
+  }
+
+  /** Applies a jwksUri configuration with {@code providers} visible to the ServiceLoader. */
+  private static List<JCustosBootstrapWarning> withFactories(String... providers)
+      throws IOException {
+    return withFactoriesIn(Files.createTempDirectory("sc076-factories"), providers);
+  }
+
+  /**
+   * Applies a jwksUri configuration with {@code providers} registered in {@code dir}, which is
+   * put on the thread context class loader together with any classes it holds.
+   */
+  private static List<JCustosBootstrapWarning> withFactoriesIn(Path classes, String... providers)
+      throws IOException {
+    Path dir = serviceDirectoryIn(classes, providers);
     Thread thread = Thread.currentThread();
     ClassLoader previous = thread.getContextClassLoader();
     try (URLClassLoader loader = new URLClassLoader(new URL[]{dir.toUri().toURL()},

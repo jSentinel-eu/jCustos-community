@@ -97,6 +97,9 @@ class FindingCodeGateTableTest {
     row(FindingCode.CLAIMS_AUDIENCE_EMPTY, "claims/audience-empty", "IIII");
     row(FindingCode.JWT_FACTORY_MISSING, "jwt/factory-missing", "EEEE");
     row(FindingCode.JWT_FACTORY_AMBIGUOUS, "jwt/factory-ambiguous", "EEEE");
+    row(FindingCode.JWT_FACTORY_UNLOADABLE, "jwt/factory-unloadable", "EEEE");
+    row(FindingCode.JWT_TOKEN_TYPE_UNSET, "jwt/token-type-unset", "IIII");
+    row(FindingCode.JWT_AUDIENCE_IS_CLIENT_ID, "jwt/audience-is-client-id", "WWWE");
     row(FindingCode.OAUTH2_RECORDED_NOT_WIRED, "dx/oauth2-recorded-not-wired", "WWWE");
     row(FindingCode.OAUTH2_MISSING_CLIENT_ID, "oauth2/missing-client-id", "EEEE");
     row(FindingCode.OAUTH2_MISSING_TOKEN_ENDPOINT, "oauth2/missing-token-endpoint", "EEEE");

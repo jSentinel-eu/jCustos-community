@@ -261,7 +261,11 @@ stock `RestTokenCredentialFilter` does that per request — construct it
 as `new RestTokenCredentialFilter(store, validator)`, or with a
 `.jwt(...)` bootstrap the single-argument constructor finds the
 installed validator; without a validator it binds a `BearerToken` of
-unknown audience as before.
+unknown audience as before. Configure that validator for the API's own
+audience and with `.tokenType("at+jwt")`; with the OIDC client id as
+audience an ID token is accepted and forwarded as an access token
+(`jwt/audience-is-client-id`, SC101 - see the JWT section of
+`5-minute-setup-rest.md`).
 
 ## 7. Exchange — the regular case for another audience
 

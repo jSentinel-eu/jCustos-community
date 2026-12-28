@@ -390,6 +390,39 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   public static final String FINDINGS_LOG_PREFIX = "jCustos bootstrap";
 
   /**
+   * SC101 (CWE-287): the suggested fix of {@code claims/audience-empty}. It names the resource
+   * identifier of the API, not the OIDC client id - the client id is the {@code aud} of the ID
+   * tokens issued to the application, so recommending it admitted those tokens as bearer
+   * tokens (RFC 8725 §3.12). Until 00.87.00 the text was {@code Add .audience("<your-client-id>").}
+   *
+   * @since 00.87.00
+   */
+  public static final String AUDIENCE_EMPTY_REMEDY =
+      "Add .audience(\"<this API's resource identifier>\") - the audience your IdP puts into "
+          + "access tokens for this API, not the OIDC client id that ID tokens are issued to "
+          + "(RFC 8725 §3.12).";
+
+  /**
+   * SC101: the suggested fix of {@code jwt/token-type-unset}.
+   *
+   * @since 00.87.00
+   */
+  public static final String TOKEN_TYPE_UNSET_REMEDY =
+      "If your IdP issues RFC 9068 access tokens, add .tokenType(\"at+jwt\"). Otherwise make "
+          + "sure .audience(...) names this API and never the OIDC client id.";
+
+  /**
+   * SC101: the suggested fix of {@code jwt/audience-is-client-id}.
+   *
+   * @since 00.87.00
+   */
+  public static final String AUDIENCE_IS_CLIENT_ID_REMEDY =
+      "Set .audience(...) to the resource identifier of this API, or add "
+          + ".tokenType(\"at+jwt\") where the IdP issues RFC 9068 access tokens. An IdP that "
+          + "issues access tokens with aud = client id and typ JWT (Microsoft Entra ID v2) "
+          + "needs an application id URI of its own for the API, used as the audience.";
+
+  /**
    * SL215 (CWE-778, CWE-1188): writes each finding on the level of its severity -
    * {@link Severity#ERROR} as {@code error}, {@link Severity#WARNING} as {@code warn},
    * {@link Severity#INFO} as {@code debug} - with mode, code, message and suggested fix:
@@ -751,6 +784,21 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * ERROR {@code jwt/expectations-ignored-with-validator}, and the validator is not
    * installed. {@link RecordingJwtBootstrap} already refuses that mix at configuration time;
    * this covers states written past it.
+   *
+   * <p>SC100 (00.87.00): exactly one {@code JwtValidatorFactory} must be visible; more than one
+   * is {@code jwt/factory-ambiguous}, a registration that cannot be loaded
+   * {@code jwt/factory-unloadable}, both ERRORs, and no validator is installed. "Cannot be
+   * loaded" covers a {@link java.util.ServiceConfigurationError} (class missing, constructor
+   * throws) and a {@link LinkageError} such as {@link NoClassDefFoundError} while the providers
+   * are enumerated, instantiated or asked for the validator (a superclass or a library class
+   * missing). The factory used is listed in the services beside the validator.
+   *
+   * <p>SC101 (00.87.00): without {@code .tokenType(...)} the INFO {@code jwt/token-type-unset}
+   * is reported, or - when an accepted audience equals the client id of the recorded
+   * {@code .oidc(...)} or {@code .oauth2(...)} block - {@code jwt/audience-is-client-id}
+   * (WARNING, ERROR in STRICT; decision SC101-D1). A {@code .tokenType("JWT")} counts as no
+   * token type, since ID tokens carry {@code typ} {@code JWT} as well (decision SC101-D2). The suggested fix of
+   * {@code claims/audience-empty} is {@link #AUDIENCE_EMPTY_REMEDY}.
    */
   protected final void applyJwtConfiguration(
       List<RegisteredJCustosService> services,
@@ -859,10 +907,36 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       // JS-SEC-005 (CWE-345): an empty acceptedAudiences accepts any aud. Surface
       // it (Konzept §567 / ClaimExpectations JavaDoc promised this INFO). Not an
       // ERROR — RFC 7519 makes aud validation conditional; STRICT stays on .oidc().
+      // SC101 (CWE-287): the remedy names the API's resource identifier; until 00.87.00 it
+      // recommended the OIDC client id, which is exactly the aud of the ID tokens.
       report(warnings, FindingCode.CLAIMS_AUDIENCE_EMPTY,
           ".jwt(...) has no .audience(...); inbound tokens will not be audience-checked "
               + "(any aud is accepted). Unsafe behind a multi-RP shared IdP.",
-          "Add .audience(\"<your-client-id>\").");
+          AUDIENCE_EMPTY_REMEDY);
+    }
+
+    // SC101 (CWE-287, CWE-345): without a typ check the audience is the only feature that
+    // keeps the ID tokens of the same issuer out. An audience equal to a recorded client id
+    // admits them exactly (decision SC101-D1); otherwise a hint names the control. The generic
+    // type JWT (or application/jwt) is no such check: ID tokens carry it as well (SC101-D2).
+    if (!tokenTypeSeparatesIdTokens(jwt.tokenType())) {
+      String typState = jwt.tokenType() == null || jwt.tokenType().isBlank()
+          ? "has no .tokenType(...)"
+          : "expects only the typ '" + jwt.tokenType() + "', which ID tokens carry as well";
+      java.util.Optional<String> clientIdAudience = audienceEqualToRecordedClientId(jwt);
+      if (clientIdAudience.isPresent()) {
+        report(warnings, FindingCode.JWT_AUDIENCE_IS_CLIENT_ID,
+            ".jwt(...) accepts the audience '" + clientIdAudience.get() + "', the client id of "
+                + "the recorded .oidc(...)/.oauth2(...) block, and " + typState + "; the "
+                + "ID tokens the IdP issues to that client pass as bearer tokens for this API "
+                + "(RFC 8725 §3.12).",
+            AUDIENCE_IS_CLIENT_ID_REMEDY);
+      } else {
+        report(warnings, FindingCode.JWT_TOKEN_TYPE_UNSET,
+            ".jwt(...) " + typState + "; the typ header does not tell ID tokens from access "
+                + "tokens of the same issuer.",
+            TOKEN_TYPE_UNSET_REMEDY);
+      }
     }
 
     eu.jsentinel.jcustos.jwt.api.ClaimExpectations expectations =
@@ -878,11 +952,24 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // SC076 (CWE-427): the factory builds the trust anchor for inbound tokens, so it is never
     // chosen by class-path order - every visible factory is collected (one per class name) and
     // more than one is an ERROR, with no validator installed.
+    // SC100 (CWE-430): a registration that cannot be loaded is an ERROR as well, not an Error
+    // out of install() - the ER46 rollback, which restores on RuntimeException, would let it
+    // pass after the earlier steps had published. Two kinds of Error arise: a
+    // ServiceConfigurationError (class missing, constructor throws) and a LinkageError such as
+    // NoClassDefFoundError, which the ServiceLoader does not wrap - a class that exists while
+    // its superclass, an interface or a class it uses does not (a stale entry in a shaded jar,
+    // jCustos-jwt without its JOSE library).
     java.util.Map<String,
         java.util.ServiceLoader.Provider<eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory>>
         factories = new java.util.LinkedHashMap<>();
-    java.util.ServiceLoader.load(eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory.class).stream()
-        .forEach(provider -> factories.putIfAbsent(provider.type().getName(), provider));
+    try {
+      java.util.ServiceLoader.load(eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory.class)
+          .stream()
+          .forEach(provider -> factories.putIfAbsent(provider.type().getName(), provider));
+    } catch (java.util.ServiceConfigurationError | LinkageError unloadable) {
+      reportFactoryUnloadable(warnings, unloadable);
+      return;
+    }
     if (factories.isEmpty()) {
       report(warnings, FindingCode.JWT_FACTORY_MISSING,
           "No JwtValidatorFactory on the classpath (the jCustos-jwt module).",
@@ -897,13 +984,104 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
               + "behavior, or pass a pre-built .validator(...).");
       return;
     }
-    eu.jsentinel.jcustos.jwt.api.JwtValidator validator = factories.values().iterator().next()
-        .get().create(
-        new eu.jsentinel.jcustos.jwt.api.JwtValidatorSpec(jwt.jwksUri(), allowList, expectations));
+    java.util.ServiceLoader.Provider<eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory> provider =
+        factories.values().iterator().next();
+    eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory factory;
+    try {
+      factory = provider.get();
+    } catch (java.util.ServiceConfigurationError | LinkageError unloadable) {
+      reportFactoryUnloadable(warnings, unloadable);
+      return;
+    }
+    eu.jsentinel.jcustos.jwt.api.JwtValidator validator;
+    try {
+      validator = factory.create(new eu.jsentinel.jcustos.jwt.api.JwtValidatorSpec(
+          jwt.jwksUri(), allowList, expectations));
+    } catch (LinkageError unbuildable) {
+      // SC100: the factory loaded, but a class it needs to build the validator did not - the
+      // case of jCustos-jwt on the class path without its JOSE library.
+      report(warnings, FindingCode.JWT_FACTORY_UNLOADABLE,
+          "The JwtValidatorFactory " + provider.type().getName() + " cannot build a validator, "
+              + "a class it needs cannot be loaded (" + describe(unbuildable)
+              + "); no validator is installed.",
+          FACTORY_UNLOADABLE_REMEDY);
+      return;
+    }
     JCustosServiceResolver.setJwtValidator(validator);
     services.add(new RegisteredJCustosService(
         eu.jsentinel.jcustos.jwt.api.JwtValidator.class,
         validator.getClass(), ServiceSource.JWKS.value(), false));
+    // SC100: the factory that built the trust anchor is listed as well, so the diagnostics
+    // name it and not only the validator class.
+    services.add(new RegisteredJCustosService(
+        eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory.class,
+        provider.type(), ServiceSource.SPI_REGISTERED.value(), false));
+  }
+
+  /** SC100: the suggested fix of {@code jwt/factory-unloadable}. */
+  private static final String FACTORY_UNLOADABLE_REMEDY =
+      "Remove the broken META-INF/services entry and keep exactly one JwtValidatorFactory "
+          + "provider on the class path (normally jCustos-jwt, with its dependencies), or pass "
+          + "a pre-built .validator(...).";
+
+  /**
+   * SC100: a {@code JwtValidatorFactory} registration that cannot be loaded - a
+   * {@link java.util.ServiceConfigurationError} or a {@link LinkageError} such as
+   * {@link NoClassDefFoundError}.
+   */
+  private void reportFactoryUnloadable(List<JCustosBootstrapWarning> warnings,
+                                       Error unloadable) {
+    report(warnings, FindingCode.JWT_FACTORY_UNLOADABLE,
+        "A JwtValidatorFactory registration in META-INF/services cannot be loaded ("
+            + describe(unloadable) + "); no validator is installed.",
+        FACTORY_UNLOADABLE_REMEDY);
+  }
+
+  /** SC100: the class and the message of a loading error, for a finding. */
+  private static String describe(Error error) {
+    return error.getClass().getSimpleName() + ": " + error.getMessage();
+  }
+
+  /**
+   * SC101 (decision SC101-D2): whether the expected {@code typ} keeps ID tokens out. Unset,
+   * blank and the generic type {@code JWT} - compared as the validator compares it, ignoring
+   * case and an {@code application/} prefix - do not: ID tokens carry {@code typ} {@code JWT}
+   * or none.
+   */
+  private static boolean tokenTypeSeparatesIdTokens(String tokenType) {
+    if (tokenType == null || tokenType.isBlank()) {
+      return false;
+    }
+    String normalized = tokenType.trim().toLowerCase(java.util.Locale.ROOT);
+    if (normalized.startsWith(MEDIA_TYPE_APPLICATION_PREFIX)) {
+      normalized = normalized.substring(MEDIA_TYPE_APPLICATION_PREFIX.length());
+    }
+    return !GENERIC_JWT_TYPE.equals(normalized);
+  }
+
+  /** SC101: the prefix a {@code typ} value may carry or omit (RFC 7515 §4.1.9). */
+  private static final String MEDIA_TYPE_APPLICATION_PREFIX = "application/";
+
+  /** SC101: the generic {@code typ} of RFC 7519 §5.1, normalised to lower case. */
+  private static final String GENERIC_JWT_TYPE = "jwt";
+
+  /**
+   * SC101: the accepted audience that equals the client id of the recorded {@code .oidc(...)}
+   * or {@code .oauth2(...)} block, if any.
+   */
+  private java.util.Optional<String> audienceEqualToRecordedClientId(
+      eu.jsentinel.jcustos.dx.internal.JwtState jwt) {
+    if (jwt.audiences() == null || jwt.audiences().isEmpty()) {
+      return java.util.Optional.empty();
+    }
+    List<String> clientIds = new ArrayList<>();
+    if (state.oidcConfigured() && state.oidcState().clientId() != null) {
+      clientIds.add(state.oidcState().clientId());
+    }
+    if (state.oauth2Configured() && state.oauth2State().clientId() != null) {
+      clientIds.add(state.oauth2State().clientId());
+    }
+    return jwt.audiences().stream().filter(clientIds::contains).findFirst();
   }
 
   /**

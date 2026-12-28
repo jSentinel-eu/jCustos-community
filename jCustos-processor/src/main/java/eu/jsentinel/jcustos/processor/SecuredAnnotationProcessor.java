@@ -261,6 +261,29 @@ import java.util.stream.Stream;
  * not use {@code @Delegate} on a {@code @Secured} class - write the delegating methods out, or
  * protect an interface through {@code SecuredProxy.wrap(...)}.
  *
+ * <p><strong>SC102 (CWE-862, CWE-697).</strong> The base processor declares an inherited
+ * method with the types of its declaration, not with those it has as a member of the
+ * {@code @Secured} class: {@code handle(T)} of {@code Handler<T>} stays {@code handle(T)} in the
+ * wrapper of {@code Svc extends Handler<Payload>}. When {@code T} also names a visible type, the
+ * generated method compiled as an overload, and the inherited method ran without a guard while
+ * the build, the coverage check of SC021 and the wrapper index reported it as protected. Since
+ * 00.87.00 every generated method carries {@code @Override}, so a method that does not override
+ * can no longer compile silently, and the signature of each inherited method is compared
+ * before the wrapper is written:
+ * <ul>
+ *   <li>when its types as a member of the {@code @Secured} class differ from those of its
+ *       declaration and no more-derived method of the type closure overrides it, the class fails
+ *       with {@code processing/method-not-overridden} naming both signatures, and no wrapper and
+ *       no index row are written - override the method in the {@code @Secured} class with the
+ *       substituted signature, or guard the call through {@code SecuredProxy} or
+ *       {@code JCustosEnforcer};</li>
+ *   <li>when a more-derived method overrides it (a bridge case such as
+ *       {@code implements Repo<String>} with {@code save(String)}), the surplus unsubstituted
+ *       method and its guard field are left out of the wrapper; the override is wrapped and
+ *       guards every call path, including the one through the generic supertype.</li>
+ * </ul>
+ * A substitution in the base processor itself is an upstream matter of proxybuilder.
+ *
  * <p><strong>SL118 (CWE-862).</strong> The protection lives in the generated wrapper
  * only: the {@code @Secured} class itself runs its restricted methods for every caller, and
  * {@code @Secured} is source-retained, so nothing at run time tells the two apart. Since
@@ -322,6 +345,9 @@ public final class SecuredAnnotationProcessor
   private static final String DIAG_METHOD_ADDED_AFTER_WRAPPER =
       "processing/method-added-after-wrapper";
   private static final String DIAG_METHOD_NOT_WRAPPED = "processing/method-not-wrapped";
+  // SC102 (CWE-862, CWE-697): an inherited method of a generic supertype whose signature the
+  // base processor prints unsubstituted, so the generated method would be an overload.
+  static final String DIAG_METHOD_NOT_OVERRIDDEN = "processing/method-not-overridden";
   // SL118 (CWE-862): a @Secured class that any caller can instantiate directly, bypassing the
   // generated wrapper, and the processor option that turns this warning into an error.
   static final String DIAG_SOURCE_CLASS_INSTANTIABLE = "processing/source-class-instantiable";
@@ -397,6 +423,24 @@ public final class SecuredAnnotationProcessor
   private List<String> currentWrappedSignatures = new ArrayList<>();
 
   /**
+   * SC102: the methods of the wrapper currently being generated that would not override the
+   * inherited method they stand for, each with the reason; a non-empty list keeps the wrapper
+   * from being written.
+   */
+  private List<String> currentNotOverridden = new ArrayList<>();
+
+  /**
+   * SC102: the methods the base processor generated for an inherited generic method that a
+   * more derived method of the type closure already overrides - a superfluous overload,
+   * removed with its guard field before the wrapper is written.
+   */
+  private List<SuperfluousMethod> currentSuperfluous = new ArrayList<>();
+
+  /** SC102: a generated method to drop, by name and printed parameter types, and its guard. */
+  private record SuperfluousMethod(String name, List<String> parameterTypes, String guardField) {
+  }
+
+  /**
    * SC021: every wrapper written in this compilation, by source FQN. Only strings are kept:
    * the JSR 269 specification does not promise that an element stays valid beyond its round,
    * so the source class is resolved again by name in each later round.
@@ -468,6 +512,8 @@ public final class SecuredAnnotationProcessor
     currentSourceFqn = typeElement.getQualifiedName().toString();
     currentGuardedMethods = new ArrayList<>();
     currentWrappedSignatures = new ArrayList<>();
+    currentNotOverridden = new ArrayList<>();
+    currentSuperfluous = new ArrayList<>();
     guardMethodCount = 0;
     // R031: a class carrying more than one security annotation is a configuration
     // error — the dropped constraint would otherwise be silently unenforced.
@@ -531,6 +577,18 @@ public final class SecuredAnnotationProcessor
     }
     // SC021: the signature, not the name, decides whether an overload is covered.
     currentWrappedSignatures.add(signatureKey(typeElementTargetClass, methodElement));
+    // SC102: the generated method must override the one it stands for. Where a more derived
+    // method already overrides the inherited one, the generated copy is a superfluous overload
+    // and is dropped; otherwise the wrapper is refused.
+    Optional<String> notOverridden = notOverriddenBecause(methodElement, typeElementTargetClass);
+    if (notOverridden.isPresent()) {
+      if (overriddenWithinClosure(methodElement, typeElementTargetClass)) {
+        currentSuperfluous.add(new SuperfluousMethod(methodName,
+            printedParameterTypes(methodElement), GUARD_FIELD_PREFIX + (guardMethodCount - 1)));
+      } else {
+        currentNotOverridden.add(notOverridden.get());
+      }
+    }
 
     String paramList = methodElement.getParameters().stream()
         .map(p -> p.getSimpleName().toString())
@@ -544,6 +602,117 @@ public final class SecuredAnnotationProcessor
     }
 
     return body.build();
+  }
+
+  /**
+   * SC102 (CWE-862, CWE-697): every generated method carries {@code @Override}. The proxybuilder
+   * base processor copies the signature of an inherited method as it is declared in the
+   * supertype, not as a member of the {@code @Secured} class, and sets no {@code @Override}; a
+   * class type variable whose name resolves to a visible type ({@code Handler<Message>} with a
+   * class {@code Message} in the same package) then compiled as an overload, and the inherited
+   * method ran without the guard. With {@code @Override} javac refuses every generated method
+   * that overrides nothing, whatever the cause.
+   */
+  @Override
+  protected MethodSpec.Builder defineDelegatorMethodSpec(ExecutableElement methodElement,
+                                                        String methodName2Delegate,
+                                                        CodeBlock codeBlock) {
+    return super.defineDelegatorMethodSpec(methodElement, methodName2Delegate, codeBlock)
+        .addAnnotation(Override.class);
+  }
+
+  /**
+   * SC102 (CWE-862, CWE-697): why the method generated for {@code method} would not override
+   * it. The base processor prints parameter, return and exception types from the declaration in
+   * the supertype; as a member of {@code securedType} a class type variable of a generic
+   * supertype is substituted. When the two forms differ, the generated method is an overload
+   * (or does not compile) and the inherited method would run without the guard.
+   *
+   * @return the reason, or empty when the printed signature is the member signature
+   */
+  private Optional<String> notOverriddenBecause(ExecutableElement method, TypeElement securedType) {
+    ExecutableType member;
+    try {
+      member = (ExecutableType) typeUtils.asMemberOf((DeclaredType) securedType.asType(), method);
+    } catch (IllegalArgumentException | ClassCastException notAMember) {
+      return Optional.empty();
+    }
+    List<String> printedParameters = printedParameterTypes(method);
+    List<String> memberParameters = member.getParameterTypes().stream()
+        .map(type -> TypeName.get(type).toString()).toList();
+    boolean same = printedParameters.equals(memberParameters)
+        && TypeName.get(method.getReturnType()).toString()
+        .equals(TypeName.get(member.getReturnType()).toString())
+        && method.getThrownTypes().stream().map(type -> TypeName.get(type).toString()).toList()
+        .equals(member.getThrownTypes().stream().map(type -> TypeName.get(type).toString())
+            .toList());
+    if (same) {
+      return Optional.empty();
+    }
+    TypeElement owner = (TypeElement) method.getEnclosingElement();
+    String name = method.getSimpleName().toString();
+    return Optional.of(owner.getQualifiedName() + "#" + name
+        + printedParameters.stream().collect(Collectors.joining(", ", "(", ")"))
+        + " is inherited from a generic supertype; as a member of "
+        + securedType.getQualifiedName() + " its signature is " + name
+        + memberParameters.stream().collect(Collectors.joining(", ", "(", ")"))
+        + ", but the generated wrapper would declare it with the unsubstituted types and could "
+        + "not override it, so the restriction would not apply");
+  }
+
+  /** SC102: the parameter types of {@code method} as the base processor prints them. */
+  private static List<String> printedParameterTypes(ExecutableElement method) {
+    return method.getParameters().stream()
+        .map(parameter -> TypeName.get(parameter.asType()).toString()).toList();
+  }
+
+  /**
+   * SC102: whether another method of the type closure of {@code securedType} overrides
+   * {@code method}; the wrapper then overrides that one, and the inherited declaration needs no
+   * method of its own.
+   */
+  private boolean overriddenWithinClosure(ExecutableElement method, TypeElement securedType) {
+    for (TypeElement type : typeClosure(securedType)) {
+      for (ExecutableElement candidate : ElementFilter.methodsIn(type.getEnclosedElements())) {
+        if (!candidate.equals(method) && elementUtils.overrides(candidate, method, securedType)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * SC102: removes the superfluous overloads recorded for the wrapper about to be written,
+   * together with their guard fields.
+   */
+  private void dropSuperfluousMethods(TypeSpec.Builder typeSpecBuilder) {
+    for (SuperfluousMethod superfluous : currentSuperfluous) {
+      typeSpecBuilder.methodSpecs.removeIf(spec -> spec.name.equals(superfluous.name())
+          && spec.parameters.stream().map(parameter -> parameter.type.toString()).toList()
+          .equals(superfluous.parameterTypes()));
+      typeSpecBuilder.fieldSpecs.removeIf(spec -> spec.name.equals(superfluous.guardField()));
+    }
+  }
+
+  /**
+   * SC102: reports each method of the wrapper about to be written that would not override the
+   * inherited method it stands for, as a compile error at the {@code @Secured} class; the
+   * wrapper is not written and the class gets no row in the wrapper index.
+   */
+  private Optional<TypeSpec> methodsNotOverridden(String wrapperFqn, TypeElement source) {
+    String sourceFqn = source.getQualifiedName().toString();
+    for (String reason : currentNotOverridden) {
+      messager.printMessage(Diagnostic.Kind.ERROR,
+          DIAG_METHOD_NOT_OVERRIDDEN + ": " + reason + ". The wrapper " + wrapperFqn
+              + " is not generated. Override the method in " + source.getSimpleName()
+              + " with the substituted signature (the wrapper then overrides that override), "
+              + "or guard the call explicitly through SecuredProxy or JCustosEnforcer.",
+          source);
+    }
+    indexBySource.remove(sourceFqn);
+    unwrittenSources.add(sourceFqn);
+    return Optional.empty();
   }
 
   /**
@@ -566,6 +735,7 @@ public final class SecuredAnnotationProcessor
   @Override
   protected Optional<TypeSpec> writeDefinedClass(String pkgName, TypeSpec.Builder typeSpecBuilder) {
     normalizeGeneratedMarker(typeSpecBuilder);
+    dropSuperfluousMethods(typeSpecBuilder);
     TypeSpec typeSpec = typeSpecBuilder.build();
     JavaFile.Builder javaFileBuilder = JavaFile.builder(pkgName, typeSpec)
         .skipJavaLangImports(true);
@@ -576,6 +746,9 @@ public final class SecuredAnnotationProcessor
         : javaFile.packageName + "." + typeSpec.name;
     TypeElement source = actualProcessedTypeElement;
 
+    if (source != null && !currentNotOverridden.isEmpty()) {
+      return methodsNotOverridden(wrapperFqn, source);
+    }
     Optional<String> conflict = nameConflict(wrapperFqn, source);
     if (conflict.isPresent()) {
       return wrapperNotWritten(wrapperFqn, source, conflict.get());

@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.authorization;
 
+import eu.jsentinel.jcustos.session.vaadin.CoreListeners;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.dependencies.core.net.MediaType;
@@ -127,6 +128,8 @@ public final class RetiredSessionIdGuard
 
   @Override
   public void serviceInit(ServiceInitEvent event) {
+    // SC103 (CWE-636): the bootstrap, the diagnostics and the starter's guard read the mark
+    CoreListeners.markRegistered(event.getSource(), RetiredSessionIdGuard.class);
     event.getSource().addUIInitListener(this);
     event.addRequestHandler(this);
     event.addVaadinRequestInterceptor(this);

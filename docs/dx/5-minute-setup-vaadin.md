@@ -212,6 +212,24 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
   that handler; since 00.87.00 `serviceInit(...)` also replaces Vaadin's `InternalServerError`
   - which writes the root cause into the page, in production mode as well - with
   `JCustosInternalErrorView`, which shows the same reference text (SL213).
+- **Packaging: keep the service files of `jCustos-vaadin`.** Route authorisation
+  (`AuthorizationListener`), deny-by-default, the session lifetime and revocation checks
+  (`SessionLifetimeListener`), the refusal of a retired session id (`RetiredSessionIdGuard`) and
+  the login listener wiring (`ApplicationServiceInitListener`) are installed only through
+  `jCustos-vaadin.jar!/META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener`. The
+  application registers its own listener under the same file name, so a merged jar must merge
+  the files: `maven-shade-plugin` with the `ServicesResourceTransformer`, `maven-assembly-plugin`
+  with the `containerDescriptorHandler` `metaInf-services`, Gradle Shadow with
+  `mergeServiceFiles()`. A WAR or an unchanged `lib/` directory keeps them. An `Instantiator` of
+  your own must return the service-loader listeners from `getServiceInitListeners()`. Until
+  00.87.00 an application that lost them started - in STRICT as well - with every view open.
+  Since 00.87.00 the bootstrap inside `serviceInit` reports `vaadin/core-listener-missing` (an
+  ERROR in PRODUCTION and STRICT), the diagnostics report the same code, and
+  `VaadinJCustosStarter.serviceInit(...)` refuses every navigation while a core listener is
+  missing (SC103). Check the merged jar:
+  `unzip -p app.jar META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener` lists
+  `eu.jsentinel.jcustos.authorization.impl.AuthorizationListener` and its siblings beside the
+  application's own listener.
 
 ### One call at service init (00.84.00)
 
@@ -233,6 +251,7 @@ public final class AppServiceInitListener implements VaadinServiceInitListener {
 
 | Part | Installed when |
 |---|---|
+| Core-listener guard (`CoreListeners.guard`, since 00.87.00, SC103) - logs `vaadin/core-listener-missing` once at ERROR and sends every navigation to the error view while a core listener of `jCustos-vaadin` did not run on the service | always |
 | `JCustosVersionEnforcerListener` - drift refused on navigation, UIDL, push and download | always; it resolves the `JCustosVersionStore` (`.sessions(s -> s.securityVersion(...))`, `META-INF/services`) per request and passes every request while none is registered (since 00.85.00) |
 | `VaadinJCustosVersionChangeBridge` - drift acted on at once (R8) | a store is registered at the time of the call and it is an `ObservableJCustosVersionStore` |
 | `JCustosErrorHandler` on every new session | always, unless `Options.defaults().withoutErrorHandler()` |

@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.authorization.impl;
 
+import eu.jsentinel.jcustos.session.vaadin.CoreListeners;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.AccessGranted;
@@ -195,6 +196,8 @@ public class AuthorizationListener
 
   @Override
   public void serviceInit(ServiceInitEvent event) {
+    // SC103 (CWE-636): the bootstrap, the diagnostics and the starter's guard read the mark
+    CoreListeners.markRegistered(event.getSource(), AuthorizationListener.class);
     event.getSource().addUIInitListener(this);
   }
 

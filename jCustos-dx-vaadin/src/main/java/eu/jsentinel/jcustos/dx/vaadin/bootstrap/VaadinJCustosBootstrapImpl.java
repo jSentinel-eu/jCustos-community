@@ -43,14 +43,18 @@ import eu.jsentinel.jcustos.net.vaadin.SecurityHeaders;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
+import eu.jsentinel.jcustos.session.vaadin.CoreListeners;
 import eu.jsentinel.jcustos.session.vaadin.VersionEnforcement;
 import eu.jsentinel.jcustos.util.CapacityBound;
 import com.vaadin.flow.server.VaadinService;
+import com.vaadin.flow.server.VaadinServiceInitListener;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Package-private implementation of {@link VaadinJCustosBootstrap}.
@@ -328,6 +332,10 @@ final class VaadinJCustosBootstrapImpl
 
     // SB91 (CWE-636, CWE-613): the store alone does not enforce anything.
     noteVersionEnforcement(services, warnings);
+
+    // SC103 (CWE-636, CWE-1188): without the core listeners of jCustos-vaadin nothing above is
+    // enforced in the Vaadin layer.
+    checkCoreListeners(warnings);
 
     // V00.73 (Prompt 012 / Konzept §8.5): deterministic SecureRoute
     // cross-validation if discovery is opt-in.
@@ -725,6 +733,66 @@ final class VaadinJCustosBootstrapImpl
         VaadinDiagnosticContributor.VERSION_ENFORCEMENT_NEEDS_LISTENER,
         VaadinDiagnosticContributor.VERSION_ENFORCEMENT_NEEDS_LISTENER_MESSAGE,
         VaadinDiagnosticContributor.VERSION_ENFORCER_MISSING_FIX));
+  }
+
+  /**
+   * SC103 (CWE-636, CWE-1188): route authorisation, deny-by-default, the session lifetime and
+   * revocation checks and the SB65 refusal are enforced only by the core listeners that
+   * {@code jCustos-vaadin} registers through {@code META-INF/services}. A merged jar that lost
+   * that file, or an {@code Instantiator} that leaves the service-loader listeners out, started
+   * without them and without a finding. Inside {@code serviceInit} the listeners are read a
+   * second time from the service's {@code Instantiator} - the source {@code VaadinService.init()}
+   * used - so the check depends neither on the order of the listeners nor on a mark already set:
+   * <ul>
+   *   <li>{@code vaadin/core-listener-missing} - a required listener is absent: WARNING, ERROR
+   *       in STRICT and PRODUCTION; only {@code VaadinAuditCorrelation} absent: WARNING.</li>
+   *   <li>{@code vaadin/core-listener-duplicate} - a core listener is registered twice:
+   *       WARNING.</li>
+   *   <li>{@code vaadin/core-listener-check-unavailable} - INFO without a current service
+   *       ({@code ServletContextListener}, {@code main}); the starter's guard and the diagnostics
+   *       cover that case.</li>
+   * </ul>
+   * Only the classes of the listeners are read; their {@code serviceInit} is not called. The
+   * listeners are not the instances {@code VaadinService.init()} used, though: the default
+   * {@code Instantiator} loads them again through the {@code ServiceLoader}, so the constructor
+   * of every service-init listener of the application runs a second time here. Constructors of
+   * service-init listeners must therefore be free of side effects - their work belongs in
+   * {@code serviceInit}.
+   */
+  private void checkCoreListeners(List<JCustosBootstrapWarning> warnings) {
+    VaadinService service = VaadinService.getCurrent();
+    if (service == null || service.getInstantiator() == null) {
+      warnings.add(new JCustosBootstrapWarning(
+          Severity.INFO,
+          VaadinDiagnosticContributor.CORE_LISTENER_CHECK_UNAVAILABLE,
+          "No VaadinService is current at bootstrap, so the core listeners of jCustos-vaadin "
+              + "were not checked against the service-init listeners.",
+          "Call install() from a VaadinServiceInitListener, or let "
+              + "VaadinJCustosStarter.serviceInit(...) install its guard (Part.CORE_LISTENER_GUARD)."));
+      return;
+    }
+    List<VaadinServiceInitListener> listeners =
+        service.getInstantiator().getServiceInitListeners().toList();
+    Set<Class<?>> missing = CoreListeners.missingFrom(listeners.stream());
+    Set<Class<?>> missingRecommended = CoreListeners.missingRecommendedFrom(listeners.stream());
+    if (!missing.isEmpty() || !missingRecommended.isEmpty()) {
+      Set<Class<?>> all = new LinkedHashSet<>(missing);
+      all.addAll(missingRecommended);
+      (missing.isEmpty() ? GateClass.ADVISORY : GateClass.BROKEN).warningIn(state.mode(),
+          VaadinDiagnosticContributor.CORE_LISTENER_MISSING,
+          VaadinDiagnosticContributor.coreListenerMissingMessage(CoreListeners.names(all)),
+          VaadinDiagnosticContributor.CORE_LISTENER_MISSING_FIX).ifPresent(warnings::add);
+    }
+    Set<Class<?>> duplicates = CoreListeners.duplicatesFrom(listeners.stream());
+    if (!duplicates.isEmpty()) {
+      GateClass.ADVISORY.warningIn(state.mode(),
+          VaadinDiagnosticContributor.CORE_LISTENER_DUPLICATE,
+          "The core listeners " + CoreListeners.names(duplicates) + " are registered more than "
+              + "once on this VaadinService; each runs its checks and their audit once per "
+              + "registration.",
+          "Register each core listener once: keep it only in META-INF/services of jCustos-vaadin "
+              + "and do not add it in an own Instantiator or listener.").ifPresent(warnings::add);
+    }
   }
 
   private void checkSubjectIdResolver(List<JCustosBootstrapWarning> warnings) {

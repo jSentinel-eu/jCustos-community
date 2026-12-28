@@ -19,6 +19,7 @@ import eu.jsentinel.jcustos.oidc.api.SessionRegistry;
 import eu.jsentinel.jcustos.session.JCustosVersionEnforcer;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.ObservableJCustosVersionStore;
+import eu.jsentinel.jcustos.session.vaadin.CoreListeners;
 import eu.jsentinel.jcustos.session.vaadin.JCustosVersionEnforcerListener;
 import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionChangeBridge;
 import eu.jsentinel.jcustos.starter.errors.JCustosAccessDeniedView;
@@ -90,6 +91,15 @@ import static java.util.Objects.requireNonNull;
  *       {@code jCustos-identity-oidc-vaadin} is on the class path: its
  *       {@code VaadinSessionRegistryCleanup} as session-destroy listener (JS-SEC-078). The
  *       class is loaded by name, so the starter does not depend on the OIDC modules.</li>
+ *   <li>{@link Part#CORE_LISTENER_GUARD} - always: {@link CoreListeners#guard(ServiceInitEvent)}
+ *       (SC103, since 00.87.00). At the first UI of the service it checks that the core
+ *       listeners of {@code jCustos-vaadin} ({@code AuthorizationListener},
+ *       {@code SessionLifetimeListener}, {@code RetiredSessionIdGuard},
+ *       {@code ApplicationServiceInitListener}) ran their {@code serviceInit}; when one is
+ *       missing - a merged jar that lost their {@code META-INF/services} file, an own
+ *       {@code Instantiator} - it logs {@code vaadin/core-listener-missing} once at ERROR and
+ *       sends every navigation to the error view. Until 00.87.00 such an application started
+ *       with every view open.</li>
  * </ol>
  * Call it from the application's {@code VaadinServiceInitListener}, after
  * {@code VaadinSecurity.bootstrap()...install()} - the bootstrap registers the version store
@@ -148,7 +158,14 @@ public final class VaadinJCustosServiceInit {
      */
     ACCESS_DENIED_VIEW,
     /** {@code VaadinSessionRegistryCleanup} of the OIDC module. */
-    OIDC_SESSION_REGISTRY_CLEANUP
+    OIDC_SESSION_REGISTRY_CLEANUP,
+    /**
+     * {@link CoreListeners#guard(ServiceInitEvent)}: every navigation refused while a core
+     * listener of {@code jCustos-vaadin} is missing (SC103).
+     *
+     * @since 00.87.00
+     */
+    CORE_LISTENER_GUARD
   }
 
   /**
@@ -263,6 +280,10 @@ public final class VaadinJCustosServiceInit {
     requireNonNull(rerouteTarget, "rerouteTarget must not be null");
     requireNonNull(options, "options must not be null");
     Set<Part> installed = EnumSet.noneOf(Part.class);
+
+    // SC103 (CWE-636, CWE-1188): fail closed when the core listeners never ran on this service
+    CoreListeners.guard(event);
+    installed.add(Part.CORE_LISTENER_GUARD);
 
     // SB91 (CWE-636, CWE-613): the listener is always installed and resolves the store per
     // check. Taking the store at this moment left the check out when this call ran ahead of

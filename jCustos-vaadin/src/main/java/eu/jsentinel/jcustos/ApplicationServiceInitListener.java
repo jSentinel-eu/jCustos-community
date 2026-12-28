@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos;
 
+import eu.jsentinel.jcustos.session.vaadin.CoreListeners;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.LoginListeners;
 import com.vaadin.flow.component.UI;
@@ -39,6 +40,8 @@ public class ApplicationServiceInitListener
 
   @Override
   public void serviceInit(ServiceInitEvent e) {
+    // SC103 (CWE-636): the bootstrap, the diagnostics and the starter's guard read the mark
+    CoreListeners.markRegistered(e.getSource(), ApplicationServiceInitListener.class);
     e.getSource()
         .addUIInitListener((UIInitListener) uiInitEvent -> {
           UI ui = uiInitEvent.getUI();

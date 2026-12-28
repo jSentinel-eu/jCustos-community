@@ -73,7 +73,20 @@ public interface JwtBootstrap {
   /** The expected {@code iss} (exact match; not allowed together with {@link #validator}). */
   JwtBootstrap issuer(String expectedIssuer);
 
-  /** The accepted {@code aud} values (any-match; not allowed together with {@link #validator}). */
+  /**
+   * The accepted {@code aud} values (any-match; not allowed together with {@link #validator}).
+   *
+   * <p>SC101 (since 00.87.00): the audience names the resource - this API, as the IdP writes
+   * it into the access tokens for the API - and never the OIDC client id of the application.
+   * The client id is the {@code aud} of the ID tokens the IdP issues to the application, so
+   * with it an ID token of the same issuer passes as a bearer token unless
+   * {@link #tokenType(String)} tells the two apart (RFC 8725 §3.12). An audience equal to the
+   * client id of a recorded {@code .oidc(...)} or {@code .oauth2(...)} block without
+   * {@code .tokenType(...)} is reported as {@code jwt/audience-is-client-id}.
+   *
+   * @param acceptedAudiences the accepted audiences
+   * @return this builder
+   */
   JwtBootstrap audience(String... acceptedAudiences);
 
   /**
@@ -97,6 +110,16 @@ public interface JwtBootstrap {
    * does not match is rejected (RFC 8725 §3.11, cross-JWT-type confusion).
    * Unset by default — the {@code typ} header is not checked. Not allowed together
    * with {@link #validator}.
+   *
+   * <p>SC101 (since 00.87.00): set {@code "at+jwt"} where the IdP issues RFC 9068 access
+   * tokens; the check then keeps the ID tokens of the same issuer out whatever the audience.
+   * Some IdPs issue access tokens with {@code typ} {@code JWT} (Microsoft Entra ID v2, for
+   * example); there {@code "at+jwt"} would refuse every real access token, and the audience
+   * alone must name the API. Only a type other than the generic {@code JWT} separates the two:
+   * ID tokens carry {@code typ} {@code JWT} as well, so {@code .tokenType("JWT")} (or
+   * {@code "application/jwt"}) keeps none of them out, and the bootstrap treats it as unset
+   * (decision SC101-D2). Unset, the bootstrap reports the INFO {@code jwt/token-type-unset},
+   * or {@code jwt/audience-is-client-id} when an accepted audience equals a recorded client id.
    *
    * <p>Added as a {@code default} no-op for backwards compatibility; the in-tree
    * recording bootstrap overrides it. An own implementation of this interface must

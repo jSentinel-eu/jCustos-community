@@ -16,10 +16,12 @@ import eu.jsentinel.jcustos.autoservice.api.JCustosAutoService;
 import eu.jsentinel.jcustos.dx.diagnostics.DiagnosticContributor;
 import eu.jsentinel.jcustos.dx.diagnostics.DiagnosticReportBuilder;
 import eu.jsentinel.jcustos.dx.diagnostics.ServiceWarning;
+import eu.jsentinel.jcustos.session.vaadin.CoreListeners;
 import eu.jsentinel.jcustos.session.vaadin.VersionEnforcement;
 import com.vaadin.flow.server.VaadinService;
 
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Vaadin-side {@link DiagnosticContributor}. Adds Vaadin-specific
@@ -46,6 +48,14 @@ import java.util.Optional;
  *       enforced (SB91). Needs a current {@code VaadinService}; without one it stays silent.
  *       The bootstrap does not report it: in the documented order
  *       {@code VaadinJCustosStarter.serviceInit(...)} runs after {@code install()}.</li>
+ *   <li>{@code vaadin/core-listener-missing} — a required core listener of
+ *       {@code jCustos-vaadin} ({@code AuthorizationListener}, {@code SessionLifetimeListener},
+ *       {@code RetiredSessionIdGuard}, {@code ApplicationServiceInitListener}) has not marked the
+ *       current {@code VaadinService} ({@link CoreListeners}), so route authorisation and the
+ *       session checks are not enforced (SC103) - typically a merged jar that lost the
+ *       {@code META-INF/services} file of {@code jCustos-vaadin}. Needs a current
+ *       {@code VaadinService}; without one it stays silent. The bootstrap reports the same code
+ *       from the service's {@code Instantiator}, as an ERROR in STRICT and PRODUCTION.</li>
  * </ul>
  * The two {@code -unresolved} rules and {@code vaadin/error-view-restricted} need Vaadin's
  * route registry. Where it cannot be read - {@code inspect()} called without a current
@@ -140,6 +150,51 @@ public final class VaadinDiagnosticContributor implements DiagnosticContributor 
    * @since 00.85.00
    */
   public static final String VERSION_ENFORCER_MISSING = "vaadin/version-enforcer-missing";
+
+  /**
+   * Finding code: a required core listener of {@code jCustos-vaadin} is not registered on the
+   * {@code VaadinService} (SC103, CWE-636, CWE-1188).
+   *
+   * @since 00.87.00
+   */
+  public static final String CORE_LISTENER_MISSING = CoreListeners.CORE_LISTENER_MISSING;
+
+  /**
+   * Suggested fix of {@link #CORE_LISTENER_MISSING}.
+   *
+   * @since 00.87.00
+   */
+  public static final String CORE_LISTENER_MISSING_FIX = CoreListeners.CORE_LISTENER_MISSING_FIX;
+
+  /**
+   * Finding code: a core listener is registered more than once on the {@code VaadinService}
+   * (SC103); route decisions and their audit run twice.
+   *
+   * @since 00.87.00
+   */
+  public static final String CORE_LISTENER_DUPLICATE = CoreListeners.CORE_LISTENER_DUPLICATE;
+
+  /**
+   * Finding code: the bootstrap ran without a current {@code VaadinService}, so the core
+   * listeners were not checked (SC103).
+   *
+   * @since 00.87.00
+   */
+  public static final String CORE_LISTENER_CHECK_UNAVAILABLE =
+      CoreListeners.CORE_LISTENER_CHECK_UNAVAILABLE;
+
+  /**
+   * Message of {@link #CORE_LISTENER_MISSING}.
+   *
+   * @param missing the simple names of the missing listeners
+   * @return the message
+   * @since 00.87.00
+   */
+  public static String coreListenerMissingMessage(String missing) {
+    return "The core listeners " + missing + " of jCustos-vaadin are not registered on this "
+        + "VaadinService; route authorisation, deny-by-default and the session checks they "
+        + "install are not enforced.";
+  }
 
   /**
    * Message of {@link #VERSION_ENFORCER_MISSING}.
@@ -246,6 +301,20 @@ public final class VaadinDiagnosticContributor implements DiagnosticContributor 
           "version-enforcer check failed: " + e.getClass().getSimpleName() + ": " + e.getMessage(),
           "Inspect JCustosServiceResolver state."));
     }
+    // SC103 (CWE-636, CWE-1188): without the core listeners nothing in the Vaadin layer checks
+    // a navigation or a session, while every other rule looks fine.
+    try {
+      Set<Class<?>> missing = coreListenersMissing();
+      if (!missing.isEmpty()) {
+        builder.addWarning(new ServiceWarning(CORE_LISTENER_MISSING,
+            coreListenerMissingMessage(CoreListeners.names(missing)), CORE_LISTENER_MISSING_FIX));
+      }
+    } catch (RuntimeException e) {
+      builder.addWarning(new ServiceWarning(
+          "vaadin/rule-failed",
+          "core-listener check failed: " + e.getClass().getSimpleName() + ": " + e.getMessage(),
+          "Inspect the service-init listeners of the VaadinService."));
+    }
     // SB62 (CWE-636, CWE-285): an error view under a restriction is not shown to a visitor
     // that restriction denies - the listener aborts the error navigation instead.
     ErrorViewRestrictionCheck.check().peek(restricted -> restricted.forEach(finding ->
@@ -253,6 +322,19 @@ public final class VaadinDiagnosticContributor implements DiagnosticContributor 
             ERROR_VIEW_RESTRICTED,
             ErrorViewRestrictionCheck.message(finding),
             ERROR_VIEW_RESTRICTED_FIX))));
+  }
+
+  /**
+   * Checks the rule {@link #CORE_LISTENER_MISSING} against the marks of the current
+   * {@code VaadinService} (SC103).
+   *
+   * @return the required core listeners that did not mark the current service; empty also when
+   *     there is no current service
+   * @since 00.87.00
+   */
+  public static Set<Class<?>> coreListenersMissing() {
+    VaadinService service = VaadinService.getCurrent();
+    return service == null ? Set.of() : CoreListeners.missing(service);
   }
 
   /**

@@ -312,6 +312,8 @@ public class SessionLifetimeListener
   @Override
   public void serviceInit(ServiceInitEvent event) {
     VaadinService service = event.getSource();
+    // SC103 (CWE-636): the bootstrap, the diagnostics and the starter's guard read the mark
+    CoreListeners.markRegistered(service, SessionLifetimeListener.class);
     service.addUIInitListener(this);
     // JS-SEC-131 (CWE-613): a revoke has to reach the live session, so the service's
     // sessions are tracked from their start to their destruction.

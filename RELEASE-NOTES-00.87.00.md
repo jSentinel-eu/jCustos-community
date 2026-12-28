@@ -2883,6 +2883,45 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | Docs | Javadoc of `VaadinLogoutService` and `VaadinLogoutGateway`, `FEATURES.md`. |
 | Tests | `VaadinLogoutServiceTest` (store, redirect, invalidation and several failing steps), `VaadinLogoutTeardownTest` (new, the shipped gateway and `VaadinSessionSubjectStore` on a servlet session that refuses a second `invalidate()`, a JDK proxy), `SubjectClearingLogoutServiceTest.currentSession_storeFails_listenersAndAuditStillRun`. Without the change the seven new Vaadin cases fail. |
 
+### A `JwtValidatorFactory` registration that cannot be loaded stops the bootstrap (SC100, CWE-430, CWE-1188; completes SC076)
+
+| Area | Change |
+|---|---|
+| Cause | The bootstrap built the validator for inbound JWT from the first `JwtValidatorFactory` of the class path. SC076 already made two visible factories the ERROR `jwt/factory-ambiguous`. A registration that could not be loaded - a class named in `META-INF/services` that is missing, a constructor that throws - still escaped `install()` as a `ServiceConfigurationError`, and a class whose superclass, interface or library class was missing as a `NoClassDefFoundError`, which the `ServiceLoader` does not wrap: an `Error`, which the ER46 rollback (it restores on `RuntimeException`) let pass after process-wide services had been published. The factory in use appeared nowhere in the runtime report. |
+| `AbstractJCustosBootstrap` (`jCustos-dx`), behaviour change | Enumerating and instantiating the factories and building the validator are guarded: a `ServiceConfigurationError` or a `LinkageError` such as `NoClassDefFoundError` (a stale entry in a shaded jar whose superclass is gone, `jCustos-jwt` without its JOSE library) becomes the ERROR `jwt/factory-unloadable` (new `FindingCode`, gate class FATAL, every mode) naming the error class and its message, and no validator is installed. The factory in use is listed in `JCustosRuntime.services()` (`JwtValidatorFactory`, its class, source `spi-registered`). |
+| Docs | Javadoc of `applyJwtConfiguration`, `FindingCode`, `JwtValidatorFactory` (`jCustos-core`: exactly one provider, or `.jwt(j -> j.validator(...))`); `FEATURES.md` (findings table: `jwt/factory-missing`, `jwt/factory-ambiguous`, `jwt/factory-unloadable`); `docs/dx/5-minute-setup-rest.md`. |
+| Tests | `JwtBootstrapTest` (+5): a registration naming a missing class and a factory whose constructor throws are ERRORs without a validator; two real factories compiled with the system compiler into a temporary directory, with a class each needs deleted afterwards - the superclass of one, the helper the other calls in `create(...)` - are `jwt/factory-unloadable` and no `NoClassDefFoundError` leaves the bootstrap; the factory in use is listed. Without the `LinkageError` guard the two compiled cases fail. `JwtValidatorFactoryAmbiguityBootstrapTest` (4, new, `jCustos-dx-rest`, the real `NimbusJwtValidatorFactory` beside a second real factory on the thread context class loader): STRICT refuses the start naming both, PRODUCTION reports the ERROR and installs no validator, one factory installs `NimbusJwtValidator` and is listed, a pre-built validator starts beside two factories. `FindingCodeGateTableTest` (+1 row). |
+
+### The audience remedy names the API, and an unchecked token type is reported (SC101, CWE-287, CWE-345, decision SC101-D1)
+
+| Area | Change |
+|---|---|
+| Cause | The INFO `claims/audience-empty` recommended `.audience("<your-client-id>")`. The OIDC client id is the `aud` of the ID tokens the IdP issues to the application, so following the hint let an ID token pass as a bearer token of the API whenever the IdP signs ID and access tokens with the same keys. A missing `.tokenType(...)` - the `typ` check of RFC 9068 that refuses ID tokens - was not mentioned at all. |
+| `AbstractJCustosBootstrap` (`jCustos-dx`) | The remedy of `claims/audience-empty` names the API's resource identifier and RFC 8725 §3.12 (new constant `AUDIENCE_EMPTY_REMEDY`). Without `.tokenType(...)` the bootstrap reports the INFO `jwt/token-type-unset` (gate class NOTE); when an accepted audience equals the client id recorded by `.oidc(...)` or `.oauth2(...)`, it reports `jwt/audience-is-client-id` instead - gate class UNSAFE, a WARNING, an ERROR in STRICT (decision SC101-D1). A `.tokenType("JWT")` (also `application/jwt`, compared as the validator compares it) counts as unset, since ID tokens carry `typ` `JWT` as well; only another type such as `at+jwt` suppresses both findings (decision SC101-D2). New constants `TOKEN_TYPE_UNSET_REMEDY`, `AUDIENCE_IS_CLIENT_ID_REMEDY` (experimental); for Entra ID v2 the remedy names an application id URI of the API's own as the audience, as the REST guide does. The validator's behaviour is unchanged. |
+| Docs | Javadoc of `JwtBootstrap.audience(...)` and `tokenType(...)` (Entra ID v2 issues access tokens with `typ: JWT`), `applyJwtConfiguration`, `FindingCode`; `FEATURES.md`; `docs/dx/5-minute-setup-rest.md` (`.tokenType("at+jwt")` in the example, a note on the audience) and `docs/dx/5-minute-setup-propagation.md`. |
+| Tests | `JwtBootstrapTest` (+8): the remedy no longer recommends the client id; INFO with and without `.tokenType(...)`; an audience equal to the OIDC or OAuth2 client id is a WARNING, an ERROR in STRICT; with `.tokenType(...)` or the API's audience no finding; `JWT`, `jwt`, `application/JWT` count as unset (STRICT ERROR with the client id as audience, otherwise the INFO), `at+jwt` in any spelling suppresses both. `RestJwtTokenTypeBootstrapTest` (3, new, JDK `HttpServer` JWKS on loopback, real `RestTokenCredentialFilter`): with the client id as audience and `at+jwt` an ID token is refused (`claims/typ-mismatch`) and only an `at+jwt` token becomes a validated `OidcAccessToken`; with the API audience the ID token fails on `aud`; `.oidc(clientId)` plus that audience gives the WARNING. `FindingCodeGateTableTest` (+2 rows). |
+
+### A `@Secured` wrapper no longer overloads an inherited generic method instead of overriding it (SC102, CWE-862, CWE-697)
+
+| Area | Change |
+|---|---|
+| Cause | The proxybuilder base processor declares an inherited method with the types of its declaration: `handle(T)` of `Handler<T>` stayed `handle(T)` in the wrapper of `Svc extends Handler<Payload>`, without `@Override`. When `T` also named a visible type, the generated method compiled as an overload, and `handle(Payload)` - the method callers reach - ran without a guard, while the build, the SC021 coverage check, the wrapper index and the DX readers reported it as protected. |
+| `SecuredAnnotationProcessor` (`jCustos-processor`), behaviour change | Every generated delegating method carries `@Override`. Before the wrapper is written, each inherited method is compared - parameters, return and thrown types - with its signature as a member of the `@Secured` class. A difference that no more-derived method of the type closure overrides fails the class with `processing/method-not-overridden` naming both signatures; no wrapper and no index row are written. When a more-derived method overrides it (`implements Repo<String>` with `save(String)`), the surplus unsubstituted method and its guard field are left out, and the override guards every call path, including the one through the generic supertype; such classes did not compile before. |
+| Docs | Class Javadoc of `SecuredAnnotationProcessor`; `FEATURES.md`. A substitution in the base processor itself is left to proxybuilder. |
+| Tests | `SecuredGenericSupertypeWrapperTest` (7, new, real compiler through compile-testing, the generated classes loaded and called): a class-wide restriction, a restriction on the supertype method, deny-by-default and a plain type variable are refused with `processing/method-not-overridden`; an override in the `@Secured` class is wrapped once and denies through `Handler.handle(Object)` and `Svc.handle(Payload)`; `implements Repo<String>` compiles, wraps exactly `save(String)`, denies through both types and gets its index row; a plain wrapper carries one `@Override` per method. Without the change all seven fail. |
+
+### Missing core listeners of `jCustos-vaadin` are reported and refuse every navigation (SC103, CWE-636, CWE-1188)
+
+| Area | Change |
+|---|---|
+| Cause | Route authorisation and deny-by-default (`AuthorizationListener`), the session lifetime and revocation checks (`SessionLifetimeListener`), the refusal of a retired session id (`RetiredSessionIdGuard`) and the login listener wiring (`ApplicationServiceInitListener`) are installed only through `jCustos-vaadin.jar!/META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener`. A merged jar that kept the application's file of the same name instead, or an `Instantiator` that leaves the service-loader listeners out, started without them - in STRICT as well - with every view open and no finding. |
+| `CoreListeners` (`jCustos-vaadin`, new, experimental) | Marks per service which core listener ran its `serviceInit` (`markRegistered`, `isRegistered`, `missing`, `duplicates`), compares a listener stream with the required set (`missingFrom`, `missingRecommendedFrom`, `duplicatesFrom`) and provides `guard(ServiceInitEvent)`. The five core listeners mark the service as their first step. The listeners are never installed by it. |
+| `VaadinJCustosBootstrapImpl` (`jCustos-dx-vaadin`), behaviour change | Inside `serviceInit` the bootstrap reads the service's `Instantiator`: a missing required listener is `vaadin/core-listener-missing` (gate class BROKEN: a WARNING, an ERROR in PRODUCTION and STRICT) naming the listeners and the packaging remedy; only `VaadinAuditCorrelation` missing is a WARNING; a core listener registered twice is the WARNING `vaadin/core-listener-duplicate`; without a current service the INFO `vaadin/core-listener-check-unavailable`. |
+| `VaadinDiagnosticContributor` (`jCustos-dx-vaadin`) | New rule `vaadin/core-listener-missing` from the marks of the current service (`coreListenersMissing()`); new constants. |
+| `VaadinJCustosStarter.serviceInit` (`jCustos-vaadin-starter`), behaviour change | Always installs `Part.CORE_LISTENER_GUARD`: at the first UI of a service with a missing core listener it logs `vaadin/core-listener-missing` once at ERROR and adds a `BeforeEnterListener` (`@ListenerPriority(Integer.MAX_VALUE)`) to every UI that reroutes each navigation to the error view for `IllegalStateException`; only an error navigation to a `HasErrorParameter` view passes, so a class that is an `@Route` and a `HasErrorParameter` at once is refused when reached as a route. With all core listeners present nothing changes. |
+| Docs | Javadoc of `CoreListeners`, `VaadinJCustosServiceInit`, `VaadinJCustosBootstrapImpl.checkCoreListeners` (the default `Instantiator` creates the service-init listeners again for the check, so their constructors run a second time and must be free of side effects), `VaadinDiagnosticContributor`; `FEATURES.md`; `docs/dx/5-minute-setup-vaadin.md` (packaging note, starter part); `docs/security/deployment/reverse-proxy-embedded-jetty.md` (checklist); skills `jcustos-vaadin` and `jcustos-vaadin-hardening`. |
+| Tests | `CoreListenerMissingBootstrapTest` (8, new, `jCustos-dx-vaadin`, a real browserless `VaadinServletService` whose real `Instantiator` is filtered through a JDK dynamic proxy): STRICT refuses the start naming the four listeners, PRODUCTION ERROR, DEVELOPMENT WARNING with no marks, the full set gives no finding, a duplicate `AuthorizationListener` is reported, `install()` outside a service gives the INFO, the diagnostics report the gap and stay silent with the full set. `CoreListenerGuardBrowserlessTest` (4, new, `jCustos-vaadin-starter`, real router and bootstrap): without the core listeners a restricted and an open view are refused and the ERROR line appears once for two UIs, and an `@Route` view that also implements `HasErrorParameter` is refused (fails when the interface alone decides); with them navigation is unchanged. `VaadinJCustosServiceInitTest` expects the new part. Without the change five bootstrap and two guard cases fail. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -3110,6 +3149,8 @@ maintainer's confirmation:
 | SC078-D1 (`7db5dda0`) | Which header does an unannotated method of a propagation wrapper see? | (c) None, except through `this` from an annotated method of the same generated wrapper instance (scope owner) (recommended, proposed) |
 | SC084-D1 (`027d5c99`) | Does the strict mode `requireRecord(true)` refuse a REST request while the `SessionStore` fails, without a further setting? | (a) Yes, `requireRecord(true)` implies `StoreFailurePolicy.REFUSE`; an explicit `onStoreFailure(...)` takes precedence (recommended, proposed) |
 | SC084-D2 (`5027163e`) | Which audit event does a request refused because of a failed `SessionStore` leave? | (a) `SessionInvalidated` with the reason `StoreUnavailable`, bundled per session reference by `RestRefusalAudit`; the assurance is kept (recommended, proposed) |
+| SC101-D1 (`3a2ae299`) | Which gate class has `jwt/audience-is-client-id`? | (b) UNSAFE: a WARNING, an ERROR in STRICT (recommended, proposed) |
+| SC101-D2 (`a9f5ee50`) | Does `.tokenType("JWT")` suppress `jwt/audience-is-client-id`? | (a) No; the generic type `JWT` counts as unset, since ID tokens carry it as well (recommended, proposed) |
 | SC079-D1 (`184fd7c6`) | Where is the security-version drift of a REST session checked when no `RestJCustosVersionFilter` is in the chain? | (c) In `RestAuthorizationFilter` and `RestAuthenticationFilter` themselves, after revocation and lifetime; the version filter stays optional (recommended, proposed) |
 
 ## Upgrading
@@ -5159,3 +5200,41 @@ deploying, check:
   The default mode (`requireRecord(false)`) and `VaadinSessionRevocation` keep `PROCEED`; choose
   `onStoreFailure(StoreFailurePolicy.REFUSE)` there for several nodes. SIEM rules on
   `SessionInvalidated` see the new reason.
+- **A `JwtValidatorFactory` registration that cannot be loaded is an ERROR (SC100), behaviour
+  change.** A `META-INF/services/eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory` entry whose
+  class is missing, whose constructor throws or whose superclass or library classes are missing
+  now stops the bootstrap with `jwt/factory-unloadable` in every mode instead of a
+  `ServiceConfigurationError` or `NoClassDefFoundError`; no validator is installed. Keep the
+  JOSE library of `jCustos-jwt` on the class path. Remove the stale entry (a shaded jar often keeps one of a relocated library). Code
+  that compares `JCustosRuntime.services()` with a fixed list sees one more entry,
+  `JwtValidatorFactory`, when `.jwt(...)` uses the JWKS path.
+- **New JWT findings, changed remedy (SC101, decision SC101-D1).** Every `.jwt(...)` without
+  `.tokenType(...)` now reports the INFO `jwt/token-type-unset`; tests or monitoring that expect
+  no finding for such a configuration see it. An audience equal to the client id of `.oidc(...)`
+  or `.oauth2(...)` without `.tokenType(...)` is the WARNING `jwt/audience-is-client-id`, and
+  **no longer starts in STRICT**: set the audience to the API's resource identifier, or add
+  `.tokenType("at+jwt")` when the IdP marks its access tokens so. A `.tokenType("JWT")` counts as
+  unset (decision SC101-D2): ID tokens carry that type as well, so it no longer silences either
+  finding. The text of the suggested fix of `claims/audience-empty` changed. Token validation
+  itself is unchanged.
+- **`@Secured` wrappers carry `@Override` and refuse an unsubstituted inherited generic method
+  (SC102), behaviour change.** A `@Secured` class that inherits a method of a generic supertype
+  whose signature differs as a member of the class (`handle(T)` of `Handler<T>` in
+  `Svc extends Handler<Payload>`) and does not override it now fails the compilation with
+  `processing/method-not-overridden`. Override the method in the `@Secured` class with the
+  substituted signature - the wrapper then wraps the override - or guard the call through
+  `SecuredProxy` or `JCustosEnforcer`. Classes such as `implements Repo<String>` that override
+  the method now compile. Generated sources differ by the `@Override` annotations; compare
+  wrapper sources again if a build pins them.
+- **Missing core listeners of `jCustos-vaadin` (SC103), behaviour change.** A Vaadin application
+  whose packaging lost `jCustos-vaadin`'s `META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener`
+  (fat jar without merged service files) or whose `Instantiator` leaves the service-loader
+  listeners out no longer starts in STRICT (`vaadin/core-listener-missing`), reports an ERROR in
+  PRODUCTION, and - with `VaadinJCustosStarter.serviceInit(...)` - refuses every navigation.
+  Merge the service files (`ServicesResourceTransformer`, assembly `metaInf-services`, Gradle
+  Shadow `mergeServiceFiles()`) and check the jar before deploying. A core listener registered
+  a second time by hand is reported as `vaadin/core-listener-duplicate`; remove the extra
+  registration. Code that compares the starter's returned `Set<Part>` sees the new
+  `Part.CORE_LISTENER_GUARD`. The check creates the service-init listeners a second time through
+  the `Instantiator`; keep their constructors free of side effects and do the work in
+  `serviceInit`.

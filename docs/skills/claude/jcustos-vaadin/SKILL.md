@@ -539,6 +539,19 @@ listener returned silently: the application started without
 `denyByDefault(true)`, audit sink and logout service, and every route
 without a security annotation was open.
 
+The same applies to the core listeners of `jCustos-vaadin` itself
+(SC103, CWE-636): `AuthorizationListener`, `SessionLifetimeListener`,
+`RetiredSessionIdGuard` and `ApplicationServiceInitListener` come only from
+`jCustos-vaadin.jar!/META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener`
+- the file name the application's own init listener uses as well. A
+fat jar must merge the service files (shade `ServicesResourceTransformer`,
+assembly `metaInf-services`, Gradle Shadow `mergeServiceFiles()`). Since
+00.87.00 the bootstrap in `serviceInit` reports a missing one as
+`vaadin/core-listener-missing` (ERROR in PRODUCTION and STRICT), and
+`VaadinJCustosStarter.serviceInit(...)` sends every navigation to the error
+view while one is missing. Until then the application started with every
+view open and nothing in the log.
+
 ### `optimizeBundle=false` for dynamic routes
 
 Not required for this skill (we use `@Route` annotations, not

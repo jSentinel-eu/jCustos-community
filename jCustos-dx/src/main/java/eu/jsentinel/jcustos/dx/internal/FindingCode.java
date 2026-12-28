@@ -132,6 +132,24 @@ public enum FindingCode {
    * is chosen.
    */
   JWT_FACTORY_AMBIGUOUS("jwt/factory-ambiguous", GateClass.FATAL),
+  /**
+   * SC100 (since 00.87.00): a {@code META-INF/services} entry for {@code JwtValidatorFactory}
+   * names a class that cannot be loaded or instantiated, or the factory cannot build the
+   * validator because a class it needs is missing ({@code ServiceConfigurationError} or a
+   * {@code LinkageError} such as {@code NoClassDefFoundError}); no validator is installed.
+   */
+  JWT_FACTORY_UNLOADABLE("jwt/factory-unloadable", GateClass.FATAL),
+  /**
+   * SC101 (since 00.87.00): no {@code .tokenType(...)}; the {@code typ} header is not checked,
+   * so ID tokens and access tokens of the same issuer are told apart by the audience alone.
+   */
+  JWT_TOKEN_TYPE_UNSET("jwt/token-type-unset", GateClass.NOTE),
+  /**
+   * SC101 (since 00.87.00, decision SC101-D1): an accepted audience equals the client id of the
+   * recorded {@code .oidc(...)} or {@code .oauth2(...)} block and no {@code .tokenType(...)} is
+   * set, so the ID tokens issued to that client pass as bearer tokens for this API.
+   */
+  JWT_AUDIENCE_IS_CLIENT_ID("jwt/audience-is-client-id", GateClass.UNSAFE),
 
   // ---- OAuth2 --------------------------------------------------------------------------------
 

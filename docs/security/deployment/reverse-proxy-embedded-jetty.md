@@ -277,6 +277,13 @@ configuration keys: [reverse-proxy.md](reverse-proxy.md), "Security response hea
 - [ ] The proxy sets `X-Request-ID`; audit lines end with `corr=` and the id appears in the proxy
       log.
 - [ ] Every `@ClientCallable` validates its arguments and calls only enforced services.
+- [ ] Vaadin UI in a merged jar: `META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener`
+      in the jar lists `eu.jsentinel.jcustos.authorization.impl.AuthorizationListener`,
+      `eu.jsentinel.jcustos.session.vaadin.SessionLifetimeListener`,
+      `eu.jsentinel.jcustos.authorization.RetiredSessionIdGuard` and
+      `eu.jsentinel.jcustos.ApplicationServiceInitListener` beside the application's own listener
+      (merge the service files when shading); the start log shows no
+      `vaadin/core-listener-missing` (SC103).
 - [ ] Cookie-based REST sessions: origin guard installed; a cross-origin `POST` is answered with
       `403`.
 - [ ] Vaadin UI: `curl -sI https://app.example/` shows `Content-Security-Policy: frame-ancestors

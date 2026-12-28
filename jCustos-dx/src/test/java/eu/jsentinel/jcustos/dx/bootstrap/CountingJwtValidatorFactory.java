@@ -43,4 +43,12 @@ public class CountingJwtValidatorFactory implements JwtValidatorFactory {
   /** A second, distinct implementation. */
   public static final class Second extends CountingJwtValidatorFactory {
   }
+
+  /** SC100: a registered implementation whose constructor fails. */
+  public static final class Failing extends CountingJwtValidatorFactory {
+    /** Always throws, as a factory with a broken static set-up would. */
+    public Failing() {
+      throw new IllegalStateException("broken factory");
+    }
+  }
 }

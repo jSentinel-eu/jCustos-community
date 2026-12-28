@@ -352,7 +352,8 @@ RestSecurity.bootstrap()
         .jwksUri(URI.create("https://idp.example/.well-known/jwks.json"))
         .algorithmProfile(AlgorithmProfile.STRICT_MODERN)  // RS256/PS256/ES256/EdDSA
         .issuer("https://idp.example/")                    // exact-match iss
-        .audience("api.example")                           // any-match aud
+        .audience("api.example")                           // any-match aud: this API, never the OIDC client id
+        .tokenType("at+jwt")                               // RFC 9068 access tokens; refuses ID tokens
         .clockSkew(Duration.ofSeconds(30)))                // exp/nbf leeway, at most 5 minutes
     .install();
 ```
@@ -401,6 +402,24 @@ inside `runWithCredential(...)`.
 
 Notes:
 
+- the **audience** names this API - the resource identifier your IdP puts
+  into the `aud` of access tokens for it - not the OIDC client id: ID tokens
+  carry the client id as `aud`, and an audience equal to it lets an ID token
+  pass as a bearer token (RFC 8725 §3.12). `.tokenType("at+jwt")` checks the
+  `typ` header of RFC 9068 and refuses ID tokens outright. Since 00.87.00 the
+  bootstrap reports a missing `.tokenType(...)` as the INFO
+  `jwt/token-type-unset`, and an audience equal to the client id of
+  `.oidc(...)` or `.oauth2(...)` without `.tokenType(...)` as
+  `jwt/audience-is-client-id` - a WARNING, an ERROR in STRICT (SC101).
+  `.tokenType("JWT")` counts as unset: ID tokens carry `typ: JWT` as well. An
+  IdP whose access tokens carry `typ: JWT` (Microsoft Entra ID v2) cannot use
+  `.tokenType("at+jwt")`; it needs an application id URI of its own for the
+  API, used as the audience.
+- exactly **one** `JwtValidatorFactory` may be visible: two are the ERROR
+  `jwt/factory-ambiguous`, a registration that cannot be loaded is
+  `jwt/factory-unloadable` (a class named in `META-INF/services` that is missing,
+  a constructor that throws, a missing superclass or library class), and in both
+  cases no validator is installed (SC076, SC100). `runtime.services()` lists the factory in use.
 - the algorithm **allow-list is mandatory** — pass `.algorithmProfile(...)` or
   `.algorithmAllowList(...)`, or STRICT/PRODUCTION reject the bootstrap
   (`jwt/no-algorithm-allow-list`). HMAC and `alg: none` are never accepted.
