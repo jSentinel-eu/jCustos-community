@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.audit.CredentialRehashed;
 import eu.jsentinel.jcustos.audit.CredentialVerificationFailed;
 import eu.jsentinel.jcustos.audit.CredentialVerificationSucceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
@@ -46,7 +47,13 @@ import java.util.Objects;
  * exceptions to the caller (CWE-778 / CWE-693): publishing is
  * defence-in-depth, not a hard precondition. Sink failures are
  * swallowed so a misconfigured audit backend cannot turn into a
- * denial-of-service against successful logins.</p>
+ * denial-of-service against successful logins. Since 00.87.00 (SC065) they go
+ * through a {@link SafeAuditPublisher}: counted and reported as WARN
+ * {@value SafeAuditPublisher#SINK_FAILURE_CODE} at most once per
+ * {@link SafeAuditPublisher#WARNING_INTERVAL}, with the event type and the
+ * exception class only - no exception message and no stack trace, not even on
+ * {@code DEBUG}, because a sink may echo the user name or client address of
+ * the event in them.</p>
  *
  * <p><strong>Where it is wired (SB19, since 00.84.30):</strong> the
  * pipeline knows neither the user nor the client, so the publisher is driven
@@ -68,6 +75,8 @@ public final class CredentialAuditPublisher implements HasLogger {
 
   private final JCustosAuditService auditService;
   private final Clock clock;
+  private final SafeAuditPublisher safeAudit =
+      new SafeAuditPublisher(CredentialAuditPublisher.class);
 
   public CredentialAuditPublisher(JCustosAuditService auditService) {
     this(auditService, Clock.systemUTC());
@@ -158,18 +167,11 @@ public final class CredentialAuditPublisher implements HasLogger {
   }
 
   private void safePublish(eu.jsentinel.jcustos.audit.AuditEvent event) {
-    try {
-      auditService.publish(event);
-    } catch (RuntimeException ex) {
-      // R036: never let audit-sink failures break the login path (CWE-778), but
-      // a swallowed failure is a security-relevant blind spot — log it at WARN.
-      // No secrets in the message: only the event type. SL210 (CWE-532): of the failure the
-      // class only at WARN - its message may repeat the event it was given; the stack trace
-      // goes to DEBUG.
-      logger().warn(
-          "audit/sink-failure: credential audit event {} not published: {}",
-          event.getClass().getSimpleName(), ex.getClass().getName());
-      logger().debug("audit/sink-failure: stack trace", ex);
-    }
+    // R036: never let audit-sink failures break the login path (CWE-778), but a swallowed
+    // failure is a security-relevant blind spot. SC065 (CWE-532, CWE-779): the shared guard
+    // logs the event type and the exception class only, throttled - the failure's message and
+    // stack trace may repeat the event, and a stream of failed logins sets the rate.
+    safeAudit.publish(auditService, event);
   }
+
 }

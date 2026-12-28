@@ -20,6 +20,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.PasswordResetCompleted;
 import eu.jsentinel.jcustos.audit.PasswordResetRejected;
 import eu.jsentinel.jcustos.audit.PasswordResetRequested;
@@ -148,6 +149,11 @@ public final class PasswordResetService implements HasLogger {
   private final Clock clock;
   /** ER07-B: issuing and redeeming; carries the throttle when one is configured (SB17). */
   private final SingleUseTokenService<BasicSingleUseToken> links;
+  /** SC065: guards the audit publications of this service. */
+  private final SafeAuditPublisher audit =
+      new SafeAuditPublisher(PasswordResetService.class);
+  /** SC065: guards the notifications of this service. */
+  private final NotificationDispatch notifications;
   /** ER07-B (CWE-778, CWE-779): the throttled refusal audit of this instance. */
   private final LifecycleRefusalAudit<PasswordResetRejected.Reason> refusalAudit;
 
@@ -187,6 +193,8 @@ public final class PasswordResetService implements HasLogger {
     this.auditService = requireNonNull(auditService, "auditService must not be null");
     this.notificationSender = requireNonNull(notificationSender,
         "notificationSender must not be null");
+    this.notifications =
+        new NotificationDispatch(this.notificationSender, PasswordResetService.class);
     this.tenant = tenant == null ? TenantId.DEFAULT : tenant;
     this.clock = requireNonNull(clock, "clock must not be null");
     SingleUseTokenService<BasicSingleUseToken> base = new SingleUseTokenService<>(store,
@@ -487,32 +495,27 @@ public final class PasswordResetService implements HasLogger {
   }
 
   private void publishRequested(Instant at, SubjectId subjectId, String hash) {
-    try {
-      auditService.publish(new PasswordResetRequested(at, subjectId.value(), hash));
-    } catch (RuntimeException e) {
-      // sinks must not block the lifecycle flow — surface for diagnostics
-      logger().warn("audit sink failed during PasswordResetRequested publish", e);
-    }
+    // SC065 (CWE-532, CWE-779): sinks must not block the lifecycle flow; the shared guard logs
+    // the event type and the exception class only, throttled.
+    audit.publish(auditService,
+        () -> new PasswordResetRequested(at, subjectId.value(), hash));
   }
 
   private void publishCompleted(Instant at, SubjectId subjectId, String hash) {
-    try {
-      auditService.publish(new PasswordResetCompleted(at, subjectId.value(), hash));
-    } catch (RuntimeException e) {
-      logger().warn("audit sink failed during PasswordResetCompleted publish", e);
-    }
+    // SC065 (CWE-532, CWE-779): sinks must not block the lifecycle flow; the shared guard logs
+    // the event type and the exception class only, throttled.
+    audit.publish(auditService,
+        () -> new PasswordResetCompleted(at, subjectId.value(), hash));
   }
 
   private void notify(JCustosNotification.Kind kind,
                       SubjectId subjectId,
                       Instant at,
                       Map<String, String> attributes) {
-    try {
-      notificationSender.send(new JCustosNotification(
-          kind, subjectId, tenant, at, attributes));
-    } catch (RuntimeException e) {
-      logger().warn("notification sender failed during {} dispatch", kind, e);
-    }
+    // SC065 (CWE-532): the notification carries the plain token; a failing sender is reported
+    // with the kind and the exception class only, never with its message or stack trace.
+    notifications.send(kind,
+        () -> new JCustosNotification(kind, subjectId, tenant, at, attributes));
   }
 
   /**

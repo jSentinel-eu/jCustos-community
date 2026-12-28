@@ -40,6 +40,7 @@ import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluato
 import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkStore;
 import eu.jsentinel.jcustos.events.api.JCustosEventSeverity;
+import eu.jsentinel.jcustos.events.types.EmergencyAccessRejectedEvent;
 import eu.jsentinel.jcustos.events.integration.MultiFactorEvents;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
@@ -47,6 +48,9 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -66,6 +70,7 @@ import static eu.jsentinel.jcustos.admin.emergency.EmergencyTestBackend.T0;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -145,6 +150,8 @@ class EmergencyAccessServiceTest {
     EmergencyAccessRejected refusal = backend.audit.of(EmergencyAccessRejected.class).getLast();
     assertEquals(reason, refusal.reason());
     assertEquals(subject, refusal.subjectId());
+    assertEquals(HOST, refusal.host(), "SC066: the refusal names the host of the command");
+    assertNotNull(refusal.requestedAccount(), "SC066: the refusal names the requested account");
     assertEquals(refusal, backend.alarms.getLast(), "the alarm was raised");
     assertEquals(JCustosEventSeverity.CRITICAL, MultiFactorEvents.severityOf(refusal));
     assertEquals(Optional.of(TENANT), backend.audit.tenantOf(refusal),
@@ -397,6 +404,132 @@ class EmergencyAccessServiceTest {
       assertInstanceOf(EmergencyAccessError.Unavailable.class, failure(
           broken.issueEmergencyLink(TENANT, HOST, "root", SecretValue.ofString(puk))));
       assertUnavailableAlarm("root");
+    }
+  }
+
+  @Nested
+  @DisplayName("SC066 - every refusal of the host command names the host and the requested account")
+  class RefusalAttribution {
+
+    /** The last refusal, its alarm and its bus event name host and requested account. */
+    EmergencyAccessRejected assertAttributed(EmergencyAccessRejected.Reason reason,
+                                             String requested, String subject) {
+      EmergencyAccessRejected refusal = backend.audit.of(EmergencyAccessRejected.class).getLast();
+      assertEquals(reason, refusal.reason());
+      assertEquals(HOST, refusal.host());
+      assertEquals(requested, refusal.requestedAccount());
+      assertEquals(subject, refusal.subjectId(), "subjectId names a resolved account only");
+      assertEquals(HOST, refusal.auditFields().get("host"));
+      assertEquals(requested, refusal.auditFields().get("requestedAccount"));
+      assertEquals(refusal, backend.alarms.getLast(), "the alarm carries the same record");
+      EmergencyAccessRejectedEvent event = assertInstanceOf(EmergencyAccessRejectedEvent.class,
+          MultiFactorEvents.from(refusal, TENANT));
+      assertEquals(HOST, event.host());
+      assertEquals(requested, event.requestedAccount());
+      assertEquals(subject == null ? "unknown" : subject, event.metadata().subjectId().value(),
+          "the requested name never becomes the subject of the event");
+      return refusal;
+    }
+
+    @Test
+    @DisplayName("a misread PUK, a wrong PUK and the throttled fourth attempt")
+    void beforeTheAccountIsResolved() {
+      setUpPuk();
+      assertInstanceOf(EmergencyAccessError.Malformed.class, failure(issue("alice", "nonsense")));
+      assertAttributed(EmergencyAccessRejected.Reason.MALFORMED, "alice", null);
+      for (int i = 0; i < 3; i++) {
+        assertInstanceOf(EmergencyAccessError.PukRejected.class,
+            failure(issue("alice", wrongPuk())));
+        assertAttributed(EmergencyAccessRejected.Reason.PUK_INVALID, "alice", null);
+      }
+      assertInstanceOf(EmergencyAccessError.Throttled.class,
+          failure(issue("alice", wrongPuk())));
+      assertAttributed(EmergencyAccessRejected.Reason.THROTTLED, "alice", null);
+    }
+
+    @Test
+    @DisplayName("the right PUK for an account nobody has: NOT_ELIGIBLE, the name only as a claim")
+    void unknownAccount() {
+      String puk = setUpPuk();
+      assertInstanceOf(EmergencyAccessError.NotEligible.class, failure(issue("nobody", puk)));
+      assertAttributed(EmergencyAccessRejected.Reason.NOT_ELIGIBLE, "nobody", null);
+    }
+
+    @Test
+    @DisplayName("a user store that throws: UNAVAILABLE with host and requested account")
+    void lookupThrows() {
+      String puk = setUpPuk();
+      EmergencyAccountLookup throwing = FaultInjection.intercept(EmergencyAccountLookup.class,
+          backend.accounts(), (method, args, proceed) -> {
+            throw new IllegalStateException("user store offline");
+          });
+      EmergencyAccessService broken = new EmergencyAccessService(backend.store, backend.links,
+          new EmergencyPukHasher(backend.pukHashing()), throwing, backend.policy,
+          EmergencyTestBackend.RP_ID).withClock(backend.clock).withAudit(backend.audit)
+          .withAlarm(backend.alarm());
+      assertInstanceOf(EmergencyAccessError.Unavailable.class, failure(
+          broken.issueEmergencyLink(TENANT, HOST, "root", SecretValue.ofString(puk))));
+      assertAttributed(EmergencyAccessRejected.Reason.UNAVAILABLE, "root", null);
+    }
+
+    @Test
+    @DisplayName("a refusal after the resolution names the resolved account as well")
+    void afterTheAccountIsResolved() {
+      String puk = setUpPuk();
+      assertInstanceOf(EmergencyAccessError.NotEligible.class,
+          failure(issue("office-clerk", puk)));
+      assertAttributed(EmergencyAccessRejected.Reason.NOT_ELIGIBLE, "office-clerk",
+          "office-clerk");
+    }
+
+    @Test
+    @DisplayName("a PUK typed into --account is recorded as <puk-shaped>, with or without a typo,"
+        + " and reaches neither audit, event nor log")
+    void pukShapedAccountName() {
+      String puk = setUpPuk();
+      String canonical = puk.replace("-", "");
+      String prefix = canonical.substring(0, canonical.length() - 1);
+      String typo = prefix + (canonical.endsWith("A") ? "B" : "A");
+      PrintStream original = System.err;
+      ByteArrayOutputStream log = new ByteArrayOutputStream();
+      try {
+        // simplelogger.properties of the tests looks System.err up at each write
+        System.setErr(new PrintStream(log, true, StandardCharsets.UTF_8));
+        for (String typed : List.of(puk, canonical, typo)) {
+          backend.clock.advance(Duration.ofMinutes(21));
+          assertInstanceOf(EmergencyAccessError.NotEligible.class, failure(issue(typed, puk)),
+              typed);
+          EmergencyAccessRejected refusal = assertAttributed(
+              EmergencyAccessRejected.Reason.NOT_ELIGIBLE,
+              EmergencyAccessService.PUK_SHAPED_ACCOUNT, null);
+          String rendered = refusal + " " + refusal.auditFields() + " "
+              + MultiFactorEvents.from(refusal, TENANT);
+          assertFalse(rendered.contains(puk) || rendered.contains(canonical)
+              || rendered.contains(prefix), rendered);
+        }
+      } finally {
+        System.setErr(original);
+      }
+      String logged = log.toString(StandardCharsets.UTF_8);
+      assertTrue(logged.contains("emergency/not-eligible: no account '"
+          + EmergencyAccessService.PUK_SHAPED_ACCOUNT + "'"), logged);
+      assertTrue(logged.contains("emergency/access-rejected"), logged);
+      // the NOT_ELIGIBLE refusal leaves the PUK valid: none of its spellings may reach the log
+      for (String secret : List.of(puk, canonical, typo, prefix)) {
+        assertFalse(logged.contains(secret), "a spelling of the PUK reached the log");
+      }
+    }
+
+    @Test
+    @DisplayName("control characters and length of the requested account are bounded")
+    void requestedAccountIsScrubbed() {
+      setUpPuk();
+      String name = "alice\u202e" + "x".repeat(250);
+      assertInstanceOf(EmergencyAccessError.PukRejected.class, failure(issue(name, wrongPuk())));
+      EmergencyAccessRejected refusal =
+          backend.audit.of(EmergencyAccessRejected.class).getLast();
+      assertEquals(128, refusal.requestedAccount().length());
+      assertFalse(refusal.requestedAccount().contains("\u202e"), refusal.requestedAccount());
     }
   }
 

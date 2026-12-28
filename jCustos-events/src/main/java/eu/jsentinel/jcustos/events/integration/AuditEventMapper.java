@@ -51,6 +51,12 @@ import java.util.Optional;
  * hands each mapped event to the audit service of the event's own tenant
  * (SB52).
  *
+ * <p>A mapped {@link LoginSucceeded} carries no session ({@code sessionId}
+ * {@code null}): the bus event names none. Until 00.87.00 the placeholder
+ * {@code "unknown"} was passed, which the record reduces to one and the same
+ * {@code SessionRef} for every mapped sign-in and so suggested a shared session
+ * (SC068). The client address keeps the placeholder {@code "unknown"}.
+ *
  * @since 00.75.00
  */
 @ExperimentalJCustosApi
@@ -65,7 +71,8 @@ public final class AuditEventMapper {
   public Optional<AuditEvent> toAuditEvent(JCustosEvent event) {
     return switch (event) {
       case LoginSucceededEvent e -> Optional.of(new LoginSucceeded(
-          e.occurredAt(), e.subjectId().value(), UNKNOWN, UNKNOWN));
+          // SC068: no session rather than a placeholder that every sign-in would share
+          e.occurredAt(), e.subjectId().value(), UNKNOWN, null));
       case LoginFailedEvent e -> Optional.of(new LoginFailed(
           e.occurredAt(), e.subjectId().value(), UNKNOWN, e.failureCode()));
       case PermissionDeniedEvent e -> Optional.of(new AccessDenied(

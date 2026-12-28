@@ -36,8 +36,12 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
  *
  * <p>The host command raises the alarm for every {@code EmergencyAccessIssued} and every
  * {@code EmergencyAccessRejected}. The records carry no secret - no PUK and no link token -
- * so they may be forwarded as they are. An alarm that throws is logged and does not change the
- * outcome of the command.</p>
+ * so they may be forwarded as they are. Since 00.87.00 (SC066) a refusal of the host command
+ * names the host it ran on ({@code host}) and the account name the operator gave
+ * ({@code requestedAccount}, a claim, not a resolved account; a name that reads as a PUK is
+ * recorded as {@code <puk-shaped>}), so that the refusals of one node can be tied to each
+ * other and to its attempt counter and lock-out. An alarm that throws is logged and does not
+ * change the outcome of the command.</p>
  *
  * @since 00.86.00
  */

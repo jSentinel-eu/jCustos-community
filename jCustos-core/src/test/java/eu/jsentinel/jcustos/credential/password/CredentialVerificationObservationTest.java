@@ -498,5 +498,40 @@ class CredentialVerificationObservationTest {
       assertTrue(run.stderr().contains("audit/sink-failure"), run.stderr());
       assertTrue(run.stderr().contains("credential/observer-failure"), run.stderr());
     }
+
+    @Test
+    @DisplayName("SC065 (CWE-532, CWE-779): repeated sink failures give one throttled line"
+        + " without the exception message")
+    void failingAuditServiceIsThrottled() {
+      JCustosAuditService failing = new JCustosAuditService() {
+        @Override
+        public void publish(AuditEvent event) {
+          throw new IllegalStateException("Duplicate entry 'erin' secret=s3cr3t");
+        }
+
+        @Override
+        public List<AuditEvent> query(AuditQuery query) {
+          return new ArrayList<>();
+        }
+      };
+      CredentialAuditPublisher failingPublisher = new CredentialAuditPublisher(failing);
+      DefaultPasswordHashingService service = pipeline(result -> { });
+      String stored = service.hash(PASSWORD.toCharArray()).encodedHash();
+
+      Captured<Integer> run = captureStdErr(() -> {
+        for (int i = 0; i < 5; i++) {
+          ConstantCostCredentialCheck.verify(Optional.of(stored), PASSWORD.toCharArray(),
+              service, failingPublisher, "erin", null);
+        }
+        return 5;
+      });
+
+      assertEquals(1, run.stderr().lines().filter(l -> l.contains("audit/sink-failure")).count(),
+          run.stderr());
+      assertTrue(run.stderr().contains("java.lang.IllegalStateException"), run.stderr());
+      assertFalse(run.stderr().contains("s3cr3t") || run.stderr().contains("'erin'"),
+          run.stderr());
+      assertFalse(run.stderr().contains("\tat "), run.stderr());
+    }
   }
 }

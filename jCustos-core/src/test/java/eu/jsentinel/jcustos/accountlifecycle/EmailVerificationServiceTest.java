@@ -49,6 +49,8 @@ import java.nio.charset.StandardCharsets;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @DisplayName("EmailVerificationService")
@@ -350,40 +352,58 @@ class EmailVerificationServiceTest {
   // ── V00.74.10 / L2 — audit-sink WARN log discipline ─────────────────
 
   @Test
-  @DisplayName("audit + notification failures surface as WARN log entries (V00.74.10 / L2)")
+  @DisplayName("SC065 (CWE-532, CWE-779): audit and notification failures are WARN lines with"
+      + " the exception class only - no message, no plain token, no stack trace - throttled")
   void sinkFailures_logWarning() {
     PrintStream originalErr = System.err;
     ByteArrayOutputStream capture = new ByteArrayOutputStream();
     System.setErr(new PrintStream(capture, true, StandardCharsets.UTF_8));
     try {
       InMemorySingleUseTokenStore<EmailVerificationToken> store = newStore();
-      RuntimeException auditBoom = new RuntimeException("audit-boom");
-      RuntimeException senderBoom = new RuntimeException("sender-boom");
+      List<String> sentTokens = new ArrayList<>();
       JCustosAuditService throwingAudit = new JCustosAuditService() {
-        @Override public void publish(AuditEvent event) { throw auditBoom; }
+        @Override public void publish(AuditEvent event) {
+          throw new IllegalStateException("audit-boom 'alice\n[main] INFO FORGED' secret=s3cr3t");
+        }
         @Override public List<AuditEvent> query(AuditQuery query) { return List.of(); }
       };
-      JCustosNotificationSender throwingSender = n -> { throw senderBoom; };
+      // a host sender that renders the plain token into its exception message
+      JCustosNotificationSender throwingSender = n -> {
+        String plain = n.attributes().get("tokenPlain");
+        if (plain != null) sentTokens.add(plain);
+        throw new IllegalStateException("sender-boom: could not deliver link ?token=" + plain);
+      };
       EmailVerificationService service = new EmailVerificationService(
           store, new FakeHasher(), throwingAudit, throwingSender,
           TenantId.DEFAULT, steppingClock(T0, Duration.ofSeconds(1)));
 
-      // request + consume both trigger publish + notify
       var issued = service.request(ALICE, ALICE_EMAIL, Duration.ofMinutes(15));
       assertTrue(service.consume(issued.plainToken()).isPresent(),
           "consume should still succeed despite sink failures (existing contract)");
+      for (int i = 0; i < 50; i++) {
+        assertNotNull(service.request(ALICE, ALICE_EMAIL, Duration.ofMinutes(15)));
+      }
 
       String stderr = capture.toString(StandardCharsets.UTF_8);
-      assertTrue(stderr.contains("WARN") && stderr.contains("audit sink failed"),
-          "expected an audit-sink WARN entry. Captured:\n" + stderr);
-      assertTrue(stderr.contains("audit-boom"),
-          "expected the audit-sink sentinel message in the stacktrace. Captured:\n" + stderr);
-      assertTrue(stderr.contains("notification sender failed"),
-          "expected a notification-sender WARN entry. Captured:\n" + stderr);
-      assertTrue(stderr.contains("sender-boom"),
-          "expected the notification-sender sentinel message in the stacktrace. Captured:\n" + stderr);
+      assertEquals(1, countLines(stderr, "audit/sink-failure"),
+          "one throttled audit-sink WARN line. Captured:\n" + stderr);
+      assertEquals(1, countLines(stderr, "accountlifecycle/notification-failed"),
+          "one throttled notification WARN line. Captured:\n" + stderr);
+      assertTrue(stderr.contains("java.lang.IllegalStateException"), stderr);
+      assertFalse(stderr.contains("audit-boom") || stderr.contains("s3cr3t")
+          || stderr.contains("FORGED"), "no audit exception message. Captured:\n" + stderr);
+      assertFalse(stderr.contains("sender-boom"), "no sender exception message:\n" + stderr);
+      assertFalse(stderr.contains("\tat "), "no stack trace. Captured:\n" + stderr);
+      assertFalse(sentTokens.isEmpty(), "the sender saw the plain tokens");
+      for (String plain : sentTokens) {
+        assertFalse(stderr.contains(plain), "plain token in the log. Captured:\n" + stderr);
+      }
     } finally {
       System.setErr(originalErr);
     }
+  }
+
+  private static long countLines(String text, String code) {
+    return text.lines().filter(line -> line.contains(code)).count();
   }
 }

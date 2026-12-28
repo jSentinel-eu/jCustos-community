@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.audit.EmailVerificationRequested;
 import eu.jsentinel.jcustos.audit.EmailVerified;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
@@ -143,6 +144,11 @@ public final class EmailVerificationService implements HasLogger {
   private final Clock clock;
   /** ER07-B: issuing and verifying; carries the throttle when one is configured (SB17). */
   private final SingleUseTokenService<EmailVerificationToken> links;
+  /** SC065: guards the audit publications of this service. */
+  private final SafeAuditPublisher audit =
+      new SafeAuditPublisher(EmailVerificationService.class);
+  /** SC065: guards the notifications of this service. */
+  private final NotificationDispatch notifications;
   /** ER07-B (CWE-778, CWE-779): the throttled refusal audit of this instance. */
   private final LifecycleRefusalAudit<EmailVerificationRejected.Reason> refusalAudit;
 
@@ -182,6 +188,8 @@ public final class EmailVerificationService implements HasLogger {
     this.auditService = requireNonNull(auditService, "auditService must not be null");
     this.notificationSender = requireNonNull(notificationSender,
         "notificationSender must not be null");
+    this.notifications =
+        new NotificationDispatch(this.notificationSender, EmailVerificationService.class);
     this.tenant = tenant == null ? TenantId.DEFAULT : tenant;
     this.clock = requireNonNull(clock, "clock must not be null");
     SingleUseTokenService<EmailVerificationToken> base = new SingleUseTokenService<>(store,
@@ -540,32 +548,27 @@ public final class EmailVerificationService implements HasLogger {
   }
 
   private void publishRequested(Instant at, SubjectId subjectId, String email, String hash) {
-    try {
-      auditService.publish(new EmailVerificationRequested(at, subjectId.value(), email, hash));
-    } catch (RuntimeException e) {
-      // sinks must not block the flow — surface the failure for diagnostics
-      logger().warn("audit sink failed during EmailVerificationRequested publish", e);
-    }
+    // SC065 (CWE-532, CWE-779): sinks must not block the lifecycle flow; the shared guard logs
+    // the event type and the exception class only, throttled.
+    audit.publish(auditService,
+        () -> new EmailVerificationRequested(at, subjectId.value(), email, hash));
   }
 
   private void publishVerified(Instant at, SubjectId subjectId, String email, String hash) {
-    try {
-      auditService.publish(new EmailVerified(at, subjectId.value(), email, hash));
-    } catch (RuntimeException e) {
-      logger().warn("audit sink failed during EmailVerified publish", e);
-    }
+    // SC065 (CWE-532, CWE-779): sinks must not block the lifecycle flow; the shared guard logs
+    // the event type and the exception class only, throttled.
+    audit.publish(auditService,
+        () -> new EmailVerified(at, subjectId.value(), email, hash));
   }
 
   private void notify(JCustosNotification.Kind kind,
                       SubjectId subjectId,
                       Instant at,
                       Map<String, String> attributes) {
-    try {
-      notificationSender.send(new JCustosNotification(
-          kind, subjectId, tenant, at, attributes));
-    } catch (RuntimeException e) {
-      logger().warn("notification sender failed during {} dispatch", kind, e);
-    }
+    // SC065 (CWE-532): the notification carries the plain token; a failing sender is reported
+    // with the kind and the exception class only, never with its message or stack trace.
+    notifications.send(kind,
+        () -> new JCustosNotification(kind, subjectId, tenant, at, attributes));
   }
 
   /**

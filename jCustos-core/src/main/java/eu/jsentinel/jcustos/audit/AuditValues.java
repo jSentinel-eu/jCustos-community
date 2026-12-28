@@ -74,6 +74,15 @@ final class AuditValues {
     return value == null || value.isBlank() ? null : value;
   }
 
+  /**
+   * Text an operator typed that names nothing the system has confirmed - the account name given
+   * to the host command, for instance (SC066): blank becomes {@code null}, everything else is
+   * {@linkplain LogFieldScrubber#scrubAndBound scrubbed and bounded}.
+   */
+  static String optionalOperatorText(String value) {
+    return LogFieldScrubber.scrubAndBound(blankToNull(value));
+  }
+
   static String requireKeyRef(String value, String name) {
     requireNonBlank(value, name);
     if (!SecurityKeyRef.isReference(value)) {

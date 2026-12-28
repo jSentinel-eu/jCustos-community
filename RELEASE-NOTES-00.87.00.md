@@ -925,6 +925,45 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | Docs | Javadoc of `RequiresPolicyEvaluator` (class, `evaluate`, `evaluateDecision`, the new constant) and `ResourceResolution.of`; `FEATURES.md` (`@RequiresPolicy`). |
 | Tests | `RequiresPolicyEvaluatorResolverFailureTest` (8, new; real `InMemoryResourceResolverRegistry` and `InMemoryPolicyRegistry`, a resolver over ids, a collecting audit sink): `boom-1` with deny rules over `ContextPredicates` and `ResourcePredicates` is `Forbidden(resource-not-found)` with one `Denied` event (c129: granted resp. thrown before SC010); the secret and the public control documents; the allow form; the policy is not consulted; an application registry that answers no resolver and then throws is refused (before: granted); a throwing policy and a name-only registry that throws or answers `null` are `Forbidden(policy-evaluation-failed)` with one `Denied` event (before: the exception escaped); `evaluateDecision` answers `Denied`. `JCustosEnforcerPolicyFailureTest` (2, new): the same through `JCustosEnforcer.requirePolicy(.., ResourceRef)` with a bound subject. `PolicyFailureLogHygieneTest.resolverFailureIsLoggedWithoutMessageAndScrubbedId` now asserts that the policy is not consulted (`Forbidden(resource-not-found)`); the WARN line is still clean. |
 
+### The remaining audit and notification failure lines carry the exception class only and are throttled (SC065, CWE-532, CWE-117, CWE-779; completes ER33 and SL003)
+
+| Area | Change |
+|---|---|
+| Already delivered | `StoreBackedJCustosAuditService`, `CompositeAuditService` and `LoggingAuditSink` (SL003), the Vaadin management views (SC088), `StoreBackedRememberMeService` (SC051) and `MassCredentialStatusChange` (SL052, SL210) already logged the exception class only, and the first three throttled their line. |
+| `AuditEventBusListener` (`jCustos-events`), behaviour change | `events/audit-sink-failed` no longer carries the scrubbed exception message of the failing audit service - a store or a service of the host may quote the user name of the event in it - but the exception class and the event type only, like `events/audit-resolver-failed`, and appears at most once per `SafeAuditPublisher.WARNING_INTERVAL` (one minute) and listener, with the number of failures so far. |
+| `CredentialAuditPublisher` (`jCustos-core`), behaviour change | Publishes through a `SafeAuditPublisher`: `audit/sink-failure` at most once a minute with the event type and the exception class; the stack trace is no longer logged on `DEBUG` either, because it repeats the message. |
+| `PasswordResetService`, `EmailVerificationService` (`jCustos-core`, `accountlifecycle`), behaviour change | The audit publications go through a `SafeAuditPublisher` (`audit/sink-failure`, event built inside the guard). A failing `JCustosNotificationSender` is reported as the new WARN `accountlifecycle/notification-failed` with the notification kind, the number of failures so far and the exception class, at most once a minute per service. Until now both lines carried the exception with message and stack trace - a sender that renders the mail or the confirmation link into its exception wrote the plain reset or verification token into the log. |
+| Deliberate difference from the finding | The finding proposed a code `accountlifecycle/audit-failed` for the publish steps; they use the shared `audit/sink-failure` of `SafeAuditPublisher` instead, so that there is one way to report a failed audit publication (ER33-D1). |
+| Docs | Javadoc of `AuditEventBusListener`, `CredentialAuditPublisher` and the new package-private `NotificationDispatch`; `FEATURES.md` (Audit: the failure lines and their codes). |
+| Tests | `AuditEventBusListenerTenantTest`: a service that throws with a message quoting a user name, a forged log line and a secret, under 1000 events - one line, no message, no user name, no `Throwable` handed to the logger. `PasswordResetServiceTest`, `EmailVerificationServiceTest`: a throwing audit service and a sender whose exception contains the plain token, over 51 requests - one `audit/sink-failure` and one `accountlifecycle/notification-failed` line, neither message nor token nor stack trace. `CredentialVerificationObservationTest`: five verifications over a failing service give one line without the message. |
+
+### A refusal of the emergency host command names the host and the requested account (SC066, CWE-778, CWE-223)
+
+| Area | Change |
+|---|---|
+| `EmergencyAccessRejected` (`jCustos-core`, experimental) | Two optional components `host` and `requestedAccount` after `tenant`. `host` is stored like the host of `EmergencyAccessIssued` (blank becomes `null`); `requestedAccount` is the account name the operator gave, scrubbed and cut to 128 characters - a claim, not a resolved account. `subjectId` keeps naming a resolved account only. `auditFields()` writes both before `tenant`, which stays the last field; absent values are left out, so records without them keep their fields and their chain bytes. The forms with four, five and six components remain (`host` and `requestedAccount` `null`); the redemption in the web path uses them and keeps its `sessionRef`. |
+| `EmergencyAccessService` (`jCustos-admin-cli`), behaviour change | Every refusal of `issueEmergencyLink` - also `MALFORMED`, `THROTTLED`, `PUK_INVALID` and `UNAVAILABLE` before the PUK check, and `NOT_ELIGIBLE` for an account nobody has - carries the host and the requested account; the WARN `emergency/access-rejected` names the requested account as well. A name that reads as a PUK, also one with a wrong check symbol, is recorded as `<puk-shaped>` (`PUK_SHAPED_ACCOUNT`), so that a PUK typed into `--account` never reaches the log, the alarm, the SIEM or a webhook; this holds for the WARN `emergency/not-eligible: no account` as well, which until now logged the raw name - and with it a PUK that stays valid after the `NOT_ELIGIBLE` refusal. Until now the records named neither, and PUK guesses could not be tied to a node, its counter and lock-out, or to the account they aimed at. |
+| `EmergencyAccessRejectedEvent` (`jCustos-events`, experimental) | Components `host` and `requestedAccount` after `correlationId`, copied from the record; the four-component constructor remains. As defence in depth the compact constructor scrubs and bounds `requestedAccount` like the record, so an event built by hand carries no control character into the canonical payload. The metadata subject stays `unknown` until the account is resolved - the requested name never becomes the subject. |
+| Enterprise audit chain | No code change: a record of the host command adds `fields.host` and `fields.requestedAccount` to the payload; records without them keep their bytes. |
+| Docs | Javadoc of the record, the event, `EmergencyAccessService` and `EmergencyAlarm`; `docs/operations/second-factors.md` (what to watch), `docs/security/credentials/playbooks/audit-review-checklist.md`, `FEATURES.md`. |
+| Tests | `EmergencyAccessServiceTest.RefusalAttribution` (real file store, real KDF, recording audit): misread, wrong and throttled PUK, unknown account, a user store that throws (JDK proxy), a refusal after the resolution, a PUK in three spellings as the account name (record, event and the captured log), a bidi character and an over-long name; every case checks record, audit fields, alarm and bus event. The shared refusal assertion now checks the host as well. `EmergencyAccessRejectedAttributionTest` (core): field order, older forms, blank values, scrubbing and bound. `EmergencyAccessTenantCanonicalisationTest` (Enterprise): the chain payload of a host-command refusal. `MultiFactorAuditSamples` of core and events use the full form, so the existing component and canonicalisation tests cover the new components. `EmergencyAccessRejectedEventScrubTest` (events): a hand-built event is scrubbed and bounded. `EmergencyAccessRejectedLayoutCompatibilityTest` (`jCustos-persistence-eclipsestore`): a refusal stored by the released 00.86.00 in a child JVM, with its five components, loads with `tenant`, `host` and `requestedAccount` `null` and keeps its audit fields; a refusal of 00.87.00 is stored beside it and survives the reopen. |
+
+### The bootstrap token directory as anchor of trust (SC067) - already fixed by SL004
+
+| Area | Change |
+|---|---|
+| Already fixed | SL004 (commit `69a4531a`) delivered the directory rule, the second check of owner and permissions after the open, the `afterOpen` seam, the creation of a missing directory with `rwx------` and the cached process principal; `BootstrapTokenDirectoryTrustTest` covers the double swap. No change in this bundle. Not done: pinning the directory with a `SecureDirectoryStream`; the residual - the directories above the token directory are not checked - is documented in the class Javadoc. |
+
+### Session audit records reduce a raw session id (SC068) - already fixed by SL009, two follow-ups
+
+| Area | Change |
+|---|---|
+| Already fixed | SL009 (commit `be4caf1f`): the session audit records reduce a raw session id in their constructor. |
+| `AuditEventMapper` (`jCustos-events`), behaviour change | A mapped `LoginSucceeded` carries no session (`sessionId` `null`) instead of the placeholder `unknown`, which the record now reduces to one and the same `SessionRef` for every mapped sign-in and so suggested a shared session. The client address keeps `unknown`. |
+| `AuditEventStoreContract` (`jCustos-persistence-testkit`) | New contract test `storedSessionEventCarriesReferenceOnly`: a `LoginSucceeded` and a `SessionInvalidated` built with a raw id come back from the store with the reference only. Every store that implements the contract inherits it. |
+| Enterprise `AuditEventCanonicalizer` | The comment on the reduction of `sessionId` no longer says that the Vaadin adapter passes the live session id; the reduction stays as defence in depth for stored entries of earlier releases. |
+| Tests | `AuditEventBusListenerTest.mappedLoginSucceededHasNoSession`; the contract test runs in `InMemoryAuditEventStoreContractTest` and `EclipseStoreAuditEventStoreContractTest`. |
+
 ### The abuse detection counts an IPv6 client for its /64 (SL033)
 
 | Area | Change |
@@ -4836,3 +4875,21 @@ deploying, check:
   registry whose `resolveAttributes` throws or answers `null` refuses the request with
   `resource-not-found`, even when it reports no resolver for the tenant. A resolver that means
   "unknown" - or rejects an id it cannot parse - returns `Optional.empty()` instead of throwing.
+- **Audit and notification failure lines (SC065), behaviour change for log evaluations.**
+  `events/audit-sink-failed` no longer carries the exception message, and it, the
+  `audit/sink-failure` line of `CredentialAuditPublisher` and of the account lifecycle services
+  and the new `accountlifecycle/notification-failed` line (which replaces "notification sender
+  failed during ... dispatch" with a stack trace) appear at most once a minute with the number of
+  failures so far. The exception message and the stack trace of a failing audit service or
+  notification sender are no longer logged at any level: diagnose such a failure in the store,
+  service or sender itself, and keep values out of its exception messages.
+- **`EmergencyAccessRejected` and `EmergencyAccessRejectedEvent` have two more components
+  (SC066).** The constructors in use keep compiling. Code that deconstructs the records by
+  position (`case EmergencyAccessRejected(var t, var s, var r, var ref, var n, var tenant)`)
+  adds `host` and `requestedAccount`. Audit lines, SIEM rules and checks of the Enterprise chain
+  see the new fields `host` and `requestedAccount` on refusals of the host command;
+  `requestedAccount` is the operator's claim, not a resolved account. A refusal that 00.86.00
+  stored in the Eclipse Store audit store loads unchanged, with `tenant`, `host` and
+  `requestedAccount` `null`; no migration step is needed.
+- **A mapped `LoginSucceeded` has no session (SC068).** `AuditEventMapper` passes `null`
+  instead of `unknown` as `sessionId`; code that expected the placeholder checks for `null`.

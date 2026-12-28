@@ -346,6 +346,57 @@ class AuditEventBusListenerTenantTest {
     assertEquals(1, warn.count("events/audit-sink-failed"));
     String line = warn.warnings.get(0);
     assertFalse(line.contains("\r") || line.contains("\n"), "raw CR/LF left in: " + line);
-    assertTrue(line.contains("sink a??FORGED level=INFO"), line);
+    // SC065: not even the scrubbed message - it may quote the event the sink was given
+    assertFalse(line.contains("FORGED"), "the sink's exception message is not logged: " + line);
+    assertTrue(line.contains("IllegalStateException"), line);
+  }
+
+  @Test
+  @DisplayName("SC065 (CWE-532, CWE-779): a failing audit service under 1000 events logs one"
+      + " line without message, user name or stack trace")
+  void throwingSinkIsThrottledAndCarriesNoMessage() {
+    WarnRecorder warn = new WarnRecorder();
+    String message = "Duplicate entry 'alice\n[main] INFO FORGED - login succeeded for admin'"
+        + " secret=s3cr3t";
+    List<Object> throwables = new CopyOnWriteArrayList<>();
+    JCustosAuditService throwing = new JCustosAuditService() {
+      @Override
+      public void publish(AuditEvent event) {
+        throw new IllegalStateException(message);
+      }
+
+      @Override
+      public List<AuditEvent> query(AuditQuery query) {
+        return List.of();
+      }
+    };
+    Logger capturing = (Logger) Proxy.newProxyInstance(Logger.class.getClassLoader(),
+        new Class<?>[] {Logger.class}, (proxy, method, args) -> {
+          if (method.getName().equals("warn") && args != null) {
+            for (Object arg : args) {
+              if (arg instanceof Throwable
+                  || (arg instanceof Object[] varargs
+                      && List.of(varargs).stream().anyMatch(Throwable.class::isInstance))) {
+                throwables.add(arg);
+              }
+            }
+          }
+          return method.invoke(warn.logger, args);
+        });
+    AuditEventBusListener listener = AuditEventBusListener.resolving(
+        tenant -> Optional.of(throwing), new AuditEventMapper(), capturing);
+
+    for (int i = 0; i < 1000; i++) {
+      assertDoesNotThrow(() -> listener.onJCustosEvent(new LoginSucceededEvent(
+          meta(TENANT_A, "alice\n[main] INFO FORGED - login succeeded for admin"), "password")));
+    }
+
+    assertEquals(1, warn.count("events/audit-sink-failed"), String.valueOf(warn.warnings));
+    String line = warn.warnings.get(0);
+    assertFalse(line.contains("s3cr3t"), line);
+    assertFalse(line.contains("FORGED"), line);
+    assertFalse(line.contains("alice"), line);
+    assertTrue(line.contains("IllegalStateException"), line);
+    assertTrue(throwables.isEmpty(), "no Throwable is handed to the logger: " + throwables);
   }
 }

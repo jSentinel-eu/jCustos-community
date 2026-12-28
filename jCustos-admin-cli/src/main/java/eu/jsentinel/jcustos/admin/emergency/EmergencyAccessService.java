@@ -100,6 +100,15 @@ import java.util.function.Function;
  * selector of the link, never the PUK or the link token; the account name is logged only
  * through {@link LogFieldScrubber}.</p>
  *
+ * <p><strong>Attribution of refusals</strong> (SC066, since 00.87.00). The command runs outside
+ * any session or request, so the host takes the place of the correlation id: every refusal
+ * names the host ({@code host}) and the account name the operator gave
+ * ({@code requestedAccount}, scrubbed and bounded) - also the refusals before the PUK check and
+ * for an account that does not exist. {@code subjectId} stays {@code null} until the account is
+ * resolved, so a name nobody has never appears as an account. A name that reads as a PUK is
+ * recorded as {@value #PUK_SHAPED_ACCOUNT}. Until 00.87.00 the records named neither, and PUK
+ * guesses could not be tied to a node or to the account they aimed at.</p>
+ *
  * <p><strong>Tenant of the audit</strong> (SC011, since 00.87.00). Every record carries the
  * tenant it was made in and goes to the audit service of that tenant: the one
  * {@link #withTenantAudit} resolves for it, or the one service of {@link #withAudit}. An
@@ -129,6 +138,16 @@ public final class EmergencyAccessService implements HasLogger {
 
   /** Longest account name accepted. */
   public static final int MAX_ACCOUNT_NAME_LENGTH = 256;
+
+  /**
+   * What a refusal records as the requested account when the account name the operator gave
+   * reads as a PUK (SC066): a PUK typed into {@code --account} by mistake must not reach the
+   * alarm, the SIEM or a webhook.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String PUK_SHAPED_ACCOUNT = "<puk-shaped>";
 
   /**
    * Log code of a record whose audit service could not be resolved for its tenant (SC011).
@@ -385,38 +404,41 @@ public final class EmergencyAccessService implements HasLogger {
     EmergencyAttemptCounter.requireHost(host);
     requireAccountName(accountName);
     Objects.requireNonNull(presented, "presented must not be null");
+    // SC066: every refusal names the host and the account the operator asked for
+    Attempt attempt = new Attempt(tenant, host, accountName);
     Result<SecretValue, EmergencyPukFormat.Malformation> read =
         EmergencyPukFormat.canonical(presented);
     if (read instanceof Result.Failure<SecretValue, EmergencyPukFormat.Malformation> unreadable) {
-      reject(tenant, null, EmergencyAccessRejected.Reason.MALFORMED, host);
+      reject(attempt, null, EmergencyAccessRejected.Reason.MALFORMED);
       return Result.failure(new EmergencyAccessError.Malformed(unreadable.error()));
     }
     SecretValue puk = read.getOrThrow();
     try {
-      return issueWith(tenant, host, accountName, puk);
+      return issueWith(attempt, puk);
     } finally {
       puk.destroy();
     }
   }
 
-  private Result<EmergencyGrant, EmergencyAccessError> issueWith(TenantId tenant, String host,
-                                                                 String accountName,
+  private Result<EmergencyGrant, EmergencyAccessError> issueWith(Attempt attempt,
                                                                  SecretValue puk) {
+    TenantId tenant = attempt.tenant();
+    String host = attempt.host();
     Instant now = clock.instant();
     EmergencyAttemptDecision decision;
     try {
       decision = store.admitAttempt(tenant, host, now, limit);
     } catch (RuntimeException storeFailure) {
-      return refuseUnavailable(tenant, null, host, "the attempt could not be counted",
+      return refuseUnavailable(attempt, null, "the attempt could not be counted",
           storeFailure);
     }
     switch (decision) {
       case EmergencyAttemptDecision.RateLimited limited -> {
-        reject(tenant, null, EmergencyAccessRejected.Reason.THROTTLED, host);
+        reject(attempt, null, EmergencyAccessRejected.Reason.THROTTLED);
         return Result.failure(new EmergencyAccessError.Throttled(limited.retryAt(), false));
       }
       case EmergencyAttemptDecision.LockedOut locked -> {
-        reject(tenant, null, EmergencyAccessRejected.Reason.THROTTLED, host);
+        reject(attempt, null, EmergencyAccessRejected.Reason.THROTTLED);
         return Result.failure(new EmergencyAccessError.Throttled(locked.retryAt(), true));
       }
       case EmergencyAttemptDecision.Admitted ignored -> {
@@ -431,15 +453,15 @@ public final class EmergencyAccessService implements HasLogger {
       stored = store.findPuk(tenant);
       check = hasher.check(puk, stored.map(EmergencyPukRecord::pukHash));
     } catch (CredentialVerificationUnavailableException shed) {
-      return refuseUnavailable(tenant, null, host, "the KDF limiter shed the PUK check", shed);
+      return refuseUnavailable(attempt, null, "the KDF limiter shed the PUK check", shed);
     } catch (RuntimeException storeFailure) {
-      return refuseUnavailable(tenant, null, host, "the PUK could not be checked",
+      return refuseUnavailable(attempt, null, "the PUK could not be checked",
           storeFailure);
     }
     switch (check) {
       case PukCheck.Mismatch ignored -> {
         recordOutcome(tenant, host, AttemptOutcome.FAILURE);
-        reject(tenant, null, EmergencyAccessRejected.Reason.PUK_INVALID, host);
+        reject(attempt, null, EmergencyAccessRejected.Reason.PUK_INVALID);
         return Result.failure(stored.isEmpty() ? new EmergencyAccessError.NoPuk()
             : new EmergencyAccessError.PukRejected());
       }
@@ -450,7 +472,7 @@ public final class EmergencyAccessService implements HasLogger {
                 + "verified by the current password pipeline: type={} pepperKeyId={}",
             LogFieldScrubber.scrub(tenant.value()), unverifiable.reason(),
             unverifiable.pepperKeyId().map(LogFieldScrubber::scrub).orElse("-"));
-        reject(tenant, null, EmergencyAccessRejected.Reason.PUK_UNVERIFIABLE, host);
+        reject(attempt, null, EmergencyAccessRejected.Reason.PUK_UNVERIFIABLE);
         return Result.failure(new EmergencyAccessError.PukUnverifiable(unverifiable.reason(),
             unverifiable.pepperKeyId()));
       }
@@ -462,7 +484,7 @@ public final class EmergencyAccessService implements HasLogger {
     EmergencyPukRecord used = stored.orElseThrow();
 
     // the account: an administrator with a hardware requirement
-    Result<SubjectId, EmergencyAccessError> eligible = eligibleSubject(tenant, accountName, host);
+    Result<SubjectId, EmergencyAccessError> eligible = eligibleSubject(attempt);
     if (eligible instanceof Result.Failure<SubjectId, EmergencyAccessError> refused) {
       return Result.failure(refused.error());
     }
@@ -473,7 +495,7 @@ public final class EmergencyAccessService implements HasLogger {
     Result<FreshPuk, EmergencyAccessError> fresh =
         freshPuk(tenant, used.generation() + 1, now);
     if (fresh instanceof Result.Failure<FreshPuk, EmergencyAccessError> failed) {
-      reject(tenant, subject.value(), EmergencyAccessRejected.Reason.UNAVAILABLE, host);
+      reject(attempt, subject.value(), EmergencyAccessRejected.Reason.UNAVAILABLE);
       return Result.failure(failed.error());
     }
     FreshPuk next = fresh.getOrThrow();
@@ -483,7 +505,7 @@ public final class EmergencyAccessService implements HasLogger {
       RotationFailure failure = notRotated.error();
       if (failure.uncertain()) {
         // the replacement may be in effect: a PUK withheld now could be lost for good
-        reject(tenant, subject.value(), EmergencyAccessRejected.Reason.PUK_UNCERTAIN, host);
+        reject(attempt, subject.value(), EmergencyAccessRejected.Reason.PUK_UNCERTAIN);
         logger().warn("emergency/puk-uncertain: whether PUK generation {} replaced generation "
             + "{} is unknown: {}", next.issued().generation(), used.generation(),
             failure.detail());
@@ -491,13 +513,13 @@ public final class EmergencyAccessService implements HasLogger {
             failure.detail()));
       }
       next.issued().destroy();
-      reject(tenant, subject.value(), EmergencyAccessRejected.Reason.UNAVAILABLE, host);
+      reject(attempt, subject.value(), EmergencyAccessRejected.Reason.UNAVAILABLE);
       return Result.failure(unavailableError(failure.detail()));
     }
     if (!rotated.getOrThrow()) {
       // a concurrent command used the same PUK first
       next.issued().destroy();
-      reject(tenant, subject.value(), EmergencyAccessRejected.Reason.PUK_INVALID, host);
+      reject(attempt, subject.value(), EmergencyAccessRejected.Reason.PUK_INVALID);
       return Result.failure(new EmergencyAccessError.PukRejected());
     }
 
@@ -507,12 +529,12 @@ public final class EmergencyAccessService implements HasLogger {
       issued = links.issue(tenant, subject, rpId, EnrolmentLinkPurpose.EMERGENCY,
           Optional.empty(), linkTtl);
     } catch (RuntimeException storeFailure) {
-      return linkFailed(tenant, subject, host, next, "the enrolment link could not be issued ("
+      return linkFailed(attempt, subject, next, "the enrolment link could not be issued ("
           + storeFailure.getClass().getName() + ")");
     }
     if (issued instanceof Result.Failure<SingleUseTokenService.IssuedToken<EnrolmentLinkRecord>,
         IssueRefusal> refused) {
-      return linkFailed(tenant, subject, host, next, "the enrolment-link store refused the link ("
+      return linkFailed(attempt, subject, next, "the enrolment-link store refused the link ("
           + refused.error().getClass().getSimpleName() + ")");
     }
     SingleUseTokenService.IssuedToken<EnrolmentLinkRecord> link = issued.getOrThrow();
@@ -551,33 +573,34 @@ public final class EmergencyAccessService implements HasLogger {
     }
   }
 
-  private Result<SubjectId, EmergencyAccessError> eligibleSubject(TenantId tenant,
-                                                                  String accountName,
-                                                                  String host) {
+  private Result<SubjectId, EmergencyAccessError> eligibleSubject(Attempt attempt) {
+    TenantId tenant = attempt.tenant();
+    String accountName = attempt.accountName();
     Result<Optional<EmergencyAccount>, String> found;
     try {
       found = accounts.find(tenant, accountName);
     } catch (RuntimeException lookupFailure) {
-      return refuseUnavailable(tenant, null, host, "the account could not be looked up",
+      return refuseUnavailable(attempt, null, "the account could not be looked up",
           lookupFailure);
     }
     if (found == null) {
-      reject(tenant, null, EmergencyAccessRejected.Reason.UNAVAILABLE, host);
+      reject(attempt, null, EmergencyAccessRejected.Reason.UNAVAILABLE);
       return Result.failure(unavailableError("the account lookup answered null"));
     }
     if (found instanceof Result.Failure<Optional<EmergencyAccount>, String> undecided) {
-      reject(tenant, null, EmergencyAccessRejected.Reason.UNAVAILABLE, host);
+      reject(attempt, null, EmergencyAccessRejected.Reason.UNAVAILABLE);
       return Result.failure(unavailableError("the account lookup failed: " + undecided.error()));
     }
     Optional<EmergencyAccount> account = found.getOrThrow();
     if (account == null) {
-      reject(tenant, null, EmergencyAccessRejected.Reason.UNAVAILABLE, host);
+      reject(attempt, null, EmergencyAccessRejected.Reason.UNAVAILABLE);
       return Result.failure(unavailableError("the account lookup answered null"));
     }
     if (account.isEmpty()) {
+      // the recorded form, never the raw name: a PUK typed into --account must not reach the log
       logger().warn("emergency/not-eligible: no account '{}'",
-          LogFieldScrubber.scrub(accountName));
-      reject(tenant, null, EmergencyAccessRejected.Reason.NOT_ELIGIBLE, host);
+          LogFieldScrubber.scrubAndBound(attempt.recordedAccount()));
+      reject(attempt, null, EmergencyAccessRejected.Reason.NOT_ELIGIBLE);
       return Result.failure(new EmergencyAccessError.NotEligible());
     }
     EmergencyAccount admin = account.get();
@@ -587,7 +610,7 @@ public final class EmergencyAccessService implements HasLogger {
       // a conflicting policy fails closed: no emergency link
       hardwareRequirement = rule.isSuccess() && rule.getOrThrow().isHardwareRequirement();
     } catch (RuntimeException policyFailure) {
-      return refuseUnavailable(tenant, admin.subject().value(), host,
+      return refuseUnavailable(attempt, admin.subject().value(),
           "the security-key policy could not be evaluated", policyFailure);
     }
     boolean administrator = admin.permissions().contains(adminPermission);
@@ -595,7 +618,7 @@ public final class EmergencyAccessService implements HasLogger {
       logger().warn("emergency/not-eligible: subject '{}' (administration permission: {}, "
               + "hardware requirement: {})", LogFieldScrubber.scrub(admin.subject().value()),
           administrator, hardwareRequirement);
-      reject(tenant, admin.subject().value(), EmergencyAccessRejected.Reason.NOT_ELIGIBLE, host);
+      reject(attempt, admin.subject().value(), EmergencyAccessRejected.Reason.NOT_ELIGIBLE);
       return Result.failure(new EmergencyAccessError.NotEligible());
     }
     return Result.success(admin.subject());
@@ -654,29 +677,59 @@ public final class EmergencyAccessService implements HasLogger {
     }
   }
 
-  private <T> Result<T, EmergencyAccessError> linkFailed(TenantId tenant, SubjectId subject,
-                                                         String host, FreshPuk next,
-                                                         String detail) {
+  private <T> Result<T, EmergencyAccessError> linkFailed(Attempt attempt, SubjectId subject,
+                                                         FreshPuk next, String detail) {
     logger().warn("emergency/link-failed: the PUK was replaced by generation {}, but {}",
         next.issued().generation(), detail);
-    reject(tenant, subject.value(), EmergencyAccessRejected.Reason.LINK_FAILED, host);
+    reject(attempt, subject.value(), EmergencyAccessRejected.Reason.LINK_FAILED);
     return Result.failure(new EmergencyAccessError.LinkFailed(next.issued(), detail));
   }
 
   /** Audits and alarms an {@link EmergencyAccessError.Unavailable} of the link command. */
-  private <T> Result<T, EmergencyAccessError> refuseUnavailable(TenantId tenant, String subjectId,
-                                                                String host, String detail,
+  private <T> Result<T, EmergencyAccessError> refuseUnavailable(Attempt attempt, String subjectId,
+                                                                String detail,
                                                                 RuntimeException cause) {
-    reject(tenant, subjectId, EmergencyAccessRejected.Reason.UNAVAILABLE, host);
+    reject(attempt, subjectId, EmergencyAccessRejected.Reason.UNAVAILABLE);
     return unavailable(detail, cause);
   }
 
-  private void reject(TenantId tenant, String subjectId, EmergencyAccessRejected.Reason reason,
-                      String host) {
-    logger().warn("emergency/access-rejected: {} on host '{}'", reason,
-        LogFieldScrubber.scrub(host));
+  /**
+   * One run of the host command: the tenant, the host it runs on and the account name the
+   * operator gave (SC066). Every refusal of the run names all three.
+   */
+  private record Attempt(TenantId tenant, String host, String accountName) {
+
+    /**
+     * The account name as the refusal records it: the operator's claim, or
+     * {@value EmergencyAccessService#PUK_SHAPED_ACCOUNT} when it reads as a PUK - also as one
+     * with a wrong check symbol -, so that a PUK typed into {@code --account} by mistake never
+     * reaches the log, the alarm, the SIEM or a webhook.
+     */
+    String recordedAccount() {
+      SecretValue asPuk = SecretValue.ofString(accountName);
+      try {
+        Result<SecretValue, EmergencyPukFormat.Malformation> read =
+            EmergencyPukFormat.canonical(asPuk);
+        if (read.isSuccess()) {
+          read.getOrThrow().destroy();
+          return PUK_SHAPED_ACCOUNT;
+        }
+        return read instanceof Result.Failure<SecretValue, EmergencyPukFormat.Malformation> bad
+            && bad.error() == EmergencyPukFormat.Malformation.CHECK_SYMBOL_MISMATCH
+            ? PUK_SHAPED_ACCOUNT : accountName;
+      } finally {
+        asPuk.destroy();
+      }
+    }
+  }
+
+  private void reject(Attempt attempt, String subjectId, EmergencyAccessRejected.Reason reason) {
+    TenantId tenant = attempt.tenant();
+    String requested = attempt.recordedAccount();
+    logger().warn("emergency/access-rejected: {} on host '{}' for requested account '{}'", reason,
+        LogFieldScrubber.scrub(attempt.host()), LogFieldScrubber.scrubAndBound(requested));
     publish(tenant, new EmergencyAccessRejected(clock.instant(), subjectId, reason, null, 1,
-        tenant.value()));
+        tenant.value(), attempt.host(), requested));
   }
 
   /**

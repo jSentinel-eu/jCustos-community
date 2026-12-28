@@ -59,7 +59,8 @@ final class MultiFactorAuditSamples {
         new EnrolmentLinkRejected(T0, "alice", "selector-1", EnrolmentLinkRejected.Reason.values()[EnrolmentLinkRejected.Reason.values().length - 1], "sid-1", 3),
         new EmergencyAccessIssued(T0, "alice", "selector-1", LATER, "host-1"),
         new EmergencyAccessRedeemed(T0, "alice", "selector-1", 2, "sid-1"),
-        new EmergencyAccessRejected(T0, "alice", EmergencyAccessRejected.Reason.values()[EmergencyAccessRejected.Reason.values().length - 1], "sid-1", 3),
+        // SC066: the full form, so that host and requested account are covered as well
+        new EmergencyAccessRejected(T0, "alice", EmergencyAccessRejected.Reason.values()[EmergencyAccessRejected.Reason.values().length - 1], "sid-1", 3, null, "host-a", "alice"),
         new TotpEnrolled(T0, "alice", TotpAlgorithm.SHA256, 8, true, "sid-1"),
         new TotpEnrolmentRejected(T0, "alice", TotpEnrolmentRejected.Reason.values()[TotpEnrolmentRejected.Reason.values().length - 1], "sid-1", 3),
         new TotpVerified(T0, "alice", ProofUse.STEP_UP, "sid-1"),

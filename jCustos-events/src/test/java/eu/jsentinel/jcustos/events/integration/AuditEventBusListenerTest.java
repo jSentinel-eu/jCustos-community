@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -85,6 +86,15 @@ class AuditEventBusListenerTest {
     LoginSucceeded recorded = assertInstanceOf(LoginSucceeded.class, audit.events.get(0));
     assertEquals("alice", recorded.username());
     assertEquals(AT, recorded.timestamp());
+  }
+
+  @Test
+  @DisplayName("SC068: a mapped LoginSucceeded carries no session, not a reference shared by all")
+  void mappedLoginSucceededHasNoSession() {
+    LoginSucceeded first = assertInstanceOf(LoginSucceeded.class, new AuditEventMapper()
+        .toAuditEvent(new LoginSucceededEvent(meta(), "password")).orElseThrow());
+    assertNull(first.sessionId(), "the bus event names no session: " + first);
+    assertEquals("unknown", first.clientAddress());
   }
 
   @Test

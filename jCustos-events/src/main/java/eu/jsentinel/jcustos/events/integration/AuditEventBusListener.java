@@ -29,6 +29,8 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.StoreBackedJCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -78,7 +80,12 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>Audit-sink failures are isolated (Konzept §779): a throwing
  * {@link JCustosAuditService} or {@link AuditServiceResolver} is caught and
- * logged, never propagated back into the dispatch loop.
+ * logged, never propagated back into the dispatch loop. The WARN line
+ * {@code events/audit-sink-failed} names the exception class and the event
+ * type only - not the exception message, which a sink may fill with the
+ * values of the event it was given - and is logged at most once per
+ * {@link SafeAuditPublisher#WARNING_INTERVAL} with the number of failures so
+ * far (since 00.87.00, SC065, CWE-532, CWE-779).
  *
  * <p>Lives in {@code jCustos-events} (not {@code jCustos-core}) because it
  * must see both the bus event types and the core audit model, and
@@ -107,6 +114,9 @@ public final class AuditEventBusListener
   private final Logger log;
   private final AtomicLong unresolvedTenantDrops = new AtomicLong();
   private final Set<TenantId> reportedTenants = ConcurrentHashMap.newKeySet();
+  /** SC065: counts failing audit services and throttles their WARN line. */
+  private final RateLimitedWarning sinkFailures =
+      new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
 
   /**
    * Single-tenant wiring: audits the events of the tenant the service is bound
@@ -275,9 +285,14 @@ public final class AuditEventBusListener
     try {
       service.get().publish(audit.get());
     } catch (RuntimeException sinkFailure) {
-      log.warn("events/audit-sink-failed: {} while auditing {} ({})",
-          sinkFailure.getClass().getSimpleName(), event.eventType().value(),
-          LogFieldScrubber.scrubMessage(sinkFailure.getMessage()));
+      // SC065 (CWE-532, CWE-117, CWE-779): the exception class only, like the resolver failure
+      // above - the message may quote the event the service was given - and throttled, because
+      // the event rate is set by whoever triggers the events.
+      String failure = sinkFailure.getClass().getSimpleName();
+      String eventType = event.eventType().value();
+      sinkFailures.occurred(failed -> log.warn(
+          "events/audit-sink-failed: {} while auditing {} ({} failed audit(s) so far)",
+          failure, eventType, failed));
     }
   }
 

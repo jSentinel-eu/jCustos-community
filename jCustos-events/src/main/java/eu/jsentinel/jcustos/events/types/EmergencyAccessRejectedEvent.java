@@ -26,6 +26,7 @@ package eu.jsentinel.jcustos.events.types;
  */
 
 import eu.jsentinel.jcustos.audit.EmergencyAccessRejected;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.events.api.EventMetadata;
@@ -47,6 +48,14 @@ import java.util.Objects;
  *                   record names, or {@code null}; never a raw session identifier
  * @param correlationId the correlation id of the request the audit record was made in, or
  *                      {@code null} outside a request
+ * @param host the value of {@link EmergencyAccessRejected#host()}: the host the host command
+ *             ran on, or {@code null} for a refusal outside the host command (SC066, since
+ *             00.87.00)
+ * @param requestedAccount the value of {@link EmergencyAccessRejected#requestedAccount()}: the
+ *                         account name the operator gave, a claim, not a resolved account; it
+ *                         never becomes the subject of the metadata and is
+ *                         {@linkplain LogFieldScrubber#scrubAndBound scrubbed and bounded} here
+ *                         as well (SC066, since 00.87.00)
  * @since 00.86.00
  */
 @ExperimentalJCustosApi
@@ -54,7 +63,9 @@ public record EmergencyAccessRejectedEvent(
     EventMetadata metadata,
     String reason,
     String sessionRef,
-    String correlationId)
+    String correlationId,
+    String host,
+    String requestedAccount)
     implements JCustosEvent {
 
   public static final EventType TYPE = EventType.of("EmergencyAccessRejected");
@@ -65,6 +76,26 @@ public record EmergencyAccessRejectedEvent(
     // whoever built it; SessionRef.of is idempotent.
     sessionRef = sessionRef == null || sessionRef.isBlank() ? null : SessionRef.of(sessionRef);
     correlationId = correlationId == null || correlationId.isBlank() ? null : correlationId;
+    host = host == null || host.isBlank() ? null : host;
+    // SC066, defence in depth: an event built by hand gets the same treatment as the audit
+    // record, so no control character reaches the canonical payload or the SIEM; idempotent for
+    // an event made by from()
+    requestedAccount = requestedAccount == null || requestedAccount.isBlank()
+        ? null : LogFieldScrubber.scrubAndBound(requestedAccount);
+  }
+
+  /**
+   * An event without host and requested account, the form of 00.86.00.
+   *
+   * @param metadata see the record description
+   * @param reason see the record description
+   * @param sessionRef see the record description
+   * @param correlationId see the record description
+   * @since 00.87.00
+   */
+  public EmergencyAccessRejectedEvent(EventMetadata metadata, String reason, String sessionRef,
+                                      String correlationId) {
+    this(metadata, reason, sessionRef, correlationId, null, null);
   }
 
   /**
@@ -82,7 +113,9 @@ public record EmergencyAccessRejectedEvent(
     return new EmergencyAccessRejectedEvent(metadata,
         audit.reason().name(),
         audit.sessionRef(),
-        correlationId);
+        correlationId,
+        audit.host(),
+        audit.requestedAccount());
   }
 
   @Override

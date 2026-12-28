@@ -21,6 +21,8 @@ import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditEventStore;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.LoginSucceeded;
+import eu.jsentinel.jcustos.audit.SessionInvalidated;
+import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -30,6 +32,7 @@ import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -57,6 +60,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * count it read, or that copies its list and writes the copy back without a
  * lock, passes the sequential tests and fails it: it loses an event of the
  * trail or gives two events one id.
+ * <p>
+ * Session references (SC068, since 00.87.00): a session audit record built with
+ * a raw session id is stored and returned with its {@link SessionRef} only
+ * ({@code storedSessionEventCarriesReferenceOnly}). The records reduce at
+ * construction; a store that rebuilds them from raw columns must keep the
+ * reference, never write back a credential.
  */
 @DisplayName("AuditEventStore — contract")
 public interface AuditEventStoreContract {
@@ -97,6 +106,31 @@ public interface AuditEventStoreContract {
     assertTrue(envelope.id() != null && !envelope.id().isBlank());
     assertEquals(TenantId.DEFAULT, envelope.tenant());
     assertEquals(event, envelope.event());
+  }
+
+  @Test
+  @DisplayName("SC068 (JS-SEC-117, CWE-532): a stored session event carries the session reference"
+      + " only")
+  default void storedSessionEventCarriesReferenceOnly() {
+    AuditEventStore store = newStore();
+    String raw = "JSESSIONID-raw-contract-0123456789abcdef";
+    Instant at = Instant.parse("2026-01-01T00:00:00Z");
+    store.append(TenantId.DEFAULT, new LoginSucceeded(at, "alice", "127.0.0.1", raw));
+    store.append(TenantId.DEFAULT, new SessionInvalidated(at.plusSeconds(1), "alice", raw,
+        "logout"));
+
+    List<AuditEnvelope> stored = store.query(TenantId.DEFAULT, AuditQuery.all());
+    assertEquals(2, stored.size());
+    String reference = SessionRef.of(raw);
+    for (AuditEnvelope envelope : stored) {
+      String sessionId = switch (envelope.event()) {
+        case LoginSucceeded login -> login.sessionId();
+        case SessionInvalidated invalidated -> invalidated.sessionId();
+        default -> throw new AssertionError("unexpected event " + envelope.event().getClass());
+      };
+      assertEquals(reference, sessionId, "the store returned more than the session reference");
+      assertFalse(envelope.toString().contains(raw), "raw session id returned: " + envelope);
+    }
   }
 
   @Test

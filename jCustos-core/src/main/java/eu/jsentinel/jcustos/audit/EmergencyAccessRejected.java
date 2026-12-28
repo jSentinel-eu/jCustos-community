@@ -29,15 +29,33 @@ import java.util.SequencedMap;
  * share the sealed group {@link MultiFactorAuditEvent}; the record carries no secret, no raw
  * credential id and no plain token.</p>
  *
+ * <p>A refusal of the host command ({@code jcustos-admin emergency-enrolment}) runs outside any
+ * web session or request, so it has neither a {@code sessionRef} nor a correlation id. As in
+ * {@link EmergencyAccessIssued}, the {@code host} takes their place: the attempt counter and the
+ * lock-out are kept per tenant and host, and the host is what ties the refusals of one node to
+ * each other and to its lock-out. Beside it the record names the account the operator asked
+ * for ({@code requestedAccount}) - on every refusal of the host command, also before the PUK is
+ * checked and when no such account exists. It is the operator's claim, not a resolved account;
+ * {@code subjectId} keeps naming a resolved account only (SC066, since 00.87.00). Refusals of
+ * the redemption in the web path carry their {@code sessionRef} and neither of the two.</p>
+ *
  * @param timestamp UTC creation time; non-null
- * @param subjectId the account concerned, or {@code null} when it could not be determined; a
- *                  blank value is stored as {@code null}
+ * @param subjectId the resolved account concerned, or {@code null} when no account was resolved
+ *                  (yet); a blank value is stored as {@code null}
  * @param reason why the attempt was refused; non-null
  * @param sessionRef the session or sign-in transaction; a raw identifier is reduced to its
  *                   {@link SessionRef} in the constructor; {@code null} when there is none
  * @param refusals refusals the event stands for (bounded audit, CWE-779); at least one
  * @param tenant the tenant the attempt was made in, or {@code null} for a record made before
  *               00.87.00; a blank value is stored as {@code null} (SC011, since 00.87.00)
+ * @param host the host the host command ran on, or {@code null} for a refusal outside the host
+ *             command; it takes the place of the correlation id, as in
+ *             {@link EmergencyAccessIssued}; a blank value is stored as {@code null} (SC066,
+ *             since 00.87.00)
+ * @param requestedAccount the account name the operator gave, as a claim of the operator, not a
+ *                         resolved account; control and format characters are replaced and the
+ *                         value is cut to {@value LogFieldScrubber#MAX_BOUNDED_LENGTH}
+ *                         characters; {@code null} when none was given (SC066, since 00.87.00)
  * @since 00.86.00
  */
 @ExperimentalJCustosApi
@@ -47,7 +65,9 @@ public record EmergencyAccessRejected(
     Reason reason,
     String sessionRef,
     int refusals,
-    String tenant
+    String tenant,
+    String host,
+    String requestedAccount
 ) implements MultiFactorAuditEvent {
 
   /**
@@ -111,6 +131,31 @@ public record EmergencyAccessRejected(
     sessionRef = AuditValues.sessionRef(sessionRef);
     AuditValues.requireAtLeast(refusals, 1, "refusals");
     tenant = AuditValues.blankToNull(tenant);
+    // SC066: the same treatment as EmergencyAccessIssued, so both records carry the same host
+    host = AuditValues.blankToNull(host);
+    requestedAccount = AuditValues.optionalOperatorText(requestedAccount);
+  }
+
+  /**
+   * Refusals without host and requested account, the form of 00.87.00 before SC066 - used by
+   * the redemption in the web path, which has a {@code sessionRef} instead.
+   *
+   * @param timestamp see the record description
+   * @param subjectId see the record description
+   * @param reason see the record description
+   * @param sessionRef see the record description
+   * @param refusals see the record description
+   * @param tenant see the record description
+   * @since 00.87.00
+   */
+  public EmergencyAccessRejected(
+      Instant timestamp,
+      String subjectId,
+      Reason reason,
+      String sessionRef,
+      int refusals,
+      String tenant) {
+    this(timestamp, subjectId, reason, sessionRef, refusals, tenant, null, null);
   }
 
   /**
@@ -128,7 +173,7 @@ public record EmergencyAccessRejected(
       Reason reason,
       String sessionRef,
       int refusals) {
-    this(timestamp, subjectId, reason, sessionRef, refusals, null);
+    this(timestamp, subjectId, reason, sessionRef, refusals, null, null, null);
   }
 
   /**
@@ -144,7 +189,7 @@ public record EmergencyAccessRejected(
       String subjectId,
       Reason reason,
       String sessionRef) {
-    this(timestamp, subjectId, reason, sessionRef, 1, null);
+    this(timestamp, subjectId, reason, sessionRef, 1, null, null, null);
   }
 
   @Override
@@ -154,6 +199,9 @@ public record EmergencyAccessRejected(
         .put("reason", reason)
         .put("sessionRef", sessionRef)
         .put("refusals", refusals)
+        // SC066: absent outside the host command, so records without them keep their fields
+        .put("host", host)
+        .put("requestedAccount", requestedAccount)
         // SC011: last, so that the principal stays first and the former order is kept
         .put("tenant", tenant)
         .build();
