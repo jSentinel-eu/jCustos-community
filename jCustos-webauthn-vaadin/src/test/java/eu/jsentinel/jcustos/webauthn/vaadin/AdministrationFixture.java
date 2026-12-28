@@ -238,8 +238,8 @@ final class AdministrationFixture {
 
     @Override
     protected java.util.Optional<String> enrolmentUrlOf(String token) {
-      return java.util.Optional.of("https://example.com/test/s6-enrolment?"
-          + EnrolmentLinkView.QUERY_PARAMETER + "=" + token);
+      // SC090: the fragment form, which no request line and no Referer carries
+      return java.util.Optional.of(EnrolmentLinkView.linkUrl(ENROLMENT_ROUTE_URL, token));
     }
   }
 
@@ -251,6 +251,9 @@ final class AdministrationFixture {
       super(AdminView.fixture.administration, AdminView.fixture.ceremonies);
     }
   }
+
+  /** The absolute URL of the page behind the link. */
+  static final String ENROLMENT_ROUTE_URL = "https://example.com/test/s6-enrolment";
 
   /** The page behind the link. */
   @Route("test/s6-enrolment")

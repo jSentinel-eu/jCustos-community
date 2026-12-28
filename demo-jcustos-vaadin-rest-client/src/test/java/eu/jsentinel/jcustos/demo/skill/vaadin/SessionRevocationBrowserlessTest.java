@@ -297,6 +297,13 @@ class SessionRevocationBrowserlessTest extends BrowserlessTest {
     VaadinSession.setCurrent(adminSession);
     adminSession.getLockInstance().lock();
     try {
+      if (adminSession.getAttribute(RestBackendClient.TOKEN_SESSION_KEY) == null) {
+        // SC092: the administrator's permissions come from the backend's whoami of this token
+        String adminToken = backend.issueAdminToken();
+        adminSession.setAttribute(RestBackendClient.TOKEN_SESSION_KEY, adminToken);
+        JCustosServiceResolver.tokenCredentialStore().bind(
+            new eu.jsentinel.jcustos.credential.propagation.BearerToken(adminToken));
+      }
       SubjectStores.subjectStore().setCurrentSubject(ADMIN, User.class);
       return action.get();
     } finally {

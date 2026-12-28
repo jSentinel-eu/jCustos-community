@@ -31,9 +31,11 @@ import com.vaadin.flow.i18n.LocaleChangeObserver;
 import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
+import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
+import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.LockoutInfo;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptAdministration;
@@ -77,11 +79,22 @@ import static java.util.Objects.requireNonNull;
  *   }
  * }</pre>
  *
- * <p><strong>Who may unlock.</strong> As with {@link SessionManagementView}, a hidden or disabled
- * button is not a security boundary. The two-argument constructor takes a {@link Requirement};
- * when it is non-empty the Unlock handler re-checks the current subject against it and audits a
- * refused attempt as {@code AccessDenied}. An unlock is always attributed: without a resolvable
- * current subject the policy refuses it with {@link UnlockError.MissingActor}.
+ * <p><strong>Who may see and unlock (since 00.87.00, SC092, CWE-862, CWE-1188).</strong> As with
+ * {@link SessionManagementView}, a hidden or disabled button is not a security boundary. The view
+ * checks a {@link Requirement} itself, for the listing and for every unlock: the one-argument
+ * constructor uses {@link #DEFAULT_REQUIREMENT}, the permission
+ * {@value LoginAttemptAdministration#PERMISSION}, so that a subclass whose route lacks its own
+ * security annotation still shows nothing and lifts nothing for a visitor without the
+ * permission. A refused listing leaves the grid empty, shows a notice and is audited once per view
+ * as {@code AccessDenied} ({@code lockout-management:requirement-not-met target=listing}); a refused
+ * unlock is audited as well. The class itself carries
+ * {@code @RequiresPermission(LoginAttemptAdministration.PERMISSION)}, which a subclass without a
+ * restriction of its own inherits for the navigation; a subclass that declares its own restriction
+ * keeps it. Until 00.86.00 the one-argument constructor used {@link Requirement#none()} and the
+ * listing was never checked. Passing {@link Requirement#none()} to a constructor with a
+ * requirement switches the view's own check off; do that only behind a route whose own security
+ * annotation is the boundary. An unlock is always attributed: without a resolvable current subject
+ * the policy refuses it with {@link UnlockError.MissingActor}.
  *
  * <p><strong>Tenant scope (since 00.87.00, SC013, CWE-639, CWE-668).</strong> The permission
  * names no tenant, so the view keeps the administrator to a tenant itself, with the
@@ -124,10 +137,24 @@ import static java.util.Objects.requireNonNull;
  * @since 00.84.30
  */
 @ExperimentalJCustosApi
+@RequiresPermission(LoginAttemptAdministration.PERMISSION)
 public class LockoutManagementView extends Composite<VerticalLayout> implements HasLogger {
 
   /** The most lockouts the grid lists: {@value}. */
   public static final int MAX_LISTED_LOCKOUTS = 500;
+
+  /**
+   * The requirement of the one-argument constructor (SC092): the permission
+   * {@value LoginAttemptAdministration#PERMISSION}, checked for the listing and for every unlock.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final Requirement DEFAULT_REQUIREMENT =
+      Requirement.permission(new PermissionName(LoginAttemptAdministration.PERMISSION));
+
+  /** SC092: the target a refused listing is audited with, {@code <reason> target=listing}. */
+  static final String LISTING_TARGET = "listing";
 
   /** Resource name the unlock guard audits under. */
   static final String AUDIT_ROUTE = "lockout-management";
@@ -185,6 +212,15 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
    */
   @ExperimentalJCustosApi
   public static final String KEY_STATUS_REFUSED_TENANT = "jcustos.lockout.status.refused-tenant";
+  /**
+   * Translation key of the notice of a view whose requirement the current subject does not meet
+   * (SC092), in place of the grid's rows; fallback "You lack the permission to see the
+   * lockouts.".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_LISTING_REFUSED = "jcustos.lockout.listing-refused";
   /** Translation key of the scope column header; fallback "Scope". */
   public static final String KEY_COLUMN_SCOPE = "jcustos.lockout.column.scope";
   /** Translation key of the tenant column header; fallback "Tenant". */
@@ -247,6 +283,8 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
       + "or the lockouts are not kept per tenant, so no lockouts are listed.";
   private static final String FALLBACK_STATUS_REFUSED_TENANT =
       "Unlock refused: the lockout does not belong to your tenant.";
+  private static final String FALLBACK_LISTING_REFUSED =
+      "You lack the permission to see the lockouts.";
   private static final String FALLBACK_COLUMN_SCOPE = "Scope";
   private static final String FALLBACK_COLUMN_TENANT = "Tenant";
   private static final String FALLBACK_COLUMN_USER = "User";
@@ -270,6 +308,10 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   private final Span status = new Span();
   private final Span notice = new Span();
   private boolean tenantUnresolved;
+  /** SC092: the current subject did not meet the requirement at the last refresh. */
+  private boolean listingRefused;
+  /** SC092: the refused listing of this view has been audited; once per view. */
+  private boolean listingRefusalAudited;
   private final Title title = new Title();
   private final Paragraph description = new Paragraph();
   private Grid.Column<LockoutInfo> scopeColumn;
@@ -284,28 +326,33 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   private Grid.Column<LockoutInfo> actionColumn;
 
   /**
-   * Creates a view without a view-level unlock guard, limited to the administrator's tenant
-   * ({@link SessionManagementScope#currentTenant()}, SC013; until 00.86.00 every tenant), which
-   * refuses an administrator of the default tenant; a single-tenant application uses the
-   * constructor with {@link SessionManagementScope#currentTenantAllowingDefault()}. Protect the
-   * route with {@code @RequiresPermission(LoginAttemptAdministration.PERMISSION)}.
+   * Creates a view whose listing and unlocks need the permission
+   * {@value LoginAttemptAdministration#PERMISSION} of the current subject
+   * ({@link #DEFAULT_REQUIREMENT}, SC092; until 00.86.00 no view-level check), limited to the
+   * administrator's tenant ({@link SessionManagementScope#currentTenant()}, SC013; until 00.86.00
+   * every tenant), which refuses an administrator of the default tenant; a single-tenant
+   * application uses the constructor with
+   * {@link SessionManagementScope#currentTenantAllowingDefault()}. Protect the route with
+   * {@code @RequiresPermission(LoginAttemptAdministration.PERMISSION)} all the same.
    *
    * @param administration the administration of the resolved login-attempt policy; non-null
    */
   public LockoutManagementView(LoginAttemptAdministration administration) {
-    this(administration, Requirement.none());
+    this(administration, DEFAULT_REQUIREMENT);
   }
 
   /**
-   * Creates a view whose Unlock handler re-checks {@code requirement} against the current
-   * subject before it unlocks, limited to the administrator's tenant
+   * Creates a view that checks {@code requirement} against the current subject before it lists
+   * the lockouts (SC092) and before every unlock, limited to the administrator's tenant
    * ({@link SessionManagementScope#currentTenant()}, SC013; until 00.86.00 every tenant), which
    * refuses an administrator of the default tenant; a single-tenant application uses the
    * constructor with {@link SessionManagementScope#currentTenantAllowingDefault()}.
    *
    * @param administration the administration of the resolved login-attempt policy; non-null
-   * @param requirement    roles and permissions a subject must hold to unlock; non-null,
-   *                       {@link Requirement#none()} disables the guard
+   * @param requirement    roles and permissions a subject must hold to see and lift the
+   *                       lockouts; non-null. {@link Requirement#none()} disables the view's own
+   *                       check - allowed only behind a route whose own security annotation is
+   *                       the boundary
    */
   public LockoutManagementView(LoginAttemptAdministration administration,
                                Requirement requirement) {
@@ -313,13 +360,14 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   }
 
   /**
-   * Creates a view over the lockouts of {@code scope} whose Unlock handler re-checks
-   * {@code requirement} and the tenant of the row before it unlocks (SC013).
+   * Creates a view over the lockouts of {@code scope} that checks {@code requirement} before it
+   * lists them (SC092) and {@code requirement} and the tenant of the row before it unlocks (SC013).
    *
    * @param administration the administration of the resolved login-attempt policy; non-null
-   * @param requirement    roles and permissions a subject must hold to unlock; non-null,
-   *                       {@link Requirement#none()} disables the role guard, never the tenant
-   *                       check
+   * @param requirement    roles and permissions a subject must hold to see and lift the
+   *                       lockouts; non-null, {@link Requirement#none()} disables the view's own
+   *                       role check - allowed only behind a route whose own security annotation
+   *                       is the boundary - never the tenant check
    * @param scope          whose lockouts the view lists and may lift; non-null
    * @since 00.87.00 (experimental, as the view)
    */
@@ -369,8 +417,12 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   }
 
   private void applyNotice() {
-    notice.setText(tenantUnresolved ? tr(KEY_TENANT_UNRESOLVED, FALLBACK_TENANT_UNRESOLVED) : "");
-    notice.setVisible(tenantUnresolved);
+    if (listingRefused) {
+      notice.setText(tr(KEY_LISTING_REFUSED, FALLBACK_LISTING_REFUSED));
+    } else {
+      notice.setText(tenantUnresolved ? tr(KEY_TENANT_UNRESOLVED, FALLBACK_TENANT_UNRESOLVED) : "");
+    }
+    notice.setVisible(listingRefused || tenantUnresolved);
   }
 
   private String tr(String key, String fallback, Object... params) {
@@ -433,7 +485,8 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   /**
    * Lifts the lockout of {@code info} - on the sign-in path of {@code info} only - if the
    * current subject satisfies the requirement this view
-   * was constructed with and, in a tenant scope, {@code info} belongs to the administrator's
+   * was constructed with ({@link #DEFAULT_REQUIREMENT} for the one-argument constructor) and, in
+   * a tenant scope, {@code info} belongs to the administrator's
    * tenant (SC013), attributing the unlock to that subject. A refused attempt is audited as
    * {@code AccessDenied} and changes nothing; since 00.87.00 (SL216) the event names the acting
    * subject, as far as it can be resolved, and its reason carries the lockout:
@@ -445,15 +498,10 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
    */
   final Optional<Result<UnlockOutcome, UnlockError>> unlockIfAllowed(LockoutInfo info) {
     requireNonNull(info, "info must not be null");
-    if (!requirement.isEmpty()) {
-      boolean allowed = SecuredVisibility.currentJCustosView()
-          .map(v -> SecuredVisibility.isAllowed(requirement, v.roles(), v.permissions()))
-          .orElse(false);
-      if (!allowed) {
-        auditRefusedUnlock(REASON_REQUIREMENT_NOT_MET, info);
-        status.setText(tr(KEY_STATUS_REFUSED, FALLBACK_STATUS_REFUSED));
-        return Optional.empty();
-      }
+    if (!permitted()) {
+      auditRefusedUnlock(REASON_REQUIREMENT_NOT_MET, info);
+      status.setText(tr(KEY_STATUS_REFUSED, FALLBACK_STATUS_REFUSED));
+      return Optional.empty();
     }
     String actor = CurrentSubject.currentJCustosSubject()
         .map(JCustosSubject::subjectId)
@@ -478,6 +526,26 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   }
 
   /**
+   * Whether the current subject meets the requirement (SC092): an empty requirement admits every
+   * caller, otherwise the roles and permissions of the current subject decide; a subject that
+   * cannot be resolved, or a lookup that fails, is refused (fail closed).
+   */
+  private boolean permitted() {
+    if (requirement.isEmpty()) {
+      return true;
+    }
+    try {
+      return SecuredVisibility.currentJCustosView()
+          .map(v -> SecuredVisibility.isAllowed(requirement, v.roles(), v.permissions()))
+          .orElse(false);
+    } catch (RuntimeException lookupFailure) {
+      logger().warn("lockout-management: the roles and permissions of the current subject could "
+          + "not be resolved ({}); access is refused", lookupFailure.getClass().getName());
+      return false;
+    }
+  }
+
+  /**
    * The tenant a tenant-scoped view serves: the administrator's, when it can be resolved, is not
    * the default tenant - unless the scope {@link SessionManagementScope#allowsDefaultTenant()
    * allows it} (SB69) - and the administration keeps its counters per tenant, or the tenant is
@@ -495,12 +563,16 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
    * can be resolved), with the lockout appended to the reason - {@link #targetOf(LockoutInfo)}.
    */
   private void auditRefusedUnlock(String reason, LockoutInfo target) {
+    auditRefusal(reason, targetOf(target));
+  }
+
+  private void auditRefusal(String reason, String target) {
     String actor = SecuredVisibility.actingSubjectId().orElse(null);
     // SC088 (CWE-778, CWE-532): the shared audit guard - a lost event is reported as
     // audit/sink-failure with the exception class only, never its message, which may name the
     // account (SL210)
     AUDIT.publish(null, () -> new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE,
-        SecuredVisibility.reasonWithTarget(reason, targetOf(target))));
+        SecuredVisibility.reasonWithTarget(reason, target)));
   }
 
   /** Test seam (SC088): the publisher of the refused unlock's {@code AccessDenied}. */
@@ -538,10 +610,20 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   /**
    * Re-reads the lockouts of the scope and rebinds the grid: the lockouts of the
    * administrator's tenant, or of every tenant for {@link SessionManagementScope#allTenants()}. A
-   * tenant scope whose tenant cannot be resolved shows an empty grid and a notice (SC013).
+   * tenant scope whose tenant cannot be resolved shows an empty grid and a notice (SC013). A
+   * current subject that does not meet the requirement sees an empty grid and a notice; the
+   * administration is not asked, and the first such refusal of the view is audited (SC092).
    */
   public final void refresh() {
-    if (scope.isAllTenants()) {
+    listingRefused = !permitted();
+    if (listingRefused) {
+      tenantUnresolved = false;
+      grid.setItems(List.of());
+      if (!listingRefusalAudited) {
+        listingRefusalAudited = true;
+        auditRefusal(REASON_REQUIREMENT_NOT_MET, LISTING_TARGET);
+      }
+    } else if (scope.isAllTenants()) {
       tenantUnresolved = false;
       grid.setItems(administration.lockouts(MAX_LISTED_LOCKOUTS));
     } else {

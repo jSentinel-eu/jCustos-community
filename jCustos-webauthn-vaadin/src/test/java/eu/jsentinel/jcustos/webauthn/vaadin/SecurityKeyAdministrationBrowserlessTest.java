@@ -51,6 +51,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -140,18 +141,26 @@ class SecurityKeyAdministrationBrowserlessTest extends BrowserlessTest {
     click(SecurityKeyAdministrationView.BTN_CONFIRM_ID);
   }
 
-  /** The token of the link the administration view shows. */
+  /** The token of the link the administration view shows (SC090: in the fragment). */
   private static String shownToken() {
     String line = text(SecurityKeyAdministrationView.LINK_ID);
-    int at = line.indexOf(EnrolmentLinkView.QUERY_PARAMETER + "=");
+    String marker = "#" + EnrolmentLinkView.FRAGMENT_PARAMETER + "=";
+    int at = line.indexOf(marker);
     assertTrue(at > 0, line);
-    return line.substring(at + EnrolmentLinkView.QUERY_PARAMETER.length() + 1);
+    return URLDecoder.decode(line.substring(at + marker.length()), StandardCharsets.UTF_8);
   }
 
+  /**
+   * Opens the page as a browser opens the link of the fragment form (SC090): the request carries
+   * no token; the page asks the browser for the fragment, which answers {@code #token=...}.
+   */
   private EnrolmentLinkView openEnrolment(String token) {
-    navigate("test/s6-enrolment?" + EnrolmentLinkView.QUERY_PARAMETER + "="
-        + URLEncoder.encode(token, StandardCharsets.UTF_8),
-        AdministrationFixture.EnrolmentView.class);
+    navigate("test/s6-enrolment", AdministrationFixture.EnrolmentView.class);
+    PendingJavaScriptInvocation read = SecurityKeyFixture.fragmentRead();
+    assertTrue(read.getInvocation().getExpression().contains("history.replaceState"),
+        "the token leaves the address bar and the history");
+    answer(read, "#" + EnrolmentLinkView.FRAGMENT_PARAMETER + "="
+        + URLEncoder.encode(token, StandardCharsets.UTF_8));
     return (EnrolmentLinkView) UI.getCurrent().getCurrentView();
   }
 
@@ -259,7 +268,8 @@ class SecurityKeyAdministrationBrowserlessTest extends BrowserlessTest {
     assertTrue(fixture.keysOf("alice").isEmpty());
     String link = text(SecurityKeyAdministrationView.LINK_ID);
     assertTrue(link.startsWith("Enrolment link, valid once until "), link);
-    assertTrue(link.contains("https://example.com/test/s6-enrolment?token="), link);
+    assertTrue(link.contains("https://example.com/test/s6-enrolment#token="), link);
+    assertFalse(link.contains("?"), "SC090: no token in the query: " + link);
     assertTrue(text(SecurityKeyAdministrationView.STATUS_ID).contains("An enrolment link is open "
         + "until"), text(SecurityKeyAdministrationView.STATUS_ID));
     SecurityKeysReset reset = audit.single(SecurityKeysReset.class);
@@ -319,7 +329,7 @@ class SecurityKeyAdministrationBrowserlessTest extends BrowserlessTest {
     assertEquals(1, audit.all(StepUpSatisfied.class).size());
     assertTrue(fixture.keysOf("bob").isEmpty(), "the pending reset runs after the confirmation");
     assertEquals("1 security key(s) were reset.", text(SecurityKeyAdministrationView.MESSAGE_ID));
-    assertTrue(text(SecurityKeyAdministrationView.LINK_ID).contains("token="));
+    assertTrue(text(SecurityKeyAdministrationView.LINK_ID).contains("#token="));
   }
 
   @Test
@@ -440,11 +450,6 @@ class SecurityKeyAdministrationBrowserlessTest extends BrowserlessTest {
 
     openEnrolment(token);
 
-    List<String> sent = UI.getCurrent().getInternals().dumpPendingJavaScriptInvocations().stream()
-        .map(call -> call.getInvocation().getExpression()).toList();
-    assertTrue(sent.stream().anyMatch(js -> js.contains("replaceState")
-            || js.contains("vaadin-navigate") && js.contains("replace: true")),
-        "the token leaves the address bar and the history: " + sent);
     assertTrue(text(EnrolmentLinkView.INTRO_ID).startsWith("Set up the security keys of dave."),
         text(EnrolmentLinkView.INTRO_ID));
     assertFalse(find(PasswordField.class, EnrolmentLinkView.PF_PASSWORD_ID).orElseThrow()

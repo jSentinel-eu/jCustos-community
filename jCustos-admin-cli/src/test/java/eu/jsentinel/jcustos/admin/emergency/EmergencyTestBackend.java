@@ -258,7 +258,9 @@ public final class EmergencyTestBackend implements EmergencyAccessBackend {
 
   @Override
   public Optional<String> enrolmentUrlOf(String token) {
-    return Optional.of("https://" + RP_ID + "/enrolment?token=" + token);
+    // SC090: the fragment form - a browser sends no fragment, so no access log sees the token
+    return Optional.of("https://" + RP_ID + "/enrolment#token="
+        + java.net.URLEncoder.encode(token, java.nio.charset.StandardCharsets.UTF_8));
   }
 
   @Override

@@ -182,6 +182,22 @@ final class SecurityKeyFixture {
     return calls.getFirst();
   }
 
+  /**
+   * The call that reads the fragment of the address on the enrolment page (SC090); fails when
+   * there is none.
+   */
+  static PendingJavaScriptInvocation fragmentRead() {
+    List<PendingJavaScriptInvocation> calls =
+        UI.getCurrent().getInternals().dumpPendingJavaScriptInvocations().stream()
+            .filter(call -> call.getInvocation().getExpression()
+                .contains(EnrolmentLinkView.READ_FRAGMENT_SCRIPT))
+            .toList();
+    if (calls.size() != 1) {
+      throw new AssertionError("expected one call that reads the fragment, found " + calls.size());
+    }
+    return calls.getFirst();
+  }
+
   /** The options JSON the bridge call hands to {@code navigator.credentials}. */
   static String optionsOf(PendingJavaScriptInvocation call) {
     return call.getInvocation().getParameters().stream()

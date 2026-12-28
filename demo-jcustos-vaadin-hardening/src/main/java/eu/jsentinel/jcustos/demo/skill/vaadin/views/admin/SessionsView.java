@@ -1,7 +1,6 @@
 package eu.jsentinel.jcustos.demo.skill.vaadin.views.admin;
 
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
-import eu.jsentinel.jcustos.components.SecuredVisibility;
 import eu.jsentinel.jcustos.components.SessionManagementScope;
 import eu.jsentinel.jcustos.components.SessionManagementView;
 import eu.jsentinel.jcustos.session.SessionRecord;
@@ -39,6 +38,12 @@ import eu.jsentinel.jcustos.demo.skill.vaadin.views.MainLayout;
  * another tenant. An operator view over every tenant passes
  * {@link SessionManagementScope#allTenants()} instead.
  *
+ * <p>The permission {@link SessionManagementView#PERMISSION}
+ * ({@code admin:sessions}) is checked twice: by the route annotation on
+ * navigation, and by {@link SessionManagementView#DEFAULT_REQUIREMENT} on
+ * the server for the listing and every revoke (SC092, CWE-862) - a refused
+ * listing shows an empty grid and is audited as {@code AccessDenied}.
+ *
  * <p>The constructor adds a Home button at the top of the content
  * layout via {@link HomeButton#forStandalone(Class)}: the button only
  * renders when this view is registered as a top-level {@code @Route}.
@@ -46,15 +51,16 @@ import eu.jsentinel.jcustos.demo.skill.vaadin.views.MainLayout;
  * the layout's drawer takes over navigation.
  */
 @Route(value = SessionsView.NAV, layout = MainLayout.class)
-@RequiresPermission("admin:sessions")
+@RequiresPermission(SessionManagementView.PERMISSION)
 public class SessionsView extends SessionManagementView {
 
   public static final String NAV = "admin/sessions";
 
   public SessionsView() {
-    // the route's @RequiresPermission is the role guard; the scope limits the rows (SC019)
+    // the route's @RequiresPermission guards the navigation; the requirement guards the
+    // listing and every revoke on the server (SC092); the scope limits the rows (SC019)
     super(SessionStoreProvider.sessionStore(), VaadinSessionRevocation::revoke,
-        SecuredVisibility.Requirement.none(), SessionManagementScope.currentTenant());
+        SessionManagementView.DEFAULT_REQUIREMENT, SessionManagementScope.currentTenant());
     HomeButton.forStandalone(getClass())
         .ifPresent(home -> getContent().addComponentAsFirst(home));
   }

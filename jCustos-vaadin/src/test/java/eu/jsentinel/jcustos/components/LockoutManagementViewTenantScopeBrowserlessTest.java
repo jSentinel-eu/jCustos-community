@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.RoleRevoked;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
+import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
@@ -88,7 +89,13 @@ class LockoutManagementViewTenantScopeBrowserlessTest extends BrowserlessTest {
     UI.getCurrent().setLocale(Locale.ENGLISH);
     JCustosServiceResolver.setJCustosAuditService(audit);
     JCustosServiceResolver.setAuthenticationService(FakeAuthenticationService.forType(String.class));
-    JCustosServiceResolver.setAuthorizationService(new FakeAuthorizationService<String>());
+    // SC092: the one-argument constructor lists and lifts for a holder of admin:lockouts only
+    FakeAuthorizationService<String> authz = new FakeAuthorizationService<>();
+    for (String administrator : List.of("acme-admin", "broken-admin", "operator")) {
+      authz.putPermissions(administrator,
+          Set.of(new PermissionName(LoginAttemptAdministration.PERMISSION)));
+    }
+    JCustosServiceResolver.setAuthorizationService(authz);
     InMemorySubjectStore subjectStore = new InMemorySubjectStore();
     SubjectStores.setSubjectStore(subjectStore);
     JCustosServiceResolver.setSubjectIdResolver(new SubjectIdResolver<String>() {

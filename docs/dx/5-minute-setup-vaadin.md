@@ -430,6 +430,7 @@ text the view showed before 00.87.00, so an application without translations see
 | `jcustos.sessions.description.tenant` | Sessions of your tenant. Revoke hands ... | explanation below the heading of a view limited to the administrator's tenant - the default (SC019) |
 | `jcustos.sessions.description` | Inventory of every persisted session of every tenant. Revoke hands ... | explanation below the heading of a view over every tenant (`SessionManagementScope.allTenants()`) |
 | `jcustos.sessions.tenant-unresolved` | Your tenant could not be determined, so no sessions are listed. | notice below the grid when the administrator's tenant cannot be resolved (SC019) |
+| `jcustos.sessions.listing-refused` | You lack the permission to see the sessions. | notice below the grid when the signed-in subject does not meet the view's requirement - by default the permission `admin:sessions` (SC092) |
 | `jcustos.sessions.truncated` | Only {0} sessions are listed: the active ones first, the newest first. | notice below the grid when more than `MAX_LISTED_SESSIONS` (500) records exist; `{0}` is that number. The grid sorts before it cuts (`LISTING_ORDER`): `ACTIVE`, then `EXPIRED`, then `REVOKED`, each newest first (SC019) |
 | `jcustos.sessions.column.tenant` | Tenant | column header |
 | `jcustos.sessions.column.subject` | Subject | column header |
@@ -1024,7 +1025,8 @@ DefaultWebAuthnCeremonyService.builder(...).enrolmentLinks(links) ...
 public class AdminSecurityKeysView extends SecurityKeyAdministrationView {
   public AdminSecurityKeysView() { super(ADMINISTRATION, KEYS); }
   @Override protected Optional<String> enrolmentUrlOf(String token) {
-    return Optional.of("https://login.example.org/enrolment?token=" + token);
+    // the fragment form (since 00.87.00, SC090): no access log on the way sees the token
+    return Optional.of(EnrolmentLinkView.linkUrl("https://login.example.org/enrolment", token));
   }
 }
 

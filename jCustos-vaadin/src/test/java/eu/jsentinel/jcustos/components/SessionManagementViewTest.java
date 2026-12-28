@@ -66,13 +66,24 @@ class SessionManagementViewTest {
 
   /**
    * An administrator is signed in, as on the route of an application: the default scope of the
-   * view (SC019) is the administrator's tenant, here {@link TenantId#DEFAULT}.
+   * view (SC019) is the administrator's tenant, here {@link TenantId#DEFAULT}, and the
+   * administrator holds the permission the two-argument constructor requires (SC092).
    */
   @BeforeEach
   void signedInAdministrator() {
-    InMemorySubjectStore subjectStore = new InMemorySubjectStore();
-    subjectStore.setCurrentSubject("admin", String.class);
-    SubjectStores.setSubjectStore(subjectStore);
+    bindSubject("admin", Set.of(ADMIN_SESSIONS));
+  }
+
+  /**
+   * SC092: the one refusal of {@code target} among the audited {@code AccessDenied} events - a
+   * view whose requirement the subject does not meet also audits its refused listing once.
+   */
+  private static AccessDenied refusalOf(RecordingAuditSink audit, String target) {
+    List<AccessDenied> matching = audit.all(AccessDenied.class).stream()
+        .filter(denied -> denied.reason().endsWith(" target=" + target))
+        .toList();
+    assertEquals(1, matching.size(), "one refusal of " + target + ": " + audit.all(AccessDenied.class));
+    return matching.getFirst();
   }
 
   @Test
@@ -173,7 +184,8 @@ class SessionManagementViewTest {
 
   // ── Revoke guard (JS-SEC-068, CWE-306) ──────────────────────────
 
-  private static final PermissionName ADMIN_SESSIONS = new PermissionName("admin:sessions");
+  private static final PermissionName ADMIN_SESSIONS =
+      new PermissionName(SessionManagementView.PERMISSION);
 
   @AfterEach
   void resetSecurityState() {
@@ -207,7 +219,7 @@ class SessionManagementViewTest {
         "without a resolvable subject the guard must refuse");
     assertTrue(revoked.isEmpty(), "the revoke callback must not run");
     assertEquals(1, store.findAll().size(), "the store must stay untouched");
-    AccessDenied denied = audit.single(AccessDenied.class);
+    AccessDenied denied = refusalOf(audit, SessionRef.of("s1"));
     assertEquals(SessionManagementView.AUDIT_ROUTE, denied.route());
     assertTrue(denied.reason().startsWith(SessionManagementView.REASON_REQUIREMENT_NOT_MET),
         denied.reason());
@@ -257,7 +269,7 @@ class SessionManagementViewTest {
 
     assertTrue(revoked.isEmpty(), "the callback did not run");
     assertEquals(List.of(alicesSession), store.findAll(), "the store is unchanged");
-    AccessDenied denied = audit.single(AccessDenied.class);
+    AccessDenied denied = refusalOf(audit, SessionRef.of("raw-session-id-of-alice"));
     assertEquals("mallory", denied.subjectId(), "until 00.87.00 the subject was always null");
     assertEquals(SessionManagementView.AUDIT_ROUTE, denied.route());
     assertEquals(SessionManagementView.REASON_REQUIREMENT_NOT_MET
@@ -282,7 +294,7 @@ class SessionManagementViewTest {
     assertFalse(view.revokeIfAllowed(record));
 
     assertTrue(revoked.isEmpty());
-    AccessDenied denied = audit.single(AccessDenied.class);
+    AccessDenied denied = refusalOf(audit, SessionRef.of("s1"));
     assertNull(denied.subjectId());
     assertTrue(denied.reason().startsWith(SessionManagementView.REASON_REQUIREMENT_NOT_MET));
   }
@@ -330,22 +342,23 @@ class SessionManagementViewTest {
   }
 
   @Test
-  @DisplayName("two-argument constructor: empty requirement, revoke runs for the signed-in administrator's tenant")
-  void unguardedRevokeRunsForTheTenant() {
+  @DisplayName("SC092 two-argument constructor: the permission admin:sessions, revoke runs for the signed-in administrator's tenant")
+  void defaultRevokeRunsForTheTenant() {
     InMemorySessionStore store = new InMemorySessionStore();
     SessionRecord record = recordFor("s1", ALICE, SessionStatus.ACTIVE);
     store.save(record);
     List<SessionRecord> revoked = new ArrayList<>();
     SessionManagementView view = new SessionManagementView(store, revoked::add);
 
-    assertTrue(view.requirement().isEmpty());
+    assertEquals(SessionManagementView.DEFAULT_REQUIREMENT, view.requirement(),
+        "until 00.86.00 the two-argument constructor kept the requirement empty");
     assertTrue(view.revokeIfAllowed(record));
     assertEquals(List.of(record), revoked);
   }
 
   @Test
-  @DisplayName("SC019 two-argument constructor without any subject: no tenant, so no rows and no revoke; until 00.86.00 it revoked")
-  void unguardedRevokeWithoutSubjectIsRefused() {
+  @DisplayName("SC019/SC092 two-argument constructor without any subject: no rows and no revoke; until 00.86.00 it revoked")
+  void defaultRevokeWithoutSubjectIsRefused() {
     SubjectStores.setSubjectStore(new InMemorySubjectStore());
     RecordingAuditSink audit = new RecordingAuditSink();
     JCustosServiceResolver.setJCustosAuditService(audit);
@@ -358,8 +371,9 @@ class SessionManagementViewTest {
     assertEquals(0, view.grid().getListDataView().getItemCount());
     assertFalse(view.revokeIfAllowed(record));
     assertTrue(revoked.isEmpty());
-    assertTrue(audit.single(AccessDenied.class).reason()
-        .startsWith(SessionManagementView.REASON_TENANT_MISMATCH));
+    // SC092: the permission is checked before the tenant
+    assertTrue(refusalOf(audit, SessionRef.of("s1")).reason()
+        .startsWith(SessionManagementView.REASON_REQUIREMENT_NOT_MET));
   }
 
   /** An audit service whose store is unavailable (SC088). */

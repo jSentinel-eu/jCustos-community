@@ -94,7 +94,7 @@ import java.util.Optional;
  *       super(ADMINISTRATION, CEREMONIES);
  *     }
  *     @Override protected Optional<String> enrolmentUrlOf(String token) {
- *       return Optional.of("https://login.example.org/enrolment?token=" + token);
+ *       return Optional.of(EnrolmentLinkView.linkUrl("https://login.example.org/enrolment", token));
  *     }
  *   }
  * }</pre>
@@ -480,8 +480,11 @@ public class SecurityKeyAdministrationView extends Composite<VerticalLayout>
 
   /**
    * The URL the holder opens to redeem an enrolment link - usually the route of the
-   * application's {@link EnrolmentLinkView} with the query parameter
-   * {@value EnrolmentLinkView#QUERY_PARAMETER}.
+   * application's {@link EnrolmentLinkView} with the token in the fragment
+   * ({@code #token=}), built with {@link EnrolmentLinkView#linkUrl(String, String)}. A token in
+   * the query ({@code ?token=}, the form until 00.86.00) reaches the access logs of every proxy
+   * and container on the way and the init request of Vaadin (SC090); the page still accepts it,
+   * but deprecated.
    *
    * @param token the plain link token; never logged
    * @return the URL, or empty to show the bare token (the default)

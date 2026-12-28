@@ -46,7 +46,7 @@ import com.vaadin.flow.router.Route;
  * current session is the administrator's own.
  */
 @Route(AdminSessionsView.NAV)
-@RequiresPermission("admin:sessions")
+@RequiresPermission(SessionManagementView.PERMISSION)
 public class AdminSessionsView extends SessionManagementView {
 
   public static final String NAV = "admin/sessions";

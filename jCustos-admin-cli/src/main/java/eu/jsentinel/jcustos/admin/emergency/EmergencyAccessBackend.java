@@ -120,7 +120,12 @@ public interface EmergencyAccessBackend extends AutoCloseable {
 
   /**
    * The URL the administrator opens to redeem a link - usually the route of the
-   * {@code EnrolmentLinkView} with the token as query parameter {@code token}.
+   * {@code EnrolmentLinkView} with the token in the fragment,
+   * {@code https://login.example.org/enrolment#token=<URL-encoded token>}, as
+   * {@code EnrolmentLinkView.linkUrl(routeUrl, token)} of {@code jCustos-webauthn-vaadin} builds
+   * it. A browser sends the fragment neither in the request line nor in a {@code Referer}. A
+   * token in the query ({@code ?token=}, the form until 00.86.00) reaches the access logs of
+   * every proxy and container on the way (SC090); the command line warns about such a URL.
    *
    * @param token the plain link token
    * @return the URL; empty to show the bare token

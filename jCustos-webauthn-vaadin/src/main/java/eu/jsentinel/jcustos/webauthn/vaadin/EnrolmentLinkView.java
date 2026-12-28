@@ -56,6 +56,9 @@ import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 
 import java.io.Serial;
 import java.io.Serializable;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -63,7 +66,9 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.FormatStyle;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The page behind a one-time enrolment link (00.86.00, S6; Architecture-WebAuthn 5.8 step 4,
@@ -82,12 +87,23 @@ import java.util.Optional;
  * }</pre>
  *
  * <ol>
- *   <li><strong>Link.</strong> The link arrives as the query parameter
- *       {@value #QUERY_PARAMETER}, or the holder pastes it into the field. The view removes the
- *       parameter from the browser's address and history at once
- *       ({@code history.replaceState}), so that the token does not stay in the history or reach
- *       another site as a referrer. The link is inspected, not consumed: the page names the
- *       account and the expiry.</li>
+ *   <li><strong>Link.</strong> The link carries the token in the fragment,
+ *       {@code https://login.example.org/enrolment#token=<token>} - build it with
+ *       {@link #linkUrl(String, String)} - or the holder pastes the token into the field. A
+ *       browser sends the fragment neither in the request line nor in a {@code Referer}, so the
+ *       token reaches no access log of a proxy or container and not the init request of Vaadin.
+ *       The page reads the fragment in the browser, removes it from the address and the history
+ *       at once ({@code history.replaceState}) and sends the token to the server in the body of
+ *       the next request (00.87.00, SC090, CWE-598, CWE-532). The link is inspected, not
+ *       consumed: the page names the account and the expiry.</li>
+ *   <li><strong>Query form (deprecated).</strong> A link with the token as the query parameter
+ *       {@code ?token=}, the form until 00.86.00, is still accepted, so that links already sent
+ *       keep working until they expire. That token has reached the access logs of every proxy
+ *       and container on the way, and the init request of Vaadin, before the page could remove it
+ *       from the address bar; the page logs one WARN line per JVM (without the token). The answer
+ *       of the page carries {@code Referrer-Policy: no-referrer} and
+ *       {@code Cache-Control: no-store} ({@link EnrolmentLinkResponseHeaders}). The query form
+ *       will no longer be accepted in a later release.</li>
  *   <li><strong>Continue.</strong> When the account has a usable password, the holder enters it
  *       (open point 10); a passwordless account continues with the link alone. Continuing
  *       redeems the link once ({@link EnrolmentLinkRedemption#redeem}); the redemption revokes
@@ -114,8 +130,49 @@ public abstract class EnrolmentLinkView extends Composite<VerticalLayout>
   @Serial
   private static final long serialVersionUID = 1L;
 
-  /** The query parameter that carries the link token. */
+  /**
+   * The query parameter that carried the link token until 00.86.00. A token in the query reaches
+   * the access logs of proxy and container before the page can remove it (SC090); links are
+   * issued in the fragment form of {@link #linkUrl(String, String)}, the query form is still
+   * accepted for links already sent.
+   *
+   * @deprecated since 00.87.00, for removal: use {@link #FRAGMENT_PARAMETER} and
+   *     {@link #linkUrl(String, String)}
+   */
+  @Deprecated(since = "00.87.00", forRemoval = true)
   public static final String QUERY_PARAMETER = "token";
+
+  /**
+   * The name of the token in the fragment of an enrolment link, {@code #token=<token>} (SC090).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String FRAGMENT_PARAMETER = "token";
+
+  /**
+   * The longest token the page accepts from the fragment, as the REST endpoint of the enrolment
+   * link accepts it: {@value} characters.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final int MAX_FRAGMENT_TOKEN_LENGTH = 512;
+
+  /**
+   * The script that reads the fragment in the browser, removes it from the address and the
+   * history at once and answers it to the server (SC090).
+   */
+  static final String READ_FRAGMENT_SCRIPT = "const hash = window.location.hash || '';"
+      + " if (hash) { history.replaceState(history.state, '',"
+      + " window.location.pathname + window.location.search); }"
+      + " return hash;";
+
+  /** The prefix of the fragment, without the {@code #}, that carries the token. */
+  private static final String FRAGMENT_PREFIX = FRAGMENT_PARAMETER + "=";
+
+  /** SC090: the query form is reported once per JVM. */
+  private static final AtomicBoolean QUERY_FORM_REPORTED = new AtomicBoolean();
 
   /** Scope of the registration binding within the session. */
   static final String REGISTRATION_SCOPE = "enrolment-link";
@@ -237,6 +294,11 @@ public abstract class EnrolmentLinkView extends Composite<VerticalLayout>
   private final Span message = new Span();
 
   private transient SecretValue presented;
+  /**
+   * SC090: counts the requests for the fragment and the links entered; only the answer to the
+   * latest request, with no link entered since, is accepted.
+   */
+  private long linkGeneration;
   private transient EnrolmentLinkPreview preview;
   private transient RedeemedEnrolment redeemed;
   private Stage stage = Stage.ENTER;
@@ -324,16 +386,95 @@ public abstract class EnrolmentLinkView extends Composite<VerticalLayout>
   // ---------------------------------------------------------------------------------------
   // link
 
+  /**
+   * The URL of an enrolment link in the fragment form (SC090):
+   * {@code <routeUrl>#token=<token>}, the token URL-encoded. A browser sends the fragment
+   * neither in the request line nor in a {@code Referer}, so the token reaches no access log on
+   * the way. Hand the result out from {@code SecurityKeyAdministrationView.enrolmentUrlOf}.
+   *
+   * @param routeUrl the absolute URL of the application's {@link EnrolmentLinkView} route, such
+   *                 as {@code https://login.example.org/enrolment}; non-blank, without a fragment
+   * @param token    the plain link token; non-blank
+   * @return the link
+   * @throws IllegalArgumentException when {@code routeUrl} is blank or carries a fragment, or
+   *                                  {@code token} is blank
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static String linkUrl(String routeUrl, String token) {
+    Objects.requireNonNull(routeUrl, "routeUrl must not be null");
+    Objects.requireNonNull(token, "token must not be null");
+    if (routeUrl.isBlank()) {
+      throw new IllegalArgumentException("routeUrl must not be blank");
+    }
+    if (routeUrl.indexOf('#') >= 0) {
+      throw new IllegalArgumentException("routeUrl must not carry a fragment");
+    }
+    if (token.isBlank()) {
+      throw new IllegalArgumentException("token must not be blank");
+    }
+    return routeUrl + "#" + FRAGMENT_PREFIX + URLEncoder.encode(token, StandardCharsets.UTF_8);
+  }
+
   @Override
+  @SuppressWarnings("removal")
   public void beforeEnter(BeforeEnterEvent event) {
     List<String> values = event.getLocation().getQueryParameters().getParameters()
         .getOrDefault(QUERY_PARAMETER, List.of());
     if (values.isEmpty() || values.getFirst() == null || values.getFirst().isBlank()) {
+      // SC090: the link of the fragment form - read in the browser, which also removes it from
+      // the address and the history; the token arrives in the body of the answer
+      long read = ++linkGeneration;
+      event.getUI().getPage().executeJs(READ_FRAGMENT_SCRIPT)
+          .then(String.class, hash -> acceptFragment(read, hash));
       return;
     }
-    // the token leaves the address bar and the history at once (referrer, history, logs)
+    if (QUERY_FORM_REPORTED.compareAndSet(false, true)) {
+      logger().warn("enrolment link token arrived in the query string; it reaches access logs - "
+          + "issue links in the fragment form (EnrolmentLinkView.linkUrl)");
+    }
+    // the token leaves the address bar and the history (not the access logs it has reached)
     event.getUI().getPage().getHistory().replaceState(null, event.getLocation().getPath());
     accept(values.getFirst());
+  }
+
+  /**
+   * Accepts the fragment the browser answered (SC090): only {@code #token=<token>} with a
+   * URL-encoded token of at most {@link #MAX_FRAGMENT_TOKEN_LENGTH} characters, and only when no
+   * link was entered and no other navigation happened since the fragment was asked for; anything
+   * else is ignored.
+   *
+   * @param read the generation of the request for the fragment
+   * @param hash the fragment with its {@code #}, or empty
+   */
+  void acceptFragment(long read, String hash) {
+    if (hash == null || read != linkGeneration) {
+      return;
+    }
+    String fragment = hash.startsWith("#") ? hash.substring(1) : hash;
+    if (!fragment.startsWith(FRAGMENT_PREFIX)) {
+      return;
+    }
+    String encoded = fragment.substring(FRAGMENT_PREFIX.length());
+    if (encoded.isEmpty() || encoded.length() > 3 * MAX_FRAGMENT_TOKEN_LENGTH
+        || encoded.indexOf('&') >= 0 || encoded.indexOf('=') >= 0) {
+      return;
+    }
+    String token;
+    try {
+      token = URLDecoder.decode(encoded, StandardCharsets.UTF_8);
+    } catch (IllegalArgumentException malformed) {
+      return;
+    }
+    if (token.isBlank() || token.length() > MAX_FRAGMENT_TOKEN_LENGTH) {
+      return;
+    }
+    accept(token);
+  }
+
+  /** Test seam (SC090): forgets that the query form was reported. */
+  static void resetQueryFormReport() {
+    QUERY_FORM_REPORTED.set(false);
   }
 
   /**
@@ -342,6 +483,8 @@ public abstract class EnrolmentLinkView extends Composite<VerticalLayout>
    * @param token the link token; blank shows nothing
    */
   public void accept(String token) {
+    // a link entered now supersedes a fragment still on its way (SC090)
+    linkGeneration++;
     clearMessage();
     forgetLink();
     redeemed = null;

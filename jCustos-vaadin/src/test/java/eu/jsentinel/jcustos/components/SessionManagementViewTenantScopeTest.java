@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.InMemorySessionStore;
@@ -35,6 +36,8 @@ import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SweepingSessionStore;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
+import eu.jsentinel.jcustos.test.FakeAuthenticationService;
+import eu.jsentinel.jcustos.test.FakeAuthorizationService;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -152,6 +155,11 @@ class SessionManagementViewTenantScopeTest extends BrowserlessTest {
   @Test
   @DisplayName("the default constructors are limited to the administrator's tenant as well")
   void defaultConstructorsAreTenantScoped() {
+    // SC092: the two-argument constructor requires admin:sessions
+    JCustosServiceResolver.setAuthenticationService(FakeAuthenticationService.forType(String.class));
+    FakeAuthorizationService<String> authz = new FakeAuthorizationService<>();
+    authz.putPermissions("acme-admin", Set.of(new PermissionName(SessionManagementView.PERMISSION)));
+    JCustosServiceResolver.setAuthorizationService(authz);
     SessionManagementView twoArgs = new SessionManagementView(store, r -> { });
     SessionManagementView threeArgs = new SessionManagementView(store, r -> { },
         SecuredVisibility.Requirement.none());

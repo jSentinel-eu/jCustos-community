@@ -2330,6 +2330,30 @@ deploy.
 | `VaadinJCustosStarter.serviceInit` | Repeats a pending check once on the starting service and logs WARN `starter/development-mode-in-production` (`VaadinJCustosServiceInit.DEVELOPMENT_MODE_IN_PRODUCTION`) when it runs in production mode. The installed parts are unchanged. |
 | Tests | `DevelopmentModeInProductionTest` (jCustos-dx-vaadin) for the combinations of bootstrap mode and Vaadin mode, including a `vaadin.productionMode=false` without a service that keeps the check pending; `DevelopmentDefaultsInProductionTest` (jCustos-vaadin-starter) for the repeated check in the service initialisation. |
 
+### The enrolment link carries its token in the fragment (SC090, CWE-598, CWE-532)
+
+| Area | Change |
+|---|---|
+| Cause | `EnrolmentLinkView` took the token from the query parameter `token`. By the time `beforeEnter` removed it with `history.replaceState`, the browser had sent `GET /enrolment?token=...`: every reverse proxy and every active request log of the container had recorded it, the init request of Vaadin carried it again (`query=`), and same-origin sub-resources loaded before the removal sent it in their `Referer`. The comment promised protection against "logs" that the code could not give. |
+| `EnrolmentLinkView.linkUrl(routeUrl, token)` (new, experimental) | Builds the fragment form `<routeUrl>#token=<URL-encoded token>`; a route URL that already carries a fragment or a blank argument is refused with `IllegalArgumentException`. A browser sends the fragment neither in the request line nor in a `Referer`. New constants `FRAGMENT_PARAMETER` and `MAX_FRAGMENT_TOKEN_LENGTH` (512, as the REST endpoint of the enrolment link). |
+| `EnrolmentLinkView` | Without a token in the query the page sends one script to the browser that reads `location.hash`, removes the fragment from the address and the history at once (`history.replaceState(history.state, '', pathname + search)`) and answers it; the token reaches the server in the body of that answer. Only `token=<value>` is accepted, URL-decoded and at most 512 characters long; anything else, and a fragment that arrives after a link was entered, is ignored. The query form of 00.86.00 is still accepted, so that links already sent keep working until they expire: `QUERY_PARAMETER` is deprecated for removal, and the first query token per JVM logs WARN "enrolment link token arrived in the query string; it reaches access logs - issue links in the fragment form" without the token. The comment and the class Javadoc now name the actual scope. |
+| `EnrolmentLinkResponseHeaders` (new, experimental) | A `VaadinServiceInitListener` of `jCustos-webauthn-vaadin`, registered through `META-INF/services`, with an `IndexHtmlRequestListener`: when the path of the bootstrap page resolves to a subclass of `EnrolmentLinkView`, the answer carries `Referrer-Policy: no-referrer` and `Cache-Control: no-store`, and the document head `<meta name="referrer" content="no-referrer">` - also where an application relaxed the global `SecurityHeaders` policy. Other routes are unchanged. |
+| Hooks | The Javadoc of `SecurityKeyAdministrationView.enrolmentUrlOf` and `EmergencyAccessBackend.enrolmentUrlOf` describes the fragment form; the example uses `linkUrl(...)`. `jcustos-admin-cli emergency-enrolment` prints a warning on standard error when the backend returns a URL with `token` in its query (the warning does not repeat the URL). |
+| Docs | `docs/dx/5-minute-setup-vaadin.md` (the example `enrolmentUrlOf`), `FEATURES.md` (`EnrolmentLinkView`). |
+| Tests | `EnrolmentLinkFragmentBrowserlessTest` (new): `linkUrl` produces no query and the encoded token in the fragment; the page asks the browser for the fragment, the script removes it with `history.replaceState`, and the answer `#token=...` inspects the link without consuming it; `#other=x`, an empty or overlong token, a second parameter and a malformed encoding are ignored without a check of the link store; a late fragment changes nothing; the deprecated query form still works and reads no fragment; the bootstrap page of the enrolment route carries the two headers and the meta element, other paths do not. `SecurityKeyAdministrationBrowserlessTest`, `AdministrationFixture`, `EmergencyTestBackend` and `JCustosAdminCliTest` use the fragment form; `JCustosAdminCliTokenInQueryTest` covers the detection of the query form. Without the change the tests fail: `linkUrl`, the fragment script and the headers are missing. A transport test over a real HTTP server (the request line without the token) is not part of this change. |
+
+### The lockout and session views check the listing and are guarded by default (SC092, CWE-306, CWE-862, decisions SC092-D1, SC092-D2)
+
+| Area | Change |
+|---|---|
+| Cause | `LockoutManagementView` and `SessionManagementView` checked their `Requirement` only for unlock and revoke, and the constructors without a requirement passed `Requirement.none()`. A subclass that forgot its route annotation, with deny-by-default off, listed every lockout or session of the tenant - user names, client addresses, session references - to any visitor. |
+| `LockoutManagementView` | The class carries `@RequiresPermission(LoginAttemptAdministration.PERMISSION)` (`admin:lockouts`); a subclass without a restriction of its own inherits it, a subclass with its own (for example `@RequiresRole("ops")`) keeps its rule. New `DEFAULT_REQUIREMENT` (experimental): that permission; the one-argument constructor uses it instead of no requirement. `refresh()` checks the requirement before it lists: without it the grid stays empty, the notice `jcustos.lockout.listing-refused` ("You lack the permission to see the lockouts.") appears, and one `AccessDenied` with `REASON_REQUIREMENT_NOT_MET target=listing` and the acting subject is audited per view (SC092-D1). A rights lookup that throws refuses the listing. |
+| `SessionManagementView` | The same with the new `PERMISSION` = `admin:sessions` and `DEFAULT_REQUIREMENT` (experimental): class annotation `@RequiresPermission(SessionManagementView.PERMISSION)` (SC092-D2), every constructor without a `Requirement` uses `DEFAULT_REQUIREMENT`, the listing is checked, notice `jcustos.sessions.listing-refused` ("You lack the permission to see the sessions."), `AccessDenied` with `target=listing` once per view. |
+| `SessionManagementRoute` (`jCustos-dx-vaadin`) | Without a configured requirement it falls back to `SessionManagementView.DEFAULT_REQUIREMENT` instead of `Requirement.none()`; its own `@ProtectedBy` keeps precedence at the navigation. |
+| `Requirement.none()` | Remains the explicit choice of an application that guards the route itself; with it the listing and the actions are not checked, as before. |
+| Demos and skill | The four `demo-jcustos-vaadin*` `SessionsView` and the template `SessionsView.java.tmpl` pass `DEFAULT_REQUIREMENT` and annotate with `SessionManagementView.PERMISSION`; `demo-vaadin` `AdminSessionsView` uses the constant. `jcustos-vaadin/SKILL.md`, `docs/dx/5-minute-setup-vaadin.md` (key table) and `FEATURES.md` describe the guard. |
+| Tests | `AdminViewDefaultGuardTest` (new): an anonymous visitor and an account without the permission see empty grids, unlock and revoke nothing, and each refusal - listing and action - is audited with the acting subject (or none); an operator with both permissions lists, unlocks and revokes; an explicit permission requirement guards the listing with one audit across refreshes; `Requirement.none()` still lists; a throwing rights lookup refuses; the annotation scanner sees the inherited permission on plain subclasses and the own rule of an annotated one. The existing view tests bind the permission in their set-up and filter refusals by target. Without the change the new tests fail: the default constructors list to everyone. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -2518,6 +2542,8 @@ maintainer's confirmation:
 | SL113-D2 (`8f4e54de`) | Which identifier names the account in the four account events? | (a) The contract of `jCustos-core`: the user name in `UserCreated` / `UserDeleted`, the subject id in `RoleAssigned` / `RoleRevoked`, documented in the interface |
 | SL122-D1 (`646eeee7`) | Does the processor take a date for the `@GeneratedByProxyBuilder` marker through an option, or does the field stay empty? | (a) Empty, no option; an option can be added later without a break |
 | SC088-D1 (`cdb0d6c9`) | Are the demos and the skill templates moved onto `SafeAuditPublisher` in the SC088 bundle or in a follow-up item of 00.87.00? | (a) A follow-up item SC088-F1 (`fe1f9d20`) within 00.87.00; the library is migrated, the gap is an open point (recommended, proposed) |
+| SC092-D1 (`32d9f942`) | Where do `LockoutManagementView` and `SessionManagementView` check the listing, and is a refused listing audited? | (a) In `refresh()`, the first fill stays in the constructor; one `AccessDenied` (`target=listing`) per view (recommended, proposed) |
+| SC092-D2 (`0aeccd6a`) | Do the two views also carry their permission as a class annotation? | (a) Yes, `@RequiresPermission` on both base classes; a subclass's own restriction wins (recommended, proposed) |
 
 ## Upgrading
 
@@ -2538,6 +2564,24 @@ deploying, check:
   for such an application. When the bootstrap ran before the Vaadin service, the service
   initialisation logs WARN `starter/development-mode-in-production` instead. Switch to
   `productionDefaults()` or `strictDefaults()`; the start itself is not refused.
+- **Lockout and session views guarded by default (SC092), behaviour change.** The constructors
+  of `LockoutManagementView` without a `Requirement` now require `admin:lockouts`, those of
+  `SessionManagementView` `admin:sessions` (`DEFAULT_REQUIREMENT`), and the requirement guards
+  the listing too: an administrator without the permission sees an empty grid and a notice, and
+  an `AccessDenied` with `target=listing` is audited. Both base classes carry
+  `@RequiresPermission`, which a subclass without a restriction of its own inherits at the
+  navigation. Grant the permission to your administrators - an application that used
+  `admin:sessions` already needs nothing more -, or declare the rule of your choice on the
+  subclass and pass it as the `Requirement`; `Requirement.none()` remains the explicit opt-out
+  for a route guarded otherwise. Add translations for `jcustos.lockout.listing-refused` and
+  `jcustos.sessions.listing-refused`.
+- **Enrolment links in the fragment form (SC090), deprecation.** Integrators who build
+  enrolment links with `?token=` should switch to `EnrolmentLinkView.linkUrl(routeUrl, token)`
+  (`#token=`) in `SecurityKeyAdministrationView.enrolmentUrlOf` and
+  `EmergencyAccessBackend.enrolmentUrlOf`; the query form is still accepted but deprecated
+  (`EnrolmentLinkView.QUERY_PARAMETER`, for removal), logs a warning once per JVM, and
+  `jcustos-admin-cli` warns about it. The enrolment page now answers with
+  `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
 
 - **The marker of generated wrappers (SL122), behaviour change.** Code that reads
   `GeneratedByProxyBuilder.date()` from a wrapper at run time now gets `""`;

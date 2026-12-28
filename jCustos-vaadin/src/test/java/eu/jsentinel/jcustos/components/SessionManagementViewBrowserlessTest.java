@@ -29,7 +29,9 @@ import eu.jsentinel.jcustos.audit.CompositeAuditService;
 import eu.jsentinel.jcustos.audit.RingBufferAuditSink;
 import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.StoreBackedSubjectSessionRegistry;
 import eu.jsentinel.jcustos.logout.SubjectId;
@@ -40,6 +42,9 @@ import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SweepingSessionStore;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
+import eu.jsentinel.jcustos.test.FakeAuthenticationService;
+import eu.jsentinel.jcustos.test.FakeAuthorizationService;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -52,6 +57,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -83,6 +89,16 @@ class SessionManagementViewBrowserlessTest extends BrowserlessTest {
     UI.getCurrent().setLocale(Locale.ENGLISH);
     // SC019: the default scope is the signed-in administrator's tenant, here DEFAULT
     SubjectStores.subjectStore().setCurrentSubject("admin", String.class);
+    // SC092: the two-argument constructor lists the sessions for a holder of admin:sessions only
+    JCustosServiceResolver.setAuthenticationService(FakeAuthenticationService.forType(String.class));
+    FakeAuthorizationService<String> authz = new FakeAuthorizationService<>();
+    authz.putPermissions("admin", Set.of(new PermissionName(SessionManagementView.PERMISSION)));
+    JCustosServiceResolver.setAuthorizationService(authz);
+  }
+
+  @AfterEach
+  void resetServices() {
+    JCustosServiceResolver.resetAll();
   }
 
   private static SessionRecord record(String sid, String subject, SessionStatus status) {

@@ -19,7 +19,9 @@ package eu.jsentinel.jcustos.components;
 import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
 import eu.jsentinel.jcustos.session.SessionRecord;
@@ -94,7 +96,7 @@ import static java.util.Objects.requireNonNull;
  * {@code @Route(...)} and the desired permission annotation:
  * <pre>{@code
  *   @Route("admin/sessions")
- *   @RequiresPermission("admin:sessions")
+ *   @RequiresPermission(SessionManagementView.PERMISSION)
  *   public class AdminSessionsView extends SessionManagementView {
  *     public AdminSessionsView() {
  *       super(MyServices.sessionStore(), VaadinSessionRevocation::revoke);
@@ -114,15 +116,27 @@ import static java.util.Objects.requireNonNull;
  * the acknowledgement did count, and a self-refreshing view kept the session
  * alive until its absolute lifetime.
  *
- * <p><strong>Who may revoke (JS-SEC-068, CWE-306).</strong> A hidden
- * or disabled button is not a security boundary: the Revoke handler
- * runs on the server for whoever reached the view. The three-argument
- * constructor therefore takes a {@link Requirement}; when it is
- * non-empty the handler re-checks the current subject against it
- * before touching the store and audits a refused attempt as
- * {@code AccessDenied}. The two-argument constructor keeps the
- * requirement empty — use it only from a route that carries its own
- * security annotation, as in the example above.
+ * <p><strong>Who may see and revoke (JS-SEC-068, CWE-306; since 00.87.00
+ * SC092, CWE-862, CWE-1188).</strong> A hidden or disabled button is not a
+ * security boundary: the Revoke handler runs on the server for whoever
+ * reached the view. The view therefore checks a {@link Requirement}
+ * itself, before it lists the sessions and before every revoke, and
+ * audits a refusal as {@code AccessDenied}; a refused listing leaves the
+ * grid empty, shows a notice and is audited once per view
+ * ({@code session-management:requirement-not-met target=listing}). The
+ * two-argument constructor uses {@link #DEFAULT_REQUIREMENT}, the
+ * permission {@value #PERMISSION}, so that a subclass whose route lacks
+ * its own security annotation still shows nothing and revokes nothing
+ * for a visitor without the permission. The class itself carries
+ * {@code @RequiresPermission(SessionManagementView.PERMISSION)}, which a
+ * subclass without a restriction of its own inherits for the navigation;
+ * a subclass that declares its own restriction - such as
+ * {@code SessionManagementRoute} with {@code @ProtectedBy} - keeps it.
+ * Until 00.86.00 the two-argument constructor kept the requirement empty
+ * and the listing was never checked. Passing {@link Requirement#none()}
+ * to a constructor with a requirement switches the view's own check off;
+ * do that only behind a route whose own security annotation is the
+ * boundary.
  *
  * <p><strong>Texts (since 00.87.00).</strong> Every text of the view - the
  * heading, the explanation, the column headers, the caption of the Revoke
@@ -136,7 +150,30 @@ import static java.util.Objects.requireNonNull;
  * timestamps, version - are data and are not translated.
  */
 @ExperimentalJCustosApi
+@RequiresPermission(SessionManagementView.PERMISSION)
 public class SessionManagementView extends Composite<VerticalLayout> implements HasLogger {
+
+  /**
+   * The permission the two-argument constructor requires (SC092), {@value}: the permission the
+   * demos, the {@code jcustos-vaadin} skill template and the class annotation use.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String PERMISSION = "admin:sessions";
+
+  /**
+   * The requirement of the two-argument constructor (SC092): the permission {@value #PERMISSION},
+   * checked for the listing and for every revoke.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final Requirement DEFAULT_REQUIREMENT =
+      Requirement.permission(new PermissionName(PERMISSION));
+
+  /** SC092: the target a refused listing is audited with, {@code <reason> target=listing}. */
+  static final String LISTING_TARGET = "listing";
 
   private static final DateTimeFormatter TIMESTAMP_FORMAT = DateTimeFormatter.ISO_INSTANT;
 
@@ -231,6 +268,15 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
    */
   @ExperimentalJCustosApi
   public static final String KEY_TENANT_UNRESOLVED = "jcustos.sessions.tenant-unresolved";
+  /**
+   * Translation key of the notice of a view whose requirement the current subject does not meet
+   * (SC092), in place of the grid's rows; fallback "You lack the permission to see the
+   * sessions.".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_LISTING_REFUSED = "jcustos.sessions.listing-refused";
   /**
    * Translation key of the notice shown when more records exist than the grid lists (SC019);
    * one parameter, {@link #MAX_LISTED_SESSIONS}; fallback "Only {0} sessions are listed: the
@@ -327,6 +373,8 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
       "Sessions of your tenant." + REVOKE_EXPLANATION;
   private static final String FALLBACK_TENANT_UNRESOLVED =
       "Your tenant could not be determined, so no sessions are listed.";
+  private static final String FALLBACK_LISTING_REFUSED =
+      "You lack the permission to see the sessions.";
   private static final String FALLBACK_TRUNCATED =
       "Only {0} sessions are listed: the active ones first, the newest first.";
   private static final String FALLBACK_COLUMN_TENANT = "Tenant";
@@ -348,6 +396,8 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
   private final Paragraph description = new Paragraph();
   private final Paragraph notice = new Paragraph();
   private Notice shownNotice = Notice.NONE;
+  /** SC092: the refused listing of this view has been audited; once per view. */
+  private boolean listingRefusalAudited;
   private Grid.Column<SessionRecord> tenantColumn;
   private Grid.Column<SessionRecord> subjectColumn;
   private Grid.Column<SessionRecord> sessionIdColumn;
@@ -358,9 +408,12 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
   private Grid.Column<SessionRecord> actionColumn;
 
   /**
-   * Creates a view without a view-level revoke guard, limited to the
+   * Creates a view whose listing and revokes need the permission
+   * {@value #PERMISSION} of the current subject ({@link #DEFAULT_REQUIREMENT},
+   * SC092; until 00.86.00 no view-level check), limited to the
    * administrator's tenant ({@link SessionManagementScope#currentTenant()},
-   * since 00.87.00). Protect the route with a security annotation.
+   * since 00.87.00). Protect the route with
+   * {@code @RequiresPermission(SessionManagementView.PERMISSION)} all the same.
    *
    * @param sessionStore source of session records; non-null
    * @param revoke       callback invoked when an admin clicks
@@ -372,12 +425,13 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
    */
   public SessionManagementView(SessionStore sessionStore,
                                Consumer<SessionRecord> revoke) {
-    this(sessionStore, revoke, Requirement.none());
+    this(sessionStore, revoke, DEFAULT_REQUIREMENT);
   }
 
   /**
-   * Creates a view whose Revoke handler re-checks {@code requirement}
-   * against the current subject before it revokes (JS-SEC-068), limited to
+   * Creates a view that checks {@code requirement} against the current
+   * subject before it lists the sessions (SC092) and before every revoke
+   * (JS-SEC-068), limited to
    * the administrator's tenant ({@link SessionManagementScope#currentTenant()},
    * since 00.87.00).
    *
@@ -385,8 +439,10 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
    * @param revoke       callback invoked when an admitted admin clicks
    *                     Revoke on a row; non-null
    * @param requirement  roles and permissions a subject must hold to
-   *                     revoke; non-null, {@link Requirement#none()}
-   *                     disables the guard
+   *                     see and revoke the sessions; non-null.
+   *                     {@link Requirement#none()} disables the view's own
+   *                     check - allowed only behind a route whose own
+   *                     security annotation is the boundary
    * @since 00.84.00
    */
   public SessionManagementView(SessionStore sessionStore,
@@ -396,9 +452,10 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
   }
 
   /**
-   * Creates a view over the sessions of {@code scope} whose Revoke handler
-   * re-checks {@code requirement} and the tenant of the stored record before
-   * it revokes (JS-SEC-068, SC019).
+   * Creates a view over the sessions of {@code scope} that checks
+   * {@code requirement} before it lists them (SC092) and
+   * {@code requirement} and the tenant of the stored record before it
+   * revokes (JS-SEC-068, SC019).
    *
    * @param sessionStore source of session records; non-null
    * @param revoke       callback invoked when an admitted admin clicks
@@ -406,8 +463,11 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
    *                     scope it receives the record as stored, not the
    *                     grid's copy
    * @param requirement  roles and permissions a subject must hold to
-   *                     revoke; non-null, {@link Requirement#none()}
-   *                     disables the role guard, never the tenant check
+   *                     see and revoke the sessions; non-null,
+   *                     {@link Requirement#none()} disables the view's own
+   *                     role check - allowed only behind a route whose own
+   *                     security annotation is the boundary - never the
+   *                     tenant check
    * @param scope        whose sessions the view lists and may revoke;
    *                     non-null
    * @since 00.87.00 (experimental, as the view)
@@ -461,11 +521,12 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
   }
 
   /** The notice below the grid, if any. */
-  private enum Notice { NONE, TENANT_UNRESOLVED, TRUNCATED }
+  private enum Notice { NONE, LISTING_REFUSED, TENANT_UNRESOLVED, TRUNCATED }
 
   private void applyNotice() {
     notice.setText(switch (shownNotice) {
       case NONE -> "";
+      case LISTING_REFUSED -> tr(KEY_LISTING_REFUSED, FALLBACK_LISTING_REFUSED);
       case TENANT_UNRESOLVED -> tr(KEY_TENANT_UNRESOLVED, FALLBACK_TENANT_UNRESOLVED);
       case TRUNCATED -> VaadinTranslations.tr(this, KEY_TRUNCATED, FALLBACK_TRUNCATED,
           MAX_LISTED_SESSIONS);
@@ -532,9 +593,9 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
 
   /**
    * Revokes {@code record} if the current subject satisfies the
-   * requirement this view was constructed with. An empty requirement
-   * admits every caller — the route's own security annotation is then
-   * the boundary. A refused attempt is audited as {@code AccessDenied}
+   * requirement this view was constructed with ({@link #DEFAULT_REQUIREMENT}
+   * for the two-argument constructor). An empty requirement admits every
+   * caller — the route's own security annotation is then the boundary. A refused attempt is audited as {@code AccessDenied}
    * and leaves the store untouched (JS-SEC-068, CWE-306). Since 00.87.00
    * (SL216) the event names the acting subject, as far as it can be
    * resolved, and its reason carries the reference of the target session:
@@ -546,15 +607,9 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
    */
   final boolean revokeIfAllowed(SessionRecord record) {
     requireNonNull(record, "record must not be null");
-    if (!requirement.isEmpty()) {
-      Optional<SecuredVisibility.JCustosView> view = SecuredVisibility.currentJCustosView();
-      boolean allowed = view
-          .map(v -> SecuredVisibility.isAllowed(requirement, v.roles(), v.permissions()))
-          .orElse(false);
-      if (!allowed) {
-        auditRefusedRevoke(REASON_REQUIREMENT_NOT_MET, record);
-        return false;
-      }
+    if (!permitted()) {
+      auditRefusedRevoke(REASON_REQUIREMENT_NOT_MET, record);
+      return false;
     }
     if (scope.isAllTenants()) {
       revoke.accept(record);
@@ -571,6 +626,37 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
     }
     revoke.accept(stored.get());
     return true;
+  }
+
+  /**
+   * Whether the current subject meets the requirement (SC092): an empty requirement admits every
+   * caller, otherwise the roles and permissions of the current subject decide; a subject that
+   * cannot be resolved, or a lookup that fails, is refused (fail closed).
+   */
+  private boolean permitted() {
+    if (requirement.isEmpty()) {
+      return true;
+    }
+    try {
+      return SecuredVisibility.currentJCustosView()
+          .map(v -> SecuredVisibility.isAllowed(requirement, v.roles(), v.permissions()))
+          .orElse(false);
+    } catch (RuntimeException lookupFailure) {
+      logger().warn("session-management: the roles and permissions of the current subject could "
+          + "not be resolved ({}); access is refused", lookupFailure.getClass().getName());
+      return false;
+    }
+  }
+
+  /** SC092: audits the first refused listing of this view. */
+  private void auditRefusedListing() {
+    if (listingRefusalAudited) {
+      return;
+    }
+    listingRefusalAudited = true;
+    String actor = SecuredVisibility.actingSubjectId().orElse(null);
+    AUDIT.publish(null, () -> new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE,
+        SecuredVisibility.reasonWithTarget(REASON_REQUIREMENT_NOT_MET, LISTING_TARGET)));
   }
 
   /**
@@ -613,13 +699,20 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
    * {@link SessionManagementScope#allTenants()}; sorted by
    * {@link #LISTING_ORDER} and cut to at most
    * {@link #MAX_LISTED_SESSIONS} records. A tenant scope whose tenant
-   * cannot be resolved shows an empty grid and a notice (SC019).
+   * cannot be resolved shows an empty grid and a notice (SC019). A current
+   * subject that does not meet the requirement sees an empty grid and a
+   * notice; the store is not read, and the first such refusal of the view
+   * is audited (SC092).
    * Apps call this after a known mutation (e.g. from an external
    * audit event) to keep the view current.
    */
   public final void refresh() {
     List<SessionRecord> records;
-    if (scope.isAllTenants()) {
+    if (!permitted()) {
+      records = List.of();
+      shownNotice = Notice.LISTING_REFUSED;
+      auditRefusedListing();
+    } else if (scope.isAllTenants()) {
       records = sessionStore.findAll();
       shownNotice = Notice.NONE;
     } else {

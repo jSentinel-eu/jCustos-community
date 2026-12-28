@@ -89,7 +89,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 class JCustosAdminCliTest {
 
   static final Pattern PUK = Pattern.compile("([0-9A-HJKMNP-TV-Z]{4}-){7}[0-9A-HJKMNP-TV-Z]{4}");
-  static final Pattern LINK = Pattern.compile("https://login\\.example\\.com/enrolment\\?token=(\\S+)");
+  static final Pattern LINK = Pattern.compile("https://login\\.example\\.com/enrolment#token=(\\S+)");
   static final TenantId TENANT = TenantId.DEFAULT;
 
   @TempDir
@@ -389,7 +389,7 @@ class JCustosAdminCliTest {
     static String token(String output) {
       Matcher matcher = LINK.matcher(output);
       assertTrue(matcher.find(), output);
-      return matcher.group(1);
+      return java.net.URLDecoder.decode(matcher.group(1), java.nio.charset.StandardCharsets.UTF_8);
     }
 
     @Test
@@ -404,6 +404,8 @@ class JCustosAdminCliTest {
       String token = token(output);
       String next = lastPuk(output);
       assertFalse(next.equals(puk));
+      // SC090: the fragment form of the backend raises no warning
+      assertFalse(err().contains(JCustosAdminCli.WARNING_TOKEN_IN_QUERY), err());
       assertTrue(output.contains("valid until "
           + EmergencyTestBackend.T0.plus(Duration.ofMinutes(30))));
       assertEquals(1, reads.get());

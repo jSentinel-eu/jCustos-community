@@ -46,6 +46,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
@@ -104,6 +105,26 @@ class LockoutManagementViewTest {
         .orElseThrow(() -> new AssertionError("no account row for " + user));
   }
 
+  /**
+   * SC092: the one refusal of {@code target} among the audited {@code AccessDenied} events - a
+   * view whose requirement the subject does not meet also audits its refused listing once.
+   */
+  static AccessDenied refusalOf(RecordingAuditSink audit, String target) {
+    List<AccessDenied> matching = audit.all(AccessDenied.class).stream()
+        .filter(denied -> denied.reason().endsWith(" target=" + target))
+        .toList();
+    assertEquals(1, matching.size(), "one refusal of " + target + ": " + audit.all(AccessDenied.class));
+    return matching.getFirst();
+  }
+
+  /** The lockout of {@code admin} as the policy lists it, independent of the grid (SC092). */
+  private LockoutInfo lockoutOfAdmin() {
+    return policy.lockouts(LockoutManagementView.MAX_LISTED_LOCKOUTS).stream()
+        .filter(info -> info.scope() == LockoutInfo.Scope.ACCOUNT && info.userName().equals("admin"))
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("admin is not locked"));
+  }
+
   @Test
   @DisplayName("the grid lists the locked account; Unlock by an administrator with the permission lifts it and is audited under their subject id")
   void adminUnlocksTheLockedAccount() {
@@ -155,11 +176,13 @@ class LockoutManagementViewTest {
         SecuredVisibility.Requirement.permission(ADMIN_LOCKOUTS),
         SessionManagementScope.currentTenantAllowingDefault());
 
-    assertEquals(Optional.empty(), view.unlockIfAllowed(accountRow(view, "admin")));
+    // SC092: mallory sees no row; the row comes from the policy, as a stale grid would hold it
+    assertEquals(0, view.grid().getListDataView().getItemCount());
+    assertEquals(Optional.empty(), view.unlockIfAllowed(lockoutOfAdmin()));
     assertEquals("Unlock refused: missing permission.", view.statusText());
     assertEquals(SecuredVisibility.Requirement.permission(ADMIN_LOCKOUTS), view.requirement());
 
-    AccessDenied denied = audit.single(AccessDenied.class);
+    AccessDenied denied = refusalOf(audit, "password/default/account:admin");
     assertEquals(LockoutManagementView.AUDIT_ROUTE, denied.route());
     // SL216 (CWE-778): the attempt names who tried and which lockout; until 00.87.00 neither
     assertEquals("mallory", denied.subjectId());
@@ -182,7 +205,7 @@ class LockoutManagementViewTest {
         SessionManagementScope.currentTenantAllowingDefault());
     long before = LockoutManagementView.auditPublisher().failures();
 
-    assertEquals(Optional.empty(), view.unlockIfAllowed(accountRow(view, "admin")));
+    assertEquals(Optional.empty(), view.unlockIfAllowed(lockoutOfAdmin()));
 
     assertEquals("Unlock refused: missing permission.", view.statusText());
     assertInstanceOf(LoginAttemptDecision.LockedOut.class,

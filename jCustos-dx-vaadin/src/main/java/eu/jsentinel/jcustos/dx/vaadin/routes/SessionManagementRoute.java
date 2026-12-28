@@ -14,7 +14,6 @@ import eu.jsentinel.jcustos.components.SessionManagementView;
 import eu.jsentinel.jcustos.session.SessionStore;
 import com.vaadin.flow.router.Route;
 import eu.jsentinel.jcustos.authorization.annotations.ProtectedBy;
-import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
 
 /**
  * Adapter-owned {@code @Route} for {@link SessionManagementView}.
@@ -81,8 +80,13 @@ public class SessionManagementRoute extends SessionManagementView {
                 + "before navigating to /" + ROUTE_NAME + ".")),
         SessionManagementContext.revoke(),
         // JS-SEC-068 (CWE-306): the same requirement guards navigation
-        // (via @ProtectedBy) and every Revoke click on the server.
-        SessionManagementContext.requirement().orElseGet(Requirement::none),
+        // (via @ProtectedBy) and every Revoke click on the server. SC092:
+        // without a published requirement @ProtectedBy denies everyone; the
+        // view falls back to the permission of the two-argument constructor,
+        // never to the empty requirement, so route and view never admit more
+        // than each other.
+        SessionManagementContext.requirement()
+            .orElse(SessionManagementView.DEFAULT_REQUIREMENT),
         // SC019 (CWE-639): whose sessions the route lists and revokes
         SessionManagementContext.scope());
   }

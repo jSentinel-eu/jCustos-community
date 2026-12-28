@@ -61,7 +61,12 @@ Flow application. The end state is a working app with:
   never under the session cookie (JS-SEC-117), and Revoke
   (`VaadinSessionRevocation::revoke`) ends the session at the click
   (JS-SEC-131); the view is limited to the signed-in administrator's
-  tenant (`SessionManagementScope.currentTenant()`, SC019)
+  tenant (`SessionManagementScope.currentTenant()`, SC019), and the
+  permission `SessionManagementView.PERMISSION` (`admin:sessions`)
+  guards the navigation (route annotation) as well as the listing and
+  every revoke on the server (`SessionManagementView.DEFAULT_REQUIREMENT`,
+  SC092 - since 00.87.00; generated views of earlier versions passed
+  `Requirement.none()` and should be re-rendered)
 - an `/admin/roles` view for assigning / revoking roles (admin-only)
 
 Validated against the `demo-vaadin` reference module in this repo. The
@@ -155,7 +160,7 @@ src/main/java/<base>/
     ├── HomeButton.java                   ← Optional<Button> helper — only when @Route(layout=UI.class)
     └── admin/                            ← admin-only views, all embedded in MainLayout
         ├── AuditView.java                ← @Route("audit",         layout=MainLayout.class) + @RequiresPermission("audit:read")
-        ├── SessionsView.java             ← @Route("admin/sessions",layout=MainLayout.class) + @RequiresPermission("admin:sessions")
+        ├── SessionsView.java             ← @Route("admin/sessions",layout=MainLayout.class) + @RequiresPermission(SessionManagementView.PERMISSION)
         └── AdminRolesView.java           ← @Route("admin/roles",   layout=MainLayout.class) + @RequiresPermission("admin:roles")
 
 src/main/resources/META-INF/services/
@@ -1066,6 +1071,7 @@ project is the security-for-flow reactor itself, swap to
   | `jcustos.sessions.column.action` | Action |
   | `jcustos.sessions.revoke` | Revoke |
   | `jcustos.sessions.status.active` / `.expired` / `.revoked` | ACTIVE / EXPIRED / REVOKED |
+  | `jcustos.sessions.listing-refused` | You lack the permission to see the sessions. |
 - **Second factors** (security keys, passkeys, TOTP, recovery codes,
   step-up, emergency access, 00.86.00). No template renders them; see
   "Second factors are opt-in (00.86.00)" above and

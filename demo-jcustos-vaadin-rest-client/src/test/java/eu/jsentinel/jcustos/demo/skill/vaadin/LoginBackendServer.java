@@ -95,6 +95,13 @@ public final class LoginBackendServer implements AutoCloseable {
   public static final String WHOAMI_ALICE =
       "{\"id\":\"5\",\"displayName\":\"Alice\",\"roles\":[\"USER\"],\"permissions\":[]}";
 
+  /**
+   * Whoami payload of an administrator with the session permission, as the {@code jcustos-rest}
+   * backend answers it for an account allowed to manage sessions (SC092).
+   */
+  public static final String WHOAMI_ADMIN = "{\"id\":\"1\",\"displayName\":\"Admin\","
+      + "\"roles\":[\"ADMIN\",\"USER\"],\"permissions\":[\"admin:sessions\"]}";
+
   private final HttpServer server;
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
   private final AtomicReference<Answer> loginAnswer =
@@ -103,6 +110,7 @@ public final class LoginBackendServer implements AutoCloseable {
   private final AtomicReference<String> lastLoginBody = new AtomicReference<>();
   private final AtomicInteger logoutCalls = new AtomicInteger();
   private final Set<String> liveTokens = ConcurrentHashMap.newKeySet();
+  private final Set<String> adminTokens = ConcurrentHashMap.newKeySet();
   private final RecordingAuditSink audit = new RecordingAuditSink();
   private final CountDownLatch release = new CountDownLatch(1);
   private final AtomicBoolean closed = new AtomicBoolean();
@@ -146,6 +154,20 @@ public final class LoginBackendServer implements AutoCloseable {
     return logoutCalls.get();
   }
 
+  /**
+   * Issues a live token whose {@code /api/whoami} answers {@link #WHOAMI_ADMIN}, for a test that
+   * acts as the signed-in administrator (SC092: the session view checks the permission the
+   * backend reports).
+   *
+   * @return the token
+   */
+  public String issueAdminToken() {
+    String token = "admin-" + java.util.UUID.randomUUID();
+    adminTokens.add(token);
+    liveTokens.add(token);
+    return token;
+  }
+
   /** Whether {@code token} is still accepted by this backend. */
   public boolean isLive(String token) {
     return liveTokens.contains(token);
@@ -178,7 +200,8 @@ public final class LoginBackendServer implements AutoCloseable {
       respond(exchange, Answer.status(HttpStatus.UNAUTHORIZED, "{\"error\":\"unauthenticated\"}"));
       return;
     }
-    respond(exchange, Answer.status(HttpStatus.OK, WHOAMI_ALICE));
+    boolean admin = bearerOf(exchange).filter(adminTokens::contains).isPresent();
+    respond(exchange, Answer.status(HttpStatus.OK, admin ? WHOAMI_ADMIN : WHOAMI_ALICE));
   }
 
   private void logout(HttpExchange exchange) throws IOException {

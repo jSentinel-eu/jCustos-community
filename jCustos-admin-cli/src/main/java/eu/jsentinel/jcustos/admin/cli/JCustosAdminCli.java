@@ -132,6 +132,13 @@ public final class JCustosAdminCli implements HasLogger {
   static final String PUK_OUTPUT_REDIRECTED = "Standard output is not a terminal: the new PUK"
       + " is written wherever it is redirected, with the permissions of the shell. Prefer"
       + " --puk-output file --puk-file PATH (an owner-only file).";
+  /**
+   * SC090 (CWE-598, CWE-532): the enrolment URL of the backend carries the token in its query; the
+   * warning does not repeat the URL.
+   */
+  static final String WARNING_TOKEN_IN_QUERY = "Warning: the enrolment link carries its token in"
+      + " the query string (?token=), which reaches the access logs of every proxy and container"
+      + " on the way. Let enrolmentUrlOf build the fragment form (#token=) instead.";
   private static final Set<String> OPTIONS = Set.of(OPTION_ACCOUNT, OPTION_TENANT,
       OPTION_PUK_OUTPUT, OPTION_PUK_FILE, OPTION_PUK_INPUT);
 
@@ -396,6 +403,10 @@ public final class JCustosAdminCli implements HasLogger {
       try {
         shown = backend.enrolmentUrlOf(new String(token)).filter(url -> !url.isBlank())
             .orElse(new String(token));
+        if (tokenInQuery(shown)) {
+          // SC090 (CWE-598): the URL is not repeated - it carries the token
+          err.println(WARNING_TOKEN_IN_QUERY);
+        }
       } catch (RuntimeException hookFailure) {
         shown = new String(token);
       } finally {
@@ -456,6 +467,28 @@ public final class JCustosAdminCli implements HasLogger {
     };
     err.println(error.code() + ": " + message);
     return exitCodeOf(error);
+  }
+
+  /**
+   * SC090: whether {@code url} carries a {@code token} parameter in its query - before any
+   * fragment, which a browser does not send.
+   */
+  static boolean tokenInQuery(String url) {
+    if (url == null) {
+      return false;
+    }
+    int fragment = url.indexOf('#');
+    String beforeFragment = fragment < 0 ? url : url.substring(0, fragment);
+    int query = beforeFragment.indexOf('?');
+    if (query < 0) {
+      return false;
+    }
+    for (String parameter : beforeFragment.substring(query + 1).split("&")) {
+      if (parameter.equals("token") || parameter.startsWith("token=")) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
