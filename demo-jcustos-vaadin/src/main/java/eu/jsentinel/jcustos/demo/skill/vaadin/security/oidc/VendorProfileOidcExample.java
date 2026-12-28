@@ -35,7 +35,7 @@ import java.util.function.Consumer;
  * common IdPs via their {@link VendorProfile}. One line per vendor selects the
  * IdP-specific claim mappers (Keycloak realm/resource roles, Entra app roles unqualified
  * with {@code wid:}/{@code group:} namespaced directory roles and groups + tid tenant,
- * Auth0 namespaced claims); everything else (discovery, JWKS rotation,
+ * Auth0 roles under a namespace of this application); everything else (discovery, JWKS rotation,
  * ID-token validation, auth-code + PKCE) is identical.
  *
  * <p>This class is a compile-checked example of the public vendor-profile API — it does
@@ -58,12 +58,28 @@ public final class VendorProfileOidcExample {
   private VendorProfileOidcExample() {
   }
 
-  private static VendorProfile profileFor(Idp idp) {
+  /**
+   * The profile for {@code idp}. For Auth0 the roles are read under a namespace of this
+   * application, {@code https://<host of the redirect URI>/roles} (SC070): every Auth0 Action of
+   * the tenant may write the claim, and under the shared jCustos default namespace two jCustos
+   * applications of one tenant would read each other's roles. Let the Action that writes the
+   * roles check {@code event.client.client_id} as well. An unusable namespace stops the wiring
+   * (fail closed); there is no fallback to the deprecated {@code Auth0Profile.INSTANCE}.
+   */
+  static VendorProfile profileFor(Idp idp, URI redirectUri) {
     return switch (idp) {
       case KEYCLOAK -> KeycloakProfile.INSTANCE;
       case ENTRA -> EntraProfile.INSTANCE;
-      case AUTH0 -> Auth0Profile.INSTANCE;
+      case AUTH0 -> Auth0Profile.forNamespace(auth0RolesNamespace(redirectUri))
+          .fold(profile -> profile, reason -> {
+            throw new IllegalStateException(reason);
+          });
     };
+  }
+
+  /** {@code https://<host of the redirect URI>/roles}, the Auth0 roles namespace of this application. */
+  static URI auth0RolesNamespace(URI redirectUri) {
+    return URI.create("https://" + redirectUri.getHost() + "/roles");
   }
 
   /**
@@ -78,7 +94,7 @@ public final class VendorProfileOidcExample {
     Objects.requireNonNull(clientId, "clientId");
     Objects.requireNonNull(clientSecret, "clientSecret");
     Objects.requireNonNull(redirectUri, "redirectUri");
-    VendorProfile profile = profileFor(idp);
+    VendorProfile profile = profileFor(idp, redirectUri);
     return o -> o
         .issuer(issuer)
         .clientId(clientId)

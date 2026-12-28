@@ -89,7 +89,10 @@ accordingly.
   `jsentinel-audit-event/v1`, `jsentinel-event/canonical-json/v1` —
   old signed data and NDJSON audit exports verify unchanged under jCustos.
 - The `jsentinel.eu` domain (docs, default Auth0 claim namespace
-  `https://jsentinel.eu/roles`).
+  `https://jsentinel.eu/roles`). Since 00.87.00 that default namespace and
+  `Auth0Profile.INSTANCE` are deprecated (SC070): move to
+  `Auth0Profile.forNamespace(URI.create("https://<your-app>/roles"))` and switch the Auth0
+  Action to the new claim at the same time.
 
 ## 5. Eclipse-Store storages: fresh start (breaking)
 

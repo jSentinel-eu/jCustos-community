@@ -616,6 +616,7 @@ class OidcClientAuthSkillTemplateTest {
     slots.put("VENDOR", "keycloak");
     slots.put("VENDOR_PROFILE", "KeycloakProfile");
     slots.put("VENDOR_PROFILE_PKG", "eu.jsentinel.jcustos.identity.vendor.keycloak");
+    slots.put("VENDOR_PROFILE_EXPR", "KeycloakProfile.INSTANCE");
     slots.put("ISSUER", "https://login.example.com/realms/app");
     slots.put("CLIENT_ID", CLIENT_ID);
     slots.put("CLIENT_AUTH", clientAuth);

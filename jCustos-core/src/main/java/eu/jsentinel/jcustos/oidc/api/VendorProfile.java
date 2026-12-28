@@ -56,7 +56,14 @@ public interface VendorProfile {
     return Optional.empty();
   }
 
-  /** @return a fully custom subject mapper, if the vendor needs more than role/tenant overrides. */
+  /**
+   * A subject mapper that replaces the issuer-prefixed default. Such a mapper must bind the
+   * subject id to the issuing instance as the default does (R-EXIT-1; SC072, since 00.87.00):
+   * an account id that is unique per instance only - GitHub's numeric id on github.com and on
+   * each Enterprise Server - must never meet the same id of another instance in one subject.
+   *
+   * @return a fully custom subject mapper, if the vendor needs more than role/tenant overrides.
+   */
   default Optional<ClaimsToSubjectMapper> subjectMapper() {
     return Optional.empty();
   }

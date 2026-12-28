@@ -16,14 +16,20 @@
  */
 package eu.jsentinel.jcustos.demo.skill.vaadin.security.oidc;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.oidc.VendorProfileOidcExample.Idp;
 import eu.jsentinel.jcustos.dx.vaadin.bootstrap.VaadinJCustosBootstrap;
+import eu.jsentinel.jcustos.identity.vendor.auth0.Auth0Profile;
+import eu.jsentinel.jcustos.oidc.api.VendorProfile;
 
 import java.net.URI;
 
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -44,5 +50,15 @@ class VendorProfileOidcExampleTest {
         idp, "https://idp.example.com/", "rp-client", "s3cret",
         URI.create("https://app.example.com/oauth2/callback"));
     assertNotNull(bootstrap, "vendor " + idp + " records a bootstrap");
+  }
+
+  @Test
+  @DisplayName("SC070: the Auth0 wiring reads roles under the application's own namespace, not the shared one")
+  void auth0UsesTheApplicationNamespace() {
+    VendorProfile profile = VendorProfileOidcExample.profileFor(Idp.AUTH0,
+        URI.create("https://app.example.com/oauth2/callback"));
+    Auth0Profile auth0 = assertInstanceOf(Auth0Profile.class, profile);
+    assertEquals("https://app.example.com/roles", auth0.rolesNamespace());
+    assertNotEquals("https://jsentinel.eu/roles", auth0.rolesNamespace());
   }
 }

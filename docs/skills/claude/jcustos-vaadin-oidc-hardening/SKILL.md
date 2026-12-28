@@ -206,7 +206,7 @@ URI redirect = HttpPushedAuthorizationRequestClient.authorizationRedirect(authzE
 A request object from `AuthorizationRequestSigner` (since 00.87.00) expires 60 seconds after
 signing (configurable up to 10 minutes), carries a random `jti` and the header
 `typ: oauth-authz-req+jwt`; it refuses the reserved claims `iss`, `aud`, `exp`, `nbf`, `iat`,
-`jti` and `sub` in the parameters. Push it through PAR rather than sending it by value.
+`jti` and `sub` and the parameters `request` and `request_uri` (RFC 9101 §4). Push it through PAR rather than sending it by value.
 
 ## Templates
 

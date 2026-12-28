@@ -75,6 +75,20 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
+    <!-- SC070 / SC072: the vendor-profile expression of the skill templates is compiled for
+         Auth0 (own roles namespace) and a GitHub Enterprise Server as well. -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-identity-vendor-auth0</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-identity-vendor-github</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
     <!-- SB82: the loopback identity provider the real authorization-code flow and the
          ID-token validation of the @OidcAuthenticated navigation test talk to -->
     <dependency>

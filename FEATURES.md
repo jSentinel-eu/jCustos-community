@@ -800,7 +800,15 @@ ausgeschlossene öffentliche Methode ganz ohne Einschränkung ergibt die
 Warnung `processing/deny-by-default-not-applied`; eine Einschränkung, die
 über mehr als eine Ebene zusammengesetzt ist, ergibt
 `processing/nested-composed-security-annotation`. `@PropagateToken` zählt
-nicht als Einschränkung.
+nicht als Einschränkung. Seit **V00.87** (SC069, CWE-862) schreibt der
+`PropagateTokenProcessor` für eine `@Secured`-Klasse keinen Wrapper
+`<Typ>Propagating` mehr, sondern bricht die Kompilierung mit
+`propagation/secured-target` ab: Dieser Wrapper ruft `super` ohne Prüfung auf
+und lief neben dem geschützten `<Typ>Secured` ohne Einschränkung,
+Deny-by-default und Audit. Unterstützter Weg: `@PropagateToken` an ein
+Interface setzen und `PropagatingProxy.wrap(Iface.class, new XSecured())`
+verwenden; dieser Proxy ruft Advisor und Strategie vor der Prüfung von
+`XSecured` auf (Entscheidung SC069-D1).
 
 ---
 
@@ -2335,6 +2343,30 @@ otherwise offer no step-up. For a provider that does not know the BR-1 `acr` val
 session); the guard warns about it once at start-up. A `FederatedStepUp` replaces a `nonce` named
 in its `params` by its own; a custom `AuthorizationCodeFlow` must hand the request's nonce back in
 `CallbackResult.nonce()`, as `HttpAuthorizationCodeFlow` does.
+
+### OIDC vendor profiles: own Auth0 namespace, GitHub bound to its instance (SC070, SC072, since 00.87.00)
+
+| Type / member | Purpose |
+|---|---|
+| `Auth0Profile.forNamespace(URI)` (auth0) ⚠️ `@ExperimentalJCustosApi` | The profile reads the roles under the application's own namespace claim: an absolute `https` URL with a host; the shared `https://jsentinel.eu/roles` (any host under `jsentinel.eu`) and hosts under `auth0.com`, `webtask.io`, `webtask.run` are refused (`Result` failure with the reason). The namespace is unique per application of the tenant, and the Auth0 Action that writes the roles checks `event.client.client_id`: every Action runs for every client of the tenant. `rolesNamespace()` names it. `INSTANCE` and `DEFAULT_NAMESPACE` are `@Deprecated(forRemoval = true)`: under the shared namespace two jCustos applications of one tenant read each other's roles (CWE-1188, CWE-269). The public constructor checks its namespace the same way and throws `IllegalArgumentException` (decision SC070-D1). |
+| `GitHubProfile.forHost(String)` (github) ⚠️ `@ExperimentalJCustosApi` | One profile per GitHub Enterprise Server: subject id `github@<host>#<id>`; `INSTANCE` stays the profile for github.com with `github#<id>`. Account ids are unique per instance only, so up to 00.86.00 account 57 of a server and of github.com shared one subject (CWE-694, CWE-290). The host is DNS labels with an optional port, lower-cased; `github.com` and `api.github.com` are refused. An id token handed to the mapper with an `iss` of another instance is refused (decision SC072-D1); without `iss` nothing changes. |
+| `VendorProfile.subjectMapper()` (core) | Javadoc: a replacing subject mapper binds the subject id to the issuing instance (R-EXIT-1). |
+
+The `jcustos-vaadin-oidc` skill renders the profile through the new slot
+`{{VENDOR_PROFILE_EXPR}}`: `Auth0Profile.forNamespace(...)` with `{{AUTH0_ROLES_NAMESPACE}}`
+for Auth0 (fail closed at the start), `GitHubProfile.forHost("{{GITHUB_HOST}}")` for an
+Enterprise Server, `XProfile.INSTANCE` otherwise.
+
+### OAuth2 token introspection: separate caches, single flight (SC073, since 00.87.00)
+
+`HttpIntrospectionClient` (oauth2) keeps active decisions in a least-recently-used map (4 096
+entries by default, each until `min(now + TTL, exp)`, JS-SEC-006) and inactive ones in a
+separate, smaller map (1 024 entries, at most 30 seconds, `DEFAULT_NEGATIVE_TTL_MILLIS`), so the
+inactive results of unknown tokens cannot displace active entries (CWE-400, CWE-770). Concurrent
+look-ups of the same uncached token share one call to the endpoint; an endpoint error is shared
+by the waiting callers and not cached. Expired entries are removed when read. A new constructor
+takes the TTL and both bounds. No limit on concurrent introspections of different tokens
+(decision SC073-D1).
 
 ### Security keys over REST: ceremony endpoints and interim token (S10a)
 

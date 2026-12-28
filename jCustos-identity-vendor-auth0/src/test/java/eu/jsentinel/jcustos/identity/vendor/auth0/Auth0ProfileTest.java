@@ -17,6 +17,8 @@
 package eu.jsentinel.jcustos.identity.vendor.auth0;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
@@ -24,6 +26,7 @@ import eu.jsentinel.jcustos.jwt.api.JoseHeader;
 import eu.jsentinel.jcustos.jwt.api.ValidatedJwt;
 import eu.jsentinel.jcustos.oidc.api.ValidatedIdToken;
 
+import java.net.URI;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -57,11 +60,50 @@ class Auth0ProfileTest {
   }
 
   @Test
-  @DisplayName("the default INSTANCE uses the jCustos default namespace")
+  @DisplayName("the default INSTANCE uses the jCustos default namespace (deprecated, kept for compatibility)")
+  @SuppressWarnings("removal")
   void defaultNamespace() {
     Set<RoleName> roles = Auth0Profile.INSTANCE.rolesMapper().orElseThrow().mapRoles(
         idToken(Map.of(Auth0Profile.DEFAULT_NAMESPACE, List.of("user"))), Optional.empty());
     assertEquals(Set.of(new RoleName("user")), roles);
     assertEquals("auth0", Auth0Profile.INSTANCE.id());
+  }
+  @Test
+  @DisplayName("SC070: forNamespace reads the application's own claim and ignores the shared one")
+  void ownNamespaceIgnoresSharedClaim() {
+    Auth0Profile appB = Auth0Profile.forNamespace(URI.create("https://app-b.example/roles"))
+        .getOrThrow();
+    assertEquals("https://app-b.example/roles", appB.rolesNamespace());
+    assertEquals(Set.of(), appB.rolesMapper().orElseThrow().mapRoles(
+        idToken(Map.of("https://jsentinel.eu/roles", List.of("admin"))), Optional.empty()),
+        "a role claim another application's Action wrote under the shared namespace is ignored");
+    assertEquals(Set.of(new RoleName("admin")), appB.rolesMapper().orElseThrow().mapRoles(
+        idToken(Map.of("https://app-b.example/roles", List.of("admin"))), Optional.empty()));
+  }
+
+  @Test
+  @DisplayName("SC070: forNamespace refuses the shared, Auth0-reserved, relative and http namespaces")
+  void forNamespaceRefusesUnsafeNamespaces() {
+    for (String refused : List.of("https://jsentinel.eu/roles", "https://roles.jsentinel.eu/x",
+        "https://tenant.auth0.com/roles", "https://x.webtask.run/roles",
+        "https://x.webtask.io/roles", "https://auth0.com/roles", "x",
+        "http://app.example/roles", "https:///roles", "urn:app:roles")) {
+      assertTrue(Auth0Profile.forNamespace(URI.create(refused)).isFailure(), refused);
+    }
+    assertTrue(Auth0Profile.forNamespace(null).isFailure());
+    assertTrue(Auth0Profile.forNamespace(URI.create("https://myauth0.com.example/roles"))
+        .isSuccess(), "a host that only contains a reserved name is the application's own");
+  }
+
+  @Test
+  @DisplayName("SC070 (decision SC070-D1): the public constructor checks its namespace as forNamespace does")
+  void constructorChecksNamespace() {
+    for (String refused : List.of("x", "https://tenant.auth0.com/roles",
+        "https://jsentinel.eu/roles", "http://app.example/roles", "not a uri")) {
+      assertThrows(IllegalArgumentException.class, () -> new Auth0Profile(refused), refused);
+    }
+    assertThrows(NullPointerException.class, () -> new Auth0Profile(null));
+    assertEquals("https://app.example/roles",
+        new Auth0Profile("https://app.example/roles").rolesNamespace());
   }
 }

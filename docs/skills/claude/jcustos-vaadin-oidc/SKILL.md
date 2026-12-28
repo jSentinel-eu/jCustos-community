@@ -104,7 +104,9 @@ view. For a STRICT app, do not register `OidcBootstrapExtension` (leave
 
 | Slot | Example | Default if missing |
 |---|---|---|
-| **IdP vendor** | keycloak / entra / auth0 / okta / google / github | ask (drives the vendor module + `*Profile.INSTANCE`) |
+| **IdP vendor** | keycloak / entra / auth0 / okta / google / github | ask (drives the vendor module + `{{VENDOR_PROFILE_EXPR}}`) |
+| **Auth0 roles namespace** (auth0 only) | `https://app.example.com/roles` | `https://<host of the redirect URI>/roles`; unique per application of the tenant (SC070) |
+| **GitHub host** (github only) | `ghes.corp.example` for GitHub Enterprise Server | none: github.com; ask only if the brief names an Enterprise Server (SC072) |
 | **Issuer URL** | `https://login.example.com/realms/app` | ask (no sensible default) |
 | **Client ID** | `my-vaadin-rp` | ask |
 | **Client type** | `confidential` (server-side Vaadin app, the normal case) or `public` (no secret, PKCE only) | `confidential`; check with the user only if the brief hints at a public client |
@@ -135,6 +137,9 @@ Every file in `references/` ends with `.tmpl`. Substitute then write.
 | `{{VENDOR}}` | `keycloak` / `entra` / `auth0` / `okta` / `google` / `github` |
 | `{{VENDOR_PROFILE}}` | `KeycloakProfile` / `EntraProfile` / `Auth0Profile` / `OktaProfile` / `GoogleProfile` / `GitHubProfile` |
 | `{{VENDOR_PROFILE_PKG}}` | `eu.jsentinel.jcustos.identity.vendor.<vendor>` |
+| `{{VENDOR_PROFILE_EXPR}}` | `{{VENDOR_PROFILE}}.INSTANCE` for keycloak / entra / okta / google and for github.com; for auth0 `Auth0Profile.forNamespace(URI.create("{{AUTH0_ROLES_NAMESPACE}}")).fold(p -> p, reason -> { throw new IllegalStateException(reason); })`; for a GitHub Enterprise Server `GitHubProfile.forHost("{{GITHUB_HOST}}")`. Never `Auth0Profile.INSTANCE` - it reads roles under the namespace every jCustos application shares (SC070) |
+| `{{AUTH0_ROLES_NAMESPACE}}` | auth0 only: the roles namespace of this application, an `https` URL it controls, such as `https://app.example.com/roles` |
+| `{{GITHUB_HOST}}` | GitHub Enterprise Server only: its host, such as `ghes.corp.example` |
 | `{{ISSUER}}` / `{{CLIENT_ID}}` | `https://login.example.com/realms/app` / `my-vaadin-rp` |
 | `{{CLIENT_AUTH}}` | `confidential` / `public` — selects which `OidcClientAuth.{{CLIENT_AUTH}}.java.tmpl` is rendered; there is no secret token |
 | `{{APP_PREFIX}}` | `bookstore` — prefix of the system property `{{APP_PREFIX}}.oidc.client-secret-file` |
@@ -191,7 +196,7 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
    - `var flow = new HttpAuthorizationCodeFlow(config, tokenClient, new VaadinSessionStateStore());`
    - `var jwt = new NimbusJwtValidator(AlgorithmProfile.STRICT_MODERN.toAllowList(), new HttpJwksClient(md.jwksUri()), ClaimExpectations…(ISSUER, CLIENT_ID), Instant::now);`
    - `var idTokenValidator = new DefaultIdTokenValidator(jwt);`
-   - `var claimsMapper = {{VENDOR_PROFILE}}.INSTANCE.subjectMapper().orElse(new DefaultClaimsToSubjectMapper(... vendor roles/permissions/tenant mappers ...));`
+   - `var claimsMapper = {{VENDOR_PROFILE_EXPR}}.subjectMapper().orElse(new DefaultClaimsToSubjectMapper(... vendor roles/permissions/tenant mappers ...));`
    - `OidcClientAuth.clientAuth()` = `new ClientSecretBasic(CLIENT_ID, SecretValue.ofChars(secret))` with the secret read at run time from a file or the environment, the intermediate `char[]` zeroed afterwards (confidential) **or** `new NoneAuthentication(CLIENT_ID)` (public; PKCE carries the proof). Never `SecretValue.ofString("…")` with a literal.
 2. **Login (`OidcLoginView` @Route("login"))**:
    - `String nonce = randomUrlSafe();`
@@ -457,6 +462,20 @@ GitHub via UserInfo only). The vendor profile handles this — `OidcClients` tak
 mappers (`vp.rolesMapper()`, …) — so don't hand-roll a mapper unless the user has custom
 claims, in which case replace the profile's mapper in `OidcClients`. A `.rolesMapper(...)`
 on the `.oidc(...)` bootstrap is recorded only and changes nothing (SB41).
+
+Auth0 delivers the roles under a namespace claim that an Action writes. Every Action of a
+tenant runs for every client unless it checks `event.client.client_id`, so the namespace must
+be one of this application, unique per application of the tenant (`Auth0Profile.forNamespace`,
+00.87.00, SC070); `Auth0Profile.INSTANCE` with the shared `https://jsentinel.eu/roles` is
+deprecated, because two jCustos applications of one tenant would read each other's roles. Tell
+the user to write the roles in the Action under the rendered namespace and to filter on
+`event.client.client_id`.
+
+GitHub account ids are unique per GitHub instance only. `GitHubProfile.INSTANCE` is for
+github.com; each GitHub Enterprise Server gets its own `GitHubProfile.forHost("<host>")`
+(00.87.00, SC072), which keys the subject as `github@<host>#<id>`, so equal ids of two instances
+never meet in one subject. With more than one GitHub instance render one `OidcClients` per
+instance, each with its own profile.
 
 Entra's three sources carry different trust, so `EntraProfile` keeps them in separate
 namespaces (00.87.00, ER53): app roles from `roles` stay unqualified, directory roles from

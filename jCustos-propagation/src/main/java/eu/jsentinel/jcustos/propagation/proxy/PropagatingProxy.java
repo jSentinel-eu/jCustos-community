@@ -44,7 +44,16 @@ import java.util.concurrent.ConcurrentHashMap;
  * 00.84.30; before, the inner call inherited the outer header). Useful
  * for tests, lambdas, and consumers that already work with interfaces;
  * production code on concrete classes uses the compile-time
- * {@code <Type>Propagating} wrapper (V00.74 Prompt 013).
+ * {@code <Type>Propagating} wrapper (V00.74 Prompt 013) - not for a
+ * {@code @Secured} class, for which the processor refuses that wrapper with
+ * {@code propagation/secured-target} (SC069, since 00.87.00).
+ *
+ * <p><strong>With {@code @Secured} (SC069).</strong> For a guarded class put
+ * {@code @PropagateToken} on an interface and wrap the guarded instance:
+ * {@code PropagatingProxy.wrap(Iface.class, new XSecured())}. This proxy resolves
+ * the header - and so runs the strategy, a token exchange for instance - before the
+ * delegate's guard is consulted; a refused caller still causes one strategy call,
+ * with its own (or no) credential.
  *
  * <p><strong>Default methods</strong> (SC012, since 00.87.00). A default method of the
  * interface that the delegate does not override runs on the proxy

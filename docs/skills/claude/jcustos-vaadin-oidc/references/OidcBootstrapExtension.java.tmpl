@@ -34,7 +34,7 @@ public final class OidcBootstrapExtension implements BootstrapExtension {
         .clientId(OidcClients.CLIENT_ID)
         .redirectUri(URI.create(OidcClients.REDIRECT_URI))
         .scope({{SCOPES}})
-        .vendor({{VENDOR_PROFILE}}.INSTANCE);
+        .vendor({{VENDOR_PROFILE_EXPR}});
   }
 
   @Override

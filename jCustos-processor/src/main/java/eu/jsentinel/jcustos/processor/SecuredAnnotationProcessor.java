@@ -199,7 +199,10 @@ import java.util.stream.Stream;
  * <p>An annotation that {@link JCustosAnnotation @JCustosAnnotation} binds
  * with {@code kind = Kind.ADVICE} - core's {@code @PropagateToken} - is no
  * restriction, for the processor as for the run-time scanner: it neither
- * guards a method nor keeps deny-by-default from applying. Every other
+ * guards a method nor keeps deny-by-default from applying. The generated
+ * {@code <Type>Secured} propagates no token; the propagation processor refuses
+ * its unguarded {@code <Type>Propagating} wrapper for a {@code @Secured} class
+ * with {@code propagation/secured-target} (SC069, since 00.87.00). Every other
  * binding is a restriction and must name an {@link AccessEvaluator} or
  * {@link AuthorizationEvaluator}; one that names another class fails the
  * compilation with {@code processing/restriction-without-evaluator} (SL021,

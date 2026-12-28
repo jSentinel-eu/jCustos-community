@@ -964,6 +964,52 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | Enterprise `AuditEventCanonicalizer` | The comment on the reduction of `sessionId` no longer says that the Vaadin adapter passes the live session id; the reduction stays as defence in depth for stored entries of earlier releases. |
 | Tests | `AuditEventBusListenerTest.mappedLoginSucceededHasNoSession`; the contract test runs in `InMemoryAuditEventStoreContractTest` and `EclipseStoreAuditEventStoreContractTest`. |
 
+### A `@Secured` class gets no unguarded propagation wrapper (SC069, CWE-862, CWE-693, decision SC069-D1)
+
+| Area | Change |
+|---|---|
+| Cause | For a class with `@Secured` and `@PropagateToken` (on the class or a method) both processors wrote a subclass: `<Type>Secured` guarded every method but propagated no token, `<Type>Propagating` propagated the token but called `super` without `JCustosEnforcer` - no restriction, no deny-by-default, no audit event, and a public no-argument constructor. A developer whose `<Type>Secured` was refused downstream for want of a token found the unguarded wrapper as the obvious fix; the build stayed green. |
+| `PropagateTokenProcessor` (`jCustos-propagation-processor`), behaviour change | A target class that carries `@Secured` (compared by name, so no new dependency) is refused with the compile error `propagation/secured-target` and no wrapper is written - for the annotation on the class or a method, and for a nested class. The message names the supported way: `@PropagateToken` on an interface and `PropagatingProxy.wrap(Iface.class, new XSecured())`. Classes without `@Secured` keep their wrapper unchanged. Composing guard and propagation in `<Type>Secured` is left to a later version (decision SC069-D1). |
+| Docs | Javadoc of `PropagateTokenProcessor`, `PropagatingProxy` (the compile-time wrapper is not for `@Secured` classes; the proxy runs the strategy before the delegate's guard), `Secured` and `SecuredAnnotationProcessor`; `docs/dx/5-minute-setup-propagation.md`, `FEATURES.md` (section 10b). |
+| Tests | `SecuredPropagationCompositionTest` (5, new, the real processor in-process): a `@Secured` class with an annotated method, both annotations on the class, a nested `@Secured` class - each fails with `propagation/secured-target` and no `...Propagating` source; a class with `@PropagateToken` only keeps its wrapper; beside a refused class an unannotated one keeps its wrapper. Four of the five fail without the change. |
+
+### Auth0 roles are read under the application's own namespace (SC070, CWE-1188, CWE-269, decision SC070-D1)
+
+| Area | Change |
+|---|---|
+| Cause | `Auth0Profile.INSTANCE` read the roles under `https://jsentinel.eu/roles`, a namespace every jCustos application shares, and the skill template, the demo and the DX guide offered nothing else. Auth0 Actions run for every client of a tenant unless they check `event.client.client_id`, so two jCustos applications of one tenant read each other's role claims: an `admin` meant for one application granted `@RequiresRole("admin")` in the other. The constructor accepted any string. |
+| `Auth0Profile` (`jCustos-identity-vendor-auth0`) | New `forNamespace(URI)` (experimental, `Result<Auth0Profile, String>`): an absolute `https` URL with a host; refused are any host under `jsentinel.eu` and hosts under `auth0.com`, `webtask.io` and `webtask.run`, which Auth0 reserves. New `rolesNamespace()`. `INSTANCE` and `DEFAULT_NAMESPACE` are `@Deprecated(since = "00.87.00", forRemoval = true)` and keep working. The public constructor applies the same check and throws `IllegalArgumentException` (decision SC070-D1). Class Javadoc rewritten: the namespace is the application's, unique per application of the tenant; Actions filter on `event.client.client_id`. |
+| Skill `jcustos-vaadin-oidc` | New slot `{{VENDOR_PROFILE_EXPR}}` in `OidcClients.java.tmpl` and `OidcBootstrapExtension.java.tmpl` (so the recorded profile is the wired one): `XProfile.INSTANCE`, for Auth0 `Auth0Profile.forNamespace(URI.create("{{AUTH0_ROLES_NAMESPACE}}"))` that stops the start when the namespace is refused - no fallback to `INSTANCE`. `SKILL.md`: brief slot "Auth0 roles namespace" (default `https://<host of the redirect URI>/roles`), vendor notes. The installed copy below `~/.claude/skills` is not part of the repository and is refreshed by the next skill installation. |
+| Demo, docs | `VendorProfileOidcExample` (`demo-jcustos-vaadin`) builds the Auth0 profile with `https://<host of the redirect URI>/roles`; `docs/dx/5-minute-setup-oidc.md` (profile table and a paragraph on the namespace), `jcustos-migration/SKILL.md`, `FEATURES.md`. |
+| Tests | `Auth0ProfileTest` (+3): an own namespace ignores a claim under the shared one and reads its own; `forNamespace` refuses the shared, reserved, relative, `http`, hostless and `urn:` namespaces and `null`; the constructor refuses `"x"`, a tenant domain, the shared and an `http` namespace. `Auth0ProfileAssurancePresetTest` uses `forNamespace`. `VendorProfileSkillTemplateTest` (3, new, `jCustos-identity-oidc-vaadin`): the rendered Auth0 templates carry the namespace and no `Auth0Profile.INSTANCE` and compile; Keycloak keeps `INSTANCE`. `VendorProfileOidcExampleTest` (+1). |
+
+### Request objects refuse `request` and `request_uri` (SC071) - otherwise already fixed by SL182
+
+| Area | Change |
+|---|---|
+| Already fixed | SL182 (commit `6136810a`): `iat`, `nbf`, `exp` and a 128-bit `jti`, `typ: oauth-authz-req+jwt` through the new `JwtSigner.sign(claims, key, type)`, the reserved claims and a foreign `client_id` refused. |
+| `AuthorizationRequestSigner` (`jCustos-oauth2`, experimental), behaviour change | Follow-up: parameters named `request` or `request_uri` are refused with `IllegalArgumentException` as well; RFC 9101 §4 forbids them inside a request object. |
+| Docs, tests | Class Javadoc, `docs/dx/5-minute-setup-oidc.md`, `jcustos-vaadin-oidc-hardening/SKILL.md`; `AuthorizationRequestSignerTest.reservedClaimsAreRefused` covers both names. |
+
+### A GitHub account id is bound to its GitHub instance (SC072, CWE-694, CWE-290, decision SC072-D1)
+
+| Area | Change |
+|---|---|
+| Cause | `GitHubProfile` replaces the issuer-prefixed subject mapper and keyed the subject as `github#<id>` for every instance. GitHub account ids are unique per instance only - every GitHub Enterprise Server numbers its accounts independently - so with github.com and a server, or two servers, account 57 of one and account 57 of the other became one subject with the same local roles and data. |
+| `GitHubProfile` (`jCustos-identity-vendor-github`) | New `forHost(String)` (experimental): the profile of one Enterprise Server, subject id `github@<host>#<id>`; the host is DNS labels with an optional port, lower-cased, and contains neither `#` nor `@`, so the encoding stays injective (R-EXIT-1). `github.com` and `api.github.com` are refused - they use `INSTANCE`, which keeps `github#<id>` for github.com. New `host()`. When the id token handed to the mapper carries an `iss`, its host must be the profile's (`github.com` or `api.github.com` for `INSTANCE`); another or an unreadable issuer is refused with `IllegalArgumentException` (decision SC072-D1). Without `iss` nothing changes. |
+| `VendorProfile.subjectMapper()` (core) | Javadoc: a replacing mapper binds the subject id to the issuing instance. |
+| Docs | Class Javadoc; `docs/dx/5-minute-setup-oidc.md` (profile table, paragraph), `jcustos-vaadin-oidc/SKILL.md` (slot `{{GITHUB_HOST}}`, `GitHubProfile.forHost(...)` through `{{VENDOR_PROFILE_EXPR}}`), `FEATURES.md`. |
+| Tests | `GitHubProfileTest` (+7): github.com unchanged; a server separated from github.com and two servers from each other, with and without UserInfo; host normalisation and port; 15 refused hosts; the issuer check for `forHost` and `INSTANCE`; a role stored in a real `InMemoryRoleAssignmentStore` for the github.com subject does not reach the server account with the same id. `VendorProfileSkillTemplateTest` renders and compiles `GitHubProfile.forHost(...)`. |
+
+### Token introspection keeps active and inactive decisions apart and bundles concurrent look-ups (SC073, CWE-400, CWE-770, decision SC073-D1)
+
+| Area | Change |
+|---|---|
+| Cause | The Javadoc of `HttpIntrospectionClient` promised a bounded LRU map, but the map kept insertion order: an entry was evicted 4 096 insertions later however often it had been read. Inactive decisions of unknown tokens - which any anonymous caller can send - took the same 4 096 places and pushed the active entries of real users out; N concurrent look-ups of one uncached token made N calls to the authorisation server; an expired entry stayed in the map. |
+| `HttpIntrospectionClient` (`jCustos-oauth2`), behaviour change | Active decisions in a least-recently-used map (`DEFAULT_MAX_ENTRIES`, 4 096), each until `min(now + TTL, exp)` as before (JS-SEC-006); inactive decisions in a separate map (`DEFAULT_MAX_NEGATIVE_ENTRIES`, 1 024) for at most `DEFAULT_NEGATIVE_TTL_MILLIS` (30 seconds, concept V00.77 §8.3) instead of 60. Expired entries are removed when read, an already expired active result is not stored. Single flight per token hash: the waiting callers receive the leader's result, an endpoint error included, which is not cached; they wait at most twice `OAuth2FormPost.TIMEOUT`. New six-argument constructor with TTL and both bounds (`@since 00.87.00`); the existing constructors keep their defaults. No limit on concurrent introspections of different tokens (decision SC073-D1). |
+| Docs | Class Javadoc and constants; `FEATURES.md`. |
+| Tests | `HttpIntrospectionClientCacheTest` (8, new, real JDK `HttpServer` on loopback counting the calls per token): 5 000 unknown tokens leave an active entry that is read in between cached (one call; before: two); LRU order with four entries; 16 concurrent look-ups make one call (before: 16) and share a 503; the inactive bound and TTL; inactive entries never take active places; the bounds are checked. `HttpIntrospectionRevocationTest` unchanged. |
+
 ### The abuse detection counts an IPv6 client for its /64 (SL033)
 
 | Area | Change |
@@ -2941,6 +2987,10 @@ maintainer's confirmation:
 | SC058-D1 (`dfa9c164`) | Is the toString guard extended now with package-bound session-id names, or with T4-D2? | (a) Now, in all copies for the new names and package-bound in core and vaadin (recommended, proposed) |
 | SC059-D1 (`fbee869f`) | Does a failing `LogoutListener` reach the caller by default? | (a) Non-blocking by default, opt-in `failClosed()` (recommended, proposed) |
 | SC060-D1 (`bcf8ee41`) | Does `InMemoryCredentialStore` apply the name policy by default? | (a) Yes, with `SubjectNamePolicy.permissive()` as opt-out (recommended, proposed) |
+| SC069-D1 (`889c1809`) | Is `@PropagateToken` on a `@Secured` class refused, or are guard and propagation composed in `<Type>Secured`? | (a) Refused with `propagation/secured-target`; the composition is a later feature (recommended, proposed) |
+| SC070-D1 (`22a28a71`) | Does the public constructor `Auth0Profile(String)` check its namespace as `forNamespace` does? | (a) Yes, `https` only, `IllegalArgumentException` (recommended, proposed) |
+| SC072-D1 (`9ce7f8b4`) | Does the GitHub mapper compare a present `iss` for `INSTANCE` with github.com as well? | (a) Yes, for `INSTANCE` (`github.com`, `api.github.com`) and `forHost` (recommended, proposed) |
+| SC073-D1 (`60ca691a`) | Does `HttpIntrospectionClient` limit concurrent introspections with a semaphore? | (a) No; single flight and separate caches, throttling belongs in front of the resource server (recommended, proposed) |
 
 ## Upgrading
 
@@ -4893,3 +4943,29 @@ deploying, check:
   `requestedAccount` `null`; no migration step is needed.
 - **A mapped `LoginSucceeded` has no session (SC068).** `AuditEventMapper` passes `null`
   instead of `unknown` as `sessionId`; code that expected the placeholder checks for `null`.
+- **`@Secured` with `@PropagateToken` on one class (SC069), build break.** Such a class fails
+  the build with `propagation/secured-target`, and `<Type>Propagating` is no longer generated for
+  it. Code that instantiated that wrapper ran every restricted method unguarded: put
+  `@PropagateToken` on an interface the class implements and use
+  `PropagatingProxy.wrap(Iface.class, new XSecured())`, or drop `@Secured` if the class really is
+  public. The proxy calls the strategy before the guard refuses a caller.
+- **Auth0 roles namespace (SC070), deprecation and behaviour change.** `Auth0Profile.INSTANCE` and
+  `DEFAULT_NAMESPACE` are deprecated for removal; build the profile with
+  `Auth0Profile.forNamespace(URI.create("https://<your-app>/roles"))` and change the Auth0 Action
+  that writes `https://jsentinel.eu/roles` to the new claim in the same step - otherwise the
+  application sees no roles after the switch (fail closed). Let the Action check
+  `event.client.client_id`. `new Auth0Profile(String)` now throws `IllegalArgumentException` for a
+  namespace that is not an absolute `https` URL or lies under `jsentinel.eu`, `auth0.com`,
+  `webtask.io` or `webtask.run`.
+- **Request objects (SC071).** `AuthorizationRequestSigner.sign` refuses parameters named `request`
+  or `request_uri`; remove them from the map - they belong beside the request object, not in it.
+- **GitHub Enterprise Server (SC072), migration for servers wired with `INSTANCE`.** Use
+  `GitHubProfile.forHost("<host>")` for each Enterprise Server; github.com keeps `INSTANCE` and its
+  subject ids. Subjects of a server that was wired with `INSTANCE` change from `github#<id>` to
+  `github@<host>#<id>`: re-key role assignments, subject stores, session and audit references once.
+  Where two instances already ran with `INSTANCE`, their merged entries cannot be split
+  automatically - check them against the login source. A placeholder id token passed to the
+  mapper must carry no `iss` or the instance's own; another one is now refused.
+- **Introspection cache (SC073).** Inactive introspection results are cached for at most
+  30 seconds instead of 60 and in a map of their own; a waiting caller of a concurrent look-up
+  receives the leader's result, including an endpoint error. No code change is needed.

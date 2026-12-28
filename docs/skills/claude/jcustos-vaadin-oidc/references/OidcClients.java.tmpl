@@ -99,7 +99,10 @@ public final class OidcClients {
         Instant::now);
     this.idTokenValidator = new DefaultIdTokenValidator(jwt);
 
-    VendorProfile vp = {{VENDOR_PROFILE}}.INSTANCE;
+    // SC070 / SC072: Auth0 reads roles under this application's own namespace, a GitHub
+    // Enterprise Server has a profile per host; an unusable namespace or host stops the start
+    // instead of falling back to a shared default.
+    VendorProfile vp = {{VENDOR_PROFILE_EXPR}};
     this.claimsMapper = vp.subjectMapper().orElseGet(() -> new DefaultClaimsToSubjectMapper(
         vp.rolesMapper().orElse(EmptyRolesMapper.INSTANCE),
         vp.permissionsMapper().orElse(EmptyPermissionsMapper.INSTANCE)));

@@ -17,12 +17,18 @@
 package eu.jsentinel.jcustos.identity.vendor.github;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
+import eu.jsentinel.jcustos.authorization.api.roles.InMemoryRoleAssignmentStore;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentKey;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.jwt.api.JoseHeader;
 import eu.jsentinel.jcustos.jwt.api.ValidatedJwt;
+import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.oidc.api.UserInfoResponse;
 import eu.jsentinel.jcustos.oidc.api.ValidatedIdToken;
 
@@ -30,6 +36,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -136,5 +143,111 @@ class GitHubProfileTest {
     assertEquals("github#12345", mapper.map(idTokenWithSub("12345"), Optional.empty()).subjectId());
     assertThrows(IllegalArgumentException.class,
         () -> mapper.map(idTokenWithSub("octocat"), Optional.empty()));
+  }
+  private static ValidatedIdToken idTokenWithIssuer(String sub, String issuer) {
+    return new ValidatedIdToken(new ValidatedJwt("c",
+        new JoseHeader("RS256", Optional.empty(), Optional.empty()),
+        Map.of("sub", sub, "iss", issuer), Instant.now()),
+        Optional.empty(), Optional.empty(), Optional.empty(), List.of(), Optional.empty(),
+        Optional.empty());
+  }
+
+  private static String subjectOf(GitHubProfile profile, ValidatedIdToken idToken,
+                                  Optional<UserInfoResponse> userInfo) {
+    return profile.subjectMapper().orElseThrow().map(idToken, userInfo).subjectId();
+  }
+
+  private static final UserInfoResponse ID_57 = new UserInfoResponse("57", Map.of("id", 57L));
+
+  @Test
+  @DisplayName("SC072: github.com keeps github#<id>")
+  void githubComUnchanged() {
+    assertEquals("github#57",
+        subjectOf(GitHubProfile.INSTANCE, placeholderIdToken(), Optional.of(ID_57)));
+    assertEquals(Optional.empty(), GitHubProfile.INSTANCE.host());
+  }
+
+  @Test
+  @DisplayName("SC072: an Enterprise Server binds the id to its host, apart from github.com")
+  void enterpriseServerIsSeparated() {
+    String ghes = subjectOf(GitHubProfile.forHost("ghes.corp.example"), placeholderIdToken(),
+        Optional.of(ID_57));
+    assertEquals("github@ghes.corp.example#57", ghes);
+    assertNotEquals(subjectOf(GitHubProfile.INSTANCE, placeholderIdToken(), Optional.of(ID_57)),
+        ghes);
+    assertEquals("github", GitHubProfile.forHost("ghes.corp.example").id());
+  }
+
+  @Test
+  @DisplayName("SC072: two Enterprise Servers give different ids for id 1, with and without UserInfo")
+  void twoEnterpriseServersAreSeparated() {
+    UserInfoResponse id1 = new UserInfoResponse("1", Map.of("id", 1L));
+    GitHubProfile a = GitHubProfile.forHost("ghes-a.corp.example");
+    GitHubProfile b = GitHubProfile.forHost("ghes-b.corp.example");
+    assertNotEquals(subjectOf(a, placeholderIdToken(), Optional.of(id1)),
+        subjectOf(b, placeholderIdToken(), Optional.of(id1)));
+    assertNotEquals(subjectOf(a, idTokenWithSub("1"), Optional.empty()),
+        subjectOf(b, idTokenWithSub("1"), Optional.empty()));
+    assertEquals("github@ghes-a.corp.example#1", subjectOf(a, idTokenWithSub("1"), Optional.empty()));
+  }
+
+  @Test
+  @DisplayName("SC072: the host is normalised to lower case")
+  void hostIsNormalised() {
+    assertEquals(subjectOf(GitHubProfile.forHost("ghes.corp.example"), placeholderIdToken(),
+            Optional.of(ID_57)),
+        subjectOf(GitHubProfile.forHost("GHES.Corp.Example"), placeholderIdToken(),
+            Optional.of(ID_57)));
+    assertEquals(Optional.of("ghes.corp.example:8443"),
+        GitHubProfile.forHost("ghes.corp.example:8443").host());
+  }
+
+  @Test
+  @DisplayName("SC072: forHost refuses what is no host name, and github.com")
+  void forHostRefusesBadHosts() {
+    assertThrows(NullPointerException.class, () -> GitHubProfile.forHost(null));
+    for (String refused : List.of("", "  ", "a#b", "a@b", "a/b", "a b", "-a.example",
+        "a..b", "github.com", "api.github.com", "GitHub.com", "github.com:443",
+        "ghes.example:0", "ghes.example:70000", "https://ghes.example")) {
+      assertThrows(IllegalArgumentException.class, () -> GitHubProfile.forHost(refused), refused);
+    }
+  }
+
+  @Test
+  @DisplayName("SC072 (decision SC072-D1): an id token naming another instance as issuer is refused")
+  void issuerMustNameTheInstance() {
+    GitHubProfile a = GitHubProfile.forHost("ghes-a.corp.example");
+    assertThrows(IllegalArgumentException.class, () ->
+        subjectOf(a, idTokenWithIssuer("1", "https://ghes-b.corp.example"), Optional.empty()));
+    assertThrows(IllegalArgumentException.class, () ->
+        subjectOf(a, idTokenWithIssuer("57", "https://ghes-b.corp.example"), Optional.of(ID_57)));
+    assertEquals("github@ghes-a.corp.example#1",
+        subjectOf(a, idTokenWithIssuer("1", "https://ghes-a.corp.example"), Optional.empty()));
+    assertEquals("github@ghes-a.corp.example#1",
+        subjectOf(a, idTokenWithSub("1"), Optional.empty()));
+    assertThrows(IllegalArgumentException.class, () -> subjectOf(GitHubProfile.INSTANCE,
+        idTokenWithIssuer("57", "https://ghes-a.corp.example"), Optional.of(ID_57)),
+        "a GHES issuer with the github.com profile is a misconfiguration");
+    assertThrows(IllegalArgumentException.class, () -> subjectOf(GitHubProfile.INSTANCE,
+        idTokenWithIssuer("57", "not a uri"), Optional.of(ID_57)));
+    assertEquals("github#57", subjectOf(GitHubProfile.INSTANCE,
+        idTokenWithIssuer("57", "https://github.com"), Optional.of(ID_57)));
+    assertEquals("github#57", subjectOf(GitHubProfile.INSTANCE,
+        idTokenWithIssuer("57", "https://api.github.com"), Optional.of(ID_57)));
+  }
+
+  @Test
+  @DisplayName("SC072: a role stored for a github.com subject does not reach the GHES account with the same id")
+  void storedRoleStaysWithItsInstance() {
+    InMemoryRoleAssignmentStore store = new InMemoryRoleAssignmentStore();
+    String githubCom = subjectOf(GitHubProfile.INSTANCE, placeholderIdToken(), Optional.of(ID_57));
+    store.assignRole(new RoleAssignmentKey(TenantId.DEFAULT, SubjectId.of(githubCom)),
+        new RoleName("admin"));
+    String ghes = subjectOf(GitHubProfile.forHost("ghes.corp.example"), placeholderIdToken(),
+        Optional.of(ID_57));
+    assertEquals(Set.of(), store.findRoles(
+        new RoleAssignmentKey(TenantId.DEFAULT, SubjectId.of(ghes))));
+    assertEquals(Set.of(new RoleName("admin")), store.findRoles(
+        new RoleAssignmentKey(TenantId.DEFAULT, SubjectId.of(githubCom))));
   }
 }

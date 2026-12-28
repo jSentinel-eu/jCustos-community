@@ -56,6 +56,14 @@ import static java.lang.annotation.ElementType.TYPE;
  * wrapper and the interface passed to {@code SecuredProxy.wrap(..)} on the
  * proxy path, so a policy that checks the resource name has to accept both.
  *
+ * <p><strong>With {@code @PropagateToken} (SC069, since 00.87.00).</strong> The
+ * generated {@code <Type>Secured} does not propagate a token, and the
+ * propagation processor refuses to generate its unguarded
+ * {@code <Type>Propagating} wrapper for a {@code @Secured} class (compile error
+ * {@code propagation/secured-target}). Put {@code @PropagateToken} on an interface
+ * and wrap the guarded instance with {@code PropagatingProxy.wrap(Iface.class,
+ * new XSecured())}; that proxy runs the token strategy before the guard.
+ *
  * <p>This annotation itself does <strong>not</strong> trigger
  * runtime enforcement and carries no {@link JCustosAnnotation}
  * meta-binding. It is consumed at compile time only — retention is

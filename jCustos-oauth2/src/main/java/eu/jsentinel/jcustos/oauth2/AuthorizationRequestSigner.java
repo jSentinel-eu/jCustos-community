@@ -77,7 +77,9 @@ import java.util.Set;
  *
  * <p>The claims this class sets are reserved: parameters named {@code iss}, {@code aud},
  * {@code exp}, {@code nbf}, {@code iat}, {@code jti} or {@code sub}, and a {@code client_id} other
- * than the configured one, are refused with {@link IllegalArgumentException}.
+ * than the configured one, are refused with {@link IllegalArgumentException}. So are
+ * {@code request} and {@code request_uri}, which a request object must not contain (RFC 9101
+ * §4; SC071, since 00.87.00).
  *
  * <p>Prefer pushed authorisation requests ({@code request_uri}, RFC 9126) to sending the object
  * through the browser. If the authorisation server does not check the {@code typ} header, do not
@@ -110,8 +112,9 @@ public final class AuthorizationRequestSigner {
   public static final Duration MAX_LIFETIME = Duration.ofMinutes(10);
 
   private static final String CLAIM_CLIENT_ID = "client_id";
+  // SC071: request and request_uri must not appear inside a request object (RFC 9101 section 4).
   private static final Set<String> RESERVED_CLAIMS =
-      Set.of("iss", "aud", "exp", "nbf", "iat", "jti", "sub");
+      Set.of("iss", "aud", "exp", "nbf", "iat", "jti", "sub", "request", "request_uri");
   private static final int JTI_BYTES = 16;
   private static final Base64.Encoder B64 = Base64.getUrlEncoder().withoutPadding();
   private static final SecureRandom RANDOM = new SecureRandom();

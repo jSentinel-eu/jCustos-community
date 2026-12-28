@@ -224,10 +224,11 @@ class AuthorizationRequestSignerTest {
   }
 
   @Test
-  @DisplayName("SL182: reserved claims and a foreign client_id are refused with IllegalArgumentException")
+  @DisplayName("SL182, SC071: reserved claims, request, request_uri and a foreign client_id are refused with IllegalArgumentException")
   void reservedClaimsAreRefused() throws Exception {
     AuthorizationRequestSigner signer = fixedClockSigner();
-    for (String reserved : List.of("sub", "exp", "jti", "iss", "aud", "nbf", "iat")) {
+    for (String reserved : List.of("sub", "exp", "jti", "iss", "aud", "nbf", "iat",
+        "request", "request_uri")) {
       assertThrows(IllegalArgumentException.class,
           () -> signer.sign(Map.of("response_type", "code", reserved, "1"), AUD), reserved);
     }

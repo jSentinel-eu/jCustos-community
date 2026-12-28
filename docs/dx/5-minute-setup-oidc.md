@@ -258,10 +258,26 @@ flow applies its mappers, and the bootstrap reports `dx/oidc-recorded-not-wired`
 |---|---|---|
 | Keycloak | `jCustos-identity-vendor-keycloak` | `KeycloakProfile.INSTANCE` |
 | Entra ID | `jCustos-identity-vendor-entra` | `EntraProfile.INSTANCE` |
-| Auth0 | `jCustos-identity-vendor-auth0` | `Auth0Profile.INSTANCE` |
+| Auth0 | `jCustos-identity-vendor-auth0` | `Auth0Profile.forNamespace(URI.create("https://<your-app>/roles"))` |
 | Okta | `jCustos-identity-vendor-okta` | `OktaProfile.INSTANCE` |
 | Google | `jCustos-identity-vendor-google` | `GoogleProfile.INSTANCE` |
-| GitHub | `jCustos-identity-vendor-github` | `GitHubProfile.INSTANCE` |
+| GitHub | `jCustos-identity-vendor-github` | github.com: `GitHubProfile.INSTANCE`; GitHub Enterprise Server: `GitHubProfile.forHost("ghes.example")`, one per host |
+
+**Auth0: a namespace of your own** (since 00.87.00, SC070). An Auth0 Action writes the roles
+under a namespace claim, and every Action of a tenant runs for every client unless it checks
+`event.client.client_id`. Use a namespace URL your application controls, unique per
+application of the tenant, and filter on `event.client.client_id` in the Action.
+`Auth0Profile.forNamespace` refuses the shared `https://jsentinel.eu/roles`, hosts under
+`auth0.com`, `webtask.io` or `webtask.run` and anything that is not an absolute `https` URL;
+`Auth0Profile.INSTANCE` is deprecated - two jCustos applications of one tenant would read each
+other's roles under it.
+
+**GitHub: one profile per instance** (since 00.87.00, SC072). GitHub account ids are unique per
+instance only; every Enterprise Server numbers its accounts from 1. `GitHubProfile.INSTANCE`
+keys the subject as `github#<id>` and is for github.com; `GitHubProfile.forHost(host)` keys it
+as `github@<host>#<id>`, so equal ids of two instances never share a subject, its roles or its
+data. A placeholder id token passed to the mapper either carries no `iss` or the instance's
+own.
 
 Vendor mappers trust **signed** ID-token claims only (never an unverified UserInfo `sub`).
 
@@ -353,7 +369,8 @@ Since 00.87.00 the request object carries `iat`, `nbf`, `exp` (60 seconds after 
 default; the five-argument constructor takes a `Clock` and a lifetime of at most 10 minutes) and
 a random `jti`, and its header is `typ: oauth-authz-req+jwt` (RFC 9101 §10.8). Parameters named
 `iss`, `aud`, `exp`, `nbf`, `iat`, `jti` or `sub` are refused, as is a `client_id` other than the
-configured one. Prefer PAR (`request_uri`) to sending the object by value through the browser,
+configured one, and so are `request` and `request_uri`, which a request object must not contain
+(RFC 9101 §4). Prefer PAR (`request_uri`) to sending the object by value through the browser,
 where it ends up in histories and access logs; and unless the authorisation server checks the
 `typ` header, do not sign request objects with the key of your `private_key_jwt` client
 authentication.

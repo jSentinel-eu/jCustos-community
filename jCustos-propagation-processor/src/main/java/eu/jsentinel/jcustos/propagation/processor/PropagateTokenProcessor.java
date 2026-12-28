@@ -70,6 +70,18 @@ import java.util.stream.Collectors;
  * <p>{@code final} / {@code private} / {@code static} methods annotated
  * {@code @PropagateToken} produce a compile error.
  *
+ * <p><strong>Not for {@code @Secured} classes (SC069, CWE-862, since 00.87.00).</strong> The
+ * wrapper calls {@code super} without the method-security guard, so for a class that also
+ * carries {@code @Secured} it would run every restricted method without a check, without
+ * deny-by-default and without an audit event, beside the guarded {@code <Type>Secured}. Such a
+ * class is refused with the compile error {@code propagation/secured-target} - for
+ * {@code @PropagateToken} on the class or on a method, and for a nested class - and no wrapper
+ * is written. Put {@code @PropagateToken} on an interface and wrap the guarded instance:
+ * {@code PropagatingProxy.wrap(Iface.class, new XSecured())}. That proxy resolves the header -
+ * and runs the strategy, a token exchange for instance - before the guard of {@code XSecured}
+ * refuses a caller (decision SC069-D1). Up to 00.86.00 the unguarded wrapper was written
+ * without a diagnostic.
+ *
  * <p><strong>SC021 (CWE-696).</strong> The wrapper is generated from the methods the class
  * declares in the round in which it is processed, and it cannot be generated a second time.
  * Lombok inserts methods while annotations are being processed - {@code @Getter},
@@ -93,6 +105,17 @@ public final class PropagateTokenProcessor extends AbstractProcessor {
   // SC021 (CWE-696): a public, overridable method that the written wrapper does not override.
   private static final String DIAG_METHOD_ADDED_AFTER_WRAPPER =
       "processing/method-added-after-wrapper";
+
+  /**
+   * SC069 (CWE-862, CWE-693): the rule that refuses a {@code <Type>Propagating} wrapper for a
+   * {@code @Secured} class.
+   *
+   * @since 00.87.00
+   */
+  static final String RULE_SECURED_TARGET = "propagation/secured-target";
+
+  private static final String SECURED_ANNOTATION =
+      "eu.jsentinel.jcustos.authorization.annotations.Secured";
 
   private Filer filer;
   private Messager messager;
@@ -152,6 +175,18 @@ public final class PropagateTokenProcessor extends AbstractProcessor {
     }
 
     for (TypeElement target : targets) {
+      if (isSecured(target)) {
+        // SC069 (CWE-862, CWE-693): the wrapper would run every restricted method of a
+        // @Secured class without its guard; refuse the combination instead of writing it.
+        messager.printMessage(Diagnostic.Kind.ERROR,
+            RULE_SECURED_TARGET + ": " + target.getQualifiedName() + " is @Secured; "
+                + target.getSimpleName() + "Propagating would run every restricted method "
+                + "without a guard. Put @PropagateToken on an interface and wrap "
+                + target.getSimpleName() + "Secured with PropagatingProxy.wrap(...), or "
+                + "remove @Secured.",
+            target);
+        continue;
+      }
       try {
         emit(target);
       } catch (IOException e) {
@@ -218,6 +253,19 @@ public final class PropagateTokenProcessor extends AbstractProcessor {
             "@PropagateToken cannot wrap static methods", element);
       }
     }
+  }
+
+  /**
+   * SC069: whether {@code target} carries {@code @Secured}. The annotation has source retention
+   * but is visible while the class is compiled; it is compared by name, so the processor needs
+   * no dependency on the method-security processor.
+   */
+  private static boolean isSecured(TypeElement target) {
+    return target.getAnnotationMirrors().stream()
+        .map(mirror -> mirror.getAnnotationType().asElement())
+        .filter(TypeElement.class::isInstance)
+        .map(type -> ((TypeElement) type).getQualifiedName().toString())
+        .anyMatch(SECURED_ANNOTATION::equals);
   }
 
   private static TypeElement enclosingType(Element element) {
