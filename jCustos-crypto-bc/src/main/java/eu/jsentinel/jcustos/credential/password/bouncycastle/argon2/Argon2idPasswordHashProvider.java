@@ -22,8 +22,10 @@
  */
 package eu.jsentinel.jcustos.credential.password.bouncycastle.argon2;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.CredentialType;
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
+import eu.jsentinel.jcustos.credential.input.PasswordInputViolation;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.ProviderVerificationResult;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashCodec;
@@ -33,6 +35,7 @@ import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperUnavailableException;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProvider;
+import eu.jsentinel.jcustos.credential.password.provider.PasswordNotRepresentableException;
 import eu.jsentinel.jcustos.credential.password.provider.ResourceEstimate;
 import org.bouncycastle.crypto.generators.Argon2BytesGenerator;
 import org.bouncycastle.crypto.params.Argon2Parameters;
@@ -71,6 +74,17 @@ import java.util.function.IntFunction;
  * {@code verify(...)}. The encoding matches the Bouncy Castle converter used before
  * bit for bit, so stored hashes stay verifiable; a password with an unpaired surrogate is
  * refused as before (see {@link Argon2idPasswordEncoder}).</p>
+ *
+ * <p>Since 00.87.00 (RF04, completing SL032; CWE-203, CWE-755)
+ * {@link #inputViolation(char[])} reports that refusal without a KDF run as
+ * {@link PasswordInputViolation#CONTAINS_CONTROL_CHARACTER} (decision RF04-D1), and
+ * {@code hash} throws it as {@link Argon2idUnpairedSurrogateException}, a
+ * {@link PasswordNotRepresentableException}, instead of an {@link IllegalStateException}.
+ * {@code PasswordChangeService} and {@code PasswordResetService} ask before they verify
+ * the current password or redeem a reset link, and turn the exception into an orderly
+ * refusal of the new password. Before, a right guess of the current password ended in an
+ * exception and a wrong one in {@code CurrentPasswordRejected}. {@code verify} still
+ * answers an unpaired surrogate with a {@link ProviderVerificationResult.ProviderError}.</p>
  */
 public final class Argon2idPasswordHashProvider implements PasswordHashProvider {
 
@@ -104,6 +118,26 @@ public final class Argon2idPasswordHashProvider implements PasswordHashProvider 
   @Override
   public String algorithm() {
     return Argon2idParameterNames.ALGORITHM;
+  }
+
+  /**
+   * RF04 (CWE-203, CWE-755): what {@link #hash(char[], PasswordHashPolicy, Optional)}
+   * refuses, reported without a KDF run and without copying the password: a password
+   * with an unpaired surrogate, which has no UTF-8 encoding, as
+   * {@link PasswordInputViolation#CONTAINS_CONTROL_CHARACTER} (decision RF04-D1). The
+   * whole array is read wherever the surrogate sits.
+   *
+   * @param password caller-owned character array; not modified
+   * @return the refusal {@code hash} would raise, or empty
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public Optional<PasswordInputViolation> inputViolation(char[] password) {
+    Objects.requireNonNull(password, "password");
+    return Argon2idPasswordEncoder.isWellFormed(password)
+        ? Optional.empty()
+        : Optional.of(PasswordInputViolation.CONTAINS_CONTROL_CHARACTER);
   }
 
   @Override
@@ -316,6 +350,29 @@ public final class Argon2idPasswordHashProvider implements PasswordHashProvider 
       return Integer.parseInt(raw);
     } catch (NumberFormatException e) {
       return fallback;
+    }
+  }
+
+  /**
+   * The password handed to {@link #hash(char[], PasswordHashPolicy, Optional)} holds an
+   * unpaired surrogate and so has no UTF-8 encoding to derive a key from (RF04, CWE-755).
+   * A {@link PasswordNotRepresentableException} with
+   * {@link PasswordInputViolation#CONTAINS_CONTROL_CHARACTER}, as
+   * {@link #inputViolation(char[])} reports it; the message never repeats any part of the
+   * password. Up to and including 00.86.00 the refusal was Bouncy Castle's
+   * {@link IllegalStateException}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final class Argon2idUnpairedSurrogateException
+      extends PasswordNotRepresentableException {
+
+    private static final long serialVersionUID = 1L;
+
+    public Argon2idUnpairedSurrogateException() {
+      super(Argon2idPasswordEncoder.UNPAIRED_SURROGATE,
+          PasswordInputViolation.CONTAINS_CONTROL_CHARACTER);
     }
   }
 }

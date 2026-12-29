@@ -188,7 +188,7 @@ class Argon2idPasswordBufferTest {
   }
 
   @Test
-  @DisplayName("an unpaired surrogate is refused as Bouncy Castle refused it, nothing is allocated")
+  @DisplayName("an unpaired surrogate is refused as Bouncy Castle refused it (since RF04 typed), nothing is allocated")
   void unpairedSurrogateRefused() {
     for (String password : List.of("a\uD800b", "a\uDC00b", "a\uD800")) {
       char[] chars = password.toCharArray();
@@ -197,7 +197,9 @@ class Argon2idPasswordBufferTest {
       RecordingBuffers buffers = new RecordingBuffers();
       Argon2idPasswordHashProvider provider = new Argon2idPasswordHashProvider(
           PasswordHashCodec.DEFAULT, new SecureRandom(), buffers);
-      IllegalStateException refused = assertThrows(IllegalStateException.class,
+      // RF04: the refusal is a PasswordNotRepresentableException the services catch
+      Argon2idPasswordHashProvider.Argon2idUnpairedSurrogateException refused = assertThrows(
+          Argon2idPasswordHashProvider.Argon2idUnpairedSurrogateException.class,
           () -> provider.hash(chars, fastPolicy(), Optional.empty()));
       assertEquals(Argon2idPasswordEncoder.UNPAIRED_SURROGATE, refused.getMessage());
       assertInstanceOf(ProviderVerificationResult.ProviderError.class,

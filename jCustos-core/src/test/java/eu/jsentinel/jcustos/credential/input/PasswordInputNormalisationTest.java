@@ -130,7 +130,7 @@ class PasswordInputNormalisationTest {
     String unpaired = String.valueOf(Character.highSurrogate(0x1F600));
     PasswordPolicy bootstrap = new MinimumLengthPasswordPolicy(defaults.minLengthChars());
     for (String password : List.of(emoji.repeat(11), emoji.repeat(12), emoji.repeat(6) + "abcdef",
-        emoji.repeat(6) + "abcde", "abcd" + unpaired.repeat(8), "abcd" + unpaired.repeat(7))) {
+        emoji.repeat(6) + "abcde")) {
       boolean bootstrapAccepts =
           bootstrap.validate(password.toCharArray()) instanceof PasswordPolicy.PasswordPolicyResult.Ok;
       boolean validatorAccepts = validator.validate(password.toCharArray(), defaults)
@@ -140,5 +140,17 @@ class PasswordInputNormalisationTest {
     }
     assertTrue(validator.validate(emoji.repeat(12).toCharArray(), defaults)
         instanceof PasswordInputValidationResult.Accepted);
+    // RF04: both count an unpaired surrogate once; the validator then refuses the malformed
+    // UTF-16, which no hash provider can take faithfully
+    assertTrue(bootstrap.validate(("abcd" + unpaired.repeat(7)).toCharArray())
+        instanceof PasswordPolicy.PasswordPolicyResult.Violation);
+    assertTrue(validator.validate(("abcd" + unpaired.repeat(7)).toCharArray(), defaults)
+        instanceof PasswordInputValidationResult.Rejected r
+        && r.violation() == PasswordInputViolation.TOO_SHORT);
+    assertTrue(bootstrap.validate(("abcd" + unpaired.repeat(8)).toCharArray())
+        instanceof PasswordPolicy.PasswordPolicyResult.Ok);
+    assertTrue(validator.validate(("abcd" + unpaired.repeat(8)).toCharArray(), defaults)
+        instanceof PasswordInputValidationResult.Rejected r
+        && r.violation() == PasswordInputViolation.CONTAINS_CONTROL_CHARACTER);
   }
 }

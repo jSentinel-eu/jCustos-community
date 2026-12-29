@@ -42,6 +42,17 @@ import java.util.Objects;
  * the number of UTF-16 code units, so four emoji met a minimum of eight
  * (decision PWLEN-D1).</p>
  *
+ * <p><b>Well-formed UTF-16.</b> Since 00.87.00 (RF04, completing SL032;
+ * CWE-176, CWE-203, CWE-755) a password with an unpaired surrogate is
+ * rejected as {@link PasswordInputViolation#CONTAINS_CONTROL_CHARACTER}
+ * whatever {@link PasswordInputPolicy#rejectControlCharacters()} says
+ * (decision RF04-D1, option a). Such a password has no UTF-8 encoding:
+ * Argon2id refuses it inside {@code hash}, after the current password of a
+ * change has been verified or a reset link redeemed, and bcrypt, scrypt and
+ * PBKDF2 silently map it to {@code '?'}, so two different inputs would share
+ * one hash. The length checks come first, so an unpaired surrogate still
+ * counts once towards the minimum.</p>
+ *
  * <p><b>Normalised form.</b> Since 00.87.00 (SL045, CWE-176) the lengths and
  * the control characters are checked on the form
  * {@link PasswordNormalizer#normalizedCopy(char[], PasswordInputPolicy)} gives
@@ -105,6 +116,12 @@ public final class PasswordInputValidator {
       return new PasswordInputValidationResult.Rejected(
           PasswordInputViolation.TOO_LONG);
     }
+    // RF04 (CWE-176, CWE-755): malformed UTF-16 is no choice of characters the policy
+    // could allow - no algorithm can hash it faithfully.
+    if (!isWellFormed(chars)) {
+      return new PasswordInputValidationResult.Rejected(
+          PasswordInputViolation.CONTAINS_CONTROL_CHARACTER);
+    }
     if (policy.rejectControlCharacters()) {
       for (int i = 0; i < length; i++) {
         if (Character.isISOControl(chars[i])) {
@@ -114,5 +131,19 @@ public final class PasswordInputValidator {
       }
     }
     return PasswordInputValidationResult.Accepted.INSTANCE;
+  }
+
+  /** Whether every surrogate in {@code chars} is part of a high-low pair. */
+  private static boolean isWellFormed(char[] chars) {
+    for (int i = 0; i < chars.length; i++) {
+      char c = chars[i];
+      if (Character.isHighSurrogate(c) && i + 1 < chars.length
+          && Character.isLowSurrogate(chars[i + 1])) {
+        i++;
+      } else if (Character.isSurrogate(c)) {
+        return false;
+      }
+    }
+    return true;
   }
 }

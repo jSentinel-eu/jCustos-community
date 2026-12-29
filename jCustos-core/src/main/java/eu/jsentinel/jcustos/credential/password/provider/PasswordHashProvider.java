@@ -157,7 +157,8 @@ public interface PasswordHashProvider {
    * {@code password} as it stands (SL032, CWE-203, CWE-755).
    *
    * <p>Some algorithms cannot represent every password: bcrypt takes at most
-   * 71 UTF-8 bytes and refuses U+0000 and the empty password. Reported only
+   * 71 UTF-8 bytes and refuses U+0000 and the empty password, Argon2id refuses
+   * an unpaired surrogate, which has no UTF-8 encoding (RF04). Reported only
    * inside {@code hash}, such a refusal surfaced after the current password of
    * a change had been verified - an oracle for that password - and after a
    * reset link had been redeemed, which spent the link. Callers ask here

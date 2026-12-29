@@ -36,10 +36,13 @@ import java.util.function.IntFunction;
  *
  * <p>The encoding is bit-identical to the Bouncy Castle 1.86 converter, so every stored
  * Argon2id hash stays verifiable: a well-formed password becomes its standard UTF-8
- * encoding (a surrogate pair takes four bytes), and an unpaired surrogate is refused
- * with an {@link IllegalStateException}, exactly as Bouncy Castle refused it. Since no
- * hash with an unpaired surrogate could ever be produced, refusing it changes no stored
- * credential. Unlike {@link java.nio.charset.StandardCharsets#UTF_8}, the encoder never
+ * encoding (a surrogate pair takes four bytes), and an unpaired surrogate is refused,
+ * as Bouncy Castle refused it. Since no hash with an unpaired surrogate could ever be
+ * produced, refusing it changes no stored credential. Since RF04 the refusal is an
+ * {@link Argon2idPasswordHashProvider.Argon2idUnpairedSurrogateException}, a
+ * {@link eu.jsentinel.jcustos.credential.password.provider.PasswordNotRepresentableException},
+ * instead of Bouncy Castle's {@link IllegalStateException}, and
+ * {@link #isWellFormed(char[])} lets the provider report it before any KDF run. Unlike {@link java.nio.charset.StandardCharsets#UTF_8}, the encoder never
  * substitutes {@code '?'}, so two different passwords never share an encoding.</p>
  *
  * <p>The buffer has exactly the encoded length and comes from the caller's allocator; no
@@ -62,7 +65,8 @@ final class Argon2idPasswordEncoder {
    * @param password the password; it is read, never changed
    * @param buffers  allocates the output buffer for a given length
    * @return the buffer holding the UTF-8 bytes; the caller zeroes it
-   * @throws IllegalStateException when {@code password} holds an unpaired surrogate
+   * @throws Argon2idPasswordHashProvider.Argon2idUnpairedSurrogateException when
+   *         {@code password} holds an unpaired surrogate
    */
   static byte[] encode(char[] password, IntFunction<byte[]> buffers) {
     Objects.requireNonNull(password, "password");
@@ -91,6 +95,29 @@ final class Argon2idPasswordEncoder {
     return out;
   }
 
+  /**
+   * Whether {@link #encode(char[], IntFunction)} accepts {@code password}: every surrogate
+   * is part of a high-low pair (RF04). Reads the whole array, wherever an unpaired surrogate
+   * sits, and copies nothing.
+   *
+   * @param password the password; it is read, never changed
+   * @return {@code true} when the password is well-formed UTF-16
+   */
+  static boolean isWellFormed(char[] password) {
+    Objects.requireNonNull(password, "password");
+    boolean wellFormed = true;
+    for (int i = 0; i < password.length; i++) {
+      char c = password[i];
+      if (Character.isHighSurrogate(c) && i + 1 < password.length
+          && Character.isLowSurrogate(password[i + 1])) {
+        i++;
+      } else if (Character.isSurrogate(c)) {
+        wellFormed = false;
+      }
+    }
+    return wellFormed;
+  }
+
   /** Counts the UTF-8 length and refuses an unpaired surrogate before anything is allocated. */
   private static int encodedLength(char[] password) {
     int length = 0;
@@ -105,7 +132,7 @@ final class Argon2idPasswordEncoder {
         length += 4;
         i++;
       } else if (Character.isSurrogate(c)) {
-        throw new IllegalStateException(UNPAIRED_SURROGATE);
+        throw new Argon2idPasswordHashProvider.Argon2idUnpairedSurrogateException();
       } else {
         length += 3;
       }

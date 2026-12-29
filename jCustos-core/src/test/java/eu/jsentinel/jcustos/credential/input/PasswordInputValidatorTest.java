@@ -28,8 +28,10 @@ import org.junit.jupiter.api.Test;
 
 import java.text.Normalizer;
 import java.util.Arrays;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -181,14 +183,39 @@ class PasswordInputValidatorTest {
   }
 
   @Test
-  @DisplayName("PWLEN-D1: an unpaired surrogate counts as one code point towards the minimum")
+  @DisplayName("PWLEN-D1, RF04: an unpaired surrogate counts as one code point towards the minimum, then is refused")
   void unpairedSurrogateCountsOnce() {
     PasswordInputPolicy two = new PasswordInputPolicy(2, 1024, false, Normalizer.Form.NFC, false);
     char high = Character.highSurrogate(0x1F600);
-    assertInstanceOf(PasswordInputValidationResult.Rejected.class,
-        validator.validate(new char[]{high}, two));
-    assertSame(PasswordInputValidationResult.Accepted.INSTANCE,
+    PasswordInputValidationResult.Rejected one = assertInstanceOf(
+        PasswordInputValidationResult.Rejected.class, validator.validate(new char[]{high}, two));
+    assertEquals(PasswordInputViolation.TOO_SHORT, one.violation());
+    // two code points meet the minimum; since RF04 the malformed UTF-16 is refused
+    PasswordInputValidationResult.Rejected pair = assertInstanceOf(
+        PasswordInputValidationResult.Rejected.class,
         validator.validate(new char[]{high, high}, two));
+    assertEquals(PasswordInputViolation.CONTAINS_CONTROL_CHARACTER, pair.violation());
+  }
+
+  @Test
+  @DisplayName("RF04-D1: an unpaired surrogate is refused whatever rejectControlCharacters says, a pair is accepted")
+  void unpairedSurrogateIsRefused() {
+    assertFalse(defaults.rejectControlCharacters(), "precondition: the option is off");
+    char high = Character.highSurrogate(0x1F600);
+    char low = Character.lowSurrogate(0x1F600);
+    for (String password : List.of("new-password-\uD800-xyz", "new-password-\uDC00-xyz",
+        "new-password-xyz" + high, low + "new-password-xyz",
+        "new-password-" + low + high + "-xyz", SUPPLEMENTARY + "new-password-" + high)) {
+      PasswordInputValidationResult.Rejected r = assertInstanceOf(
+          PasswordInputValidationResult.Rejected.class,
+          validator.validate(password.toCharArray(), defaults),
+          password.length() + " units");
+      assertEquals(PasswordInputViolation.CONTAINS_CONTROL_CHARACTER, r.violation());
+    }
+    assertSame(PasswordInputValidationResult.Accepted.INSTANCE,
+        validator.validate(("new-password-" + high + low + "-xyz").toCharArray(), defaults));
+    assertSame(PasswordInputValidationResult.Accepted.INSTANCE,
+        validator.validate(SecretValue.ofString("new-password-" + SUPPLEMENTARY), defaults));
   }
 
   @Test
