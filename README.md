@@ -961,7 +961,15 @@ the Vaadin and REST adapters.
   (SL118) a public constructor - declared or the implicit default one -
   is reported as `processing/source-class-instantiable` (a warning; an
   error with `-Ajcustos.secured.strictConstruction=true`). The wrapper's
-  constructors stay public. Do not put `@JCustosAutoService` on a
+  constructors stay public. `protected` constructors keep only code in
+  other packages out: code in the same package and an anonymous subclass
+  (`new MyService() {}`) can still create the unguarded class, and no
+  diagnostic reports either path (RF11). Keep a `@Secured` class in a
+  package without other callers, or refuse other instances in its
+  constructor with `if (!(this instanceof MyServiceSecured)) throw new
+  IllegalStateException(...)`; proxybuilder's `@WrappedBy` with
+  `ProxyEnforcement.requireWrapped(this)` refuses direct instances but
+  not anonymous subclasses. Do not put `@JCustosAutoService` on a
   `@Secured` class: the build fails with
   `autoservice/secured-source-registered`, because `ServiceLoader` would
   load the unguarded class; register `<Type>Secured` by hand instead.

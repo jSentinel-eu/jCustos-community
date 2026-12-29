@@ -106,8 +106,14 @@ import static java.lang.annotation.ElementType.TYPE;
  *       warning {@code processing/source-class-instantiable}; with the
  *       processor option {@code -Ajcustos.secured.strictConstruction=true}
  *       it is a compile error. Declare the constructors {@code protected}:
- *       the generated wrapper keeps public constructors regardless. For the
- *       same reason {@code jCustos-autoservice-processor} refuses
+ *       the generated wrapper keeps public constructors regardless. A
+ *       {@code protected} constructor keeps only code in other packages
+ *       from calling it: code in the same package and an anonymous subclass
+ *       ({@code new Type() {}}) can still create the unguarded class, and no
+ *       diagnostic reports either path (RF11). Keep an annotated class in a
+ *       package without other callers, or refuse other instances in its
+ *       constructor ({@code if (!(this instanceof TypeSecured)) throw ...}).
+ *       {@code jCustos-autoservice-processor} refuses
  *       {@code @JCustosAutoService} on an annotated class
  *       ({@code autoservice/secured-source-registered}), since
  *       {@code ServiceLoader} would instantiate the unguarded class; register

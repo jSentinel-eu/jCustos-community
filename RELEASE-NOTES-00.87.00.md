@@ -2220,15 +2220,16 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | Demos | `demo-vaadin` and `demo-vaadin-rest-client` pass the route name instead of `"/" + route`. |
 | Tests | `VaadinLogoutServiceContextPathTest` (new): context path, servlet prefix, root, default mapping, both scopes, explicit target, through the real gateway. `OidcLogoutViewTest`: the servlet prefix and parity with `VaadinLogoutService`. |
 
-### `@Secured` classes cannot be registered or instantiated past their wrapper unnoticed (SL118, decisions SL118-D1 and SL118-D2)
+### `@Secured` classes are not registered for `ServiceLoader`, and public constructors are reported (SL118, decisions SL118-D1 and SL118-D2; corrected by RF11)
 
 | Area | Change |
 |---|---|
 | `JCustosAutoServiceProcessor` (`jCustos-autoservice-processor`), CWE-862 | `@JCustosAutoService` on a class that carries `@Secured` is a compile error, rule `autoservice/secured-source-registered`, and no `META-INF/services` entry is written (SL118-D1, option a). Until now the processor registered the source class, so `ServiceLoader` instantiated the unguarded class instead of `<Type>Secured`, and every restriction annotation of the class was bypassed. The annotation is recognised by its qualified name; the processor has no new dependency. |
 | `SecuredAnnotationProcessor` (`jCustos-processor`), CWE-862 | A public constructor of a non-abstract `@Secured` class - declared or the implicit default constructor - is reported as `processing/source-class-instantiable`: a WARNING, an ERROR with the new processor option `-Ajcustos.secured.strictConstruction=true` (SL118-D2, option a). The generated wrapper keeps public constructors when the source declares them `protected`, so `new <Type>Secured()` still compiles from other packages. |
 | `Secured`, README, `docs/dx/before-after-spi-files.md`, `docs/dx/5-minute-setup-standalone.md` | Recommend `protected` constructors on `@Secured` classes and a hand-written services entry for `<Type>Secured`. |
+| What `protected` constructors guarantee (RF11) | They keep only code in other packages from calling `new <Type>()`. Code in the same package can still call the constructor, and any code can create an anonymous subclass (`new <Type>() {}`); both instances run the restricted methods without a check, and neither is reported - not even with `strictConstruction`. The subclass wrapper cannot close these paths, because it calls `super(...)` itself. The text of `processing/source-class-instantiable`, the `Secured` and `SecuredAnnotationProcessor` Javadoc, README and `docs/dx/5-minute-setup-standalone.md` now say so, and recommend keeping a `@Secured` class in a package without other callers. A constructor check closes both paths at run time: `if (!(this instanceof <Type>Secured)) throw new IllegalStateException(...)`. proxybuilder's `@WrappedBy(<Type>Secured.class)` with `ProxyEnforcement.requireWrapped(this)` refuses a direct instance only, since `@WrappedBy` is not inherited and an anonymous subclass passes. |
 | Demos | `MemberDirectory` (`demo-standalone`) and `DemoAuditOperations` (`demo-vaadin`) have `protected` constructors. |
-| Tests | `JCustosAutoServiceProcessorTest`: a `@Secured` class fails compilation and writes no services file, the rule code, an unsecured class is still registered. `SecuredSourceClassInstantiableTest` (new): declared and implicit public constructors warn, the strict option turns the warning into an error, a `protected` constructor is no finding and the wrapper is instantiable from another package, the option is supported. `SecuredAnnotationProcessorTest` ignores the new warning where it checked for "no warnings". |
+| Tests | `JCustosAutoServiceProcessorTest`: a `@Secured` class fails compilation and writes no services file, the rule code, an unsecured class is still registered. `SecuredSourceClassInstantiableTest` (new): declared and implicit public constructors warn, the strict option turns the warning into an error, a `protected` constructor is no finding and the wrapper is instantiable from another package, the option is supported. `SecuredAnnotationProcessorTest` ignores the new warning where it checked for "no warnings". RF11, `SecuredSourceClassInstantiableTest` (+4): the diagnostic names the same-package and the anonymous-subclass path; with `protected` constructors and the strict option, a class in the same package and an anonymous subclass in another package compile without a report and run the restricted method unguarded (documented residual risk); the `instanceof` check in the constructor refuses both while the wrapper is still created; `requireWrapped` refuses the same-package instance, not the anonymous subclass; this release note no longer carries the former heading, and it, README, the setup guide and the `Secured` Javadoc name both paths. |
 
 ### A refused Vaadin or standalone bootstrap leaves no state behind (SL119, follows ER46-D1)
 
@@ -5154,7 +5155,9 @@ deploying, check:
   register the unguarded class. Remove `@JCustosAutoService` from the class and write the services
   entry for `<Type>Secured` by hand. Public constructors of `@Secured` classes produce the warning
   `processing/source-class-instantiable`; declare them `protected` (the wrapper stays public). A
-  build with `-Werror` fails until then.
+  build with `-Werror` fails until then. `protected` constructors still let code in the same
+  package and anonymous subclasses create the unguarded class (RF11): keep `@Secured` classes in a
+  package without other callers, or refuse other instances in the constructor.
 - **A refused Vaadin or standalone start changes nothing (SL119).** Code that relied on the
   partial configuration of a refused `install()` - for example a retry that expected the
   resolver to be set already - sees the state from before the call.

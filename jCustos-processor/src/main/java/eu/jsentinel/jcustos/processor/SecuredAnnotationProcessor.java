@@ -293,7 +293,13 @@ import java.util.stream.Stream;
  * processor option {@code -Ajcustos.secured.strictConstruction=true}. Declare the constructors
  * {@code protected}; a {@code protected} constructor of the source class becomes a
  * {@code public} constructor of the wrapper, so the wrapper stays instantiable from any
- * package.
+ * package. A non-public constructor is not reported, and it is no complete protection: it keeps
+ * only code in other packages from calling {@code new Type()}. Code in the same package can
+ * still call it, and any code can create an anonymous subclass ({@code new Type() {}}) through
+ * a {@code protected} constructor; both instances run the restricted methods without a check.
+ * The subclass wrapper cannot close these paths, because it calls {@code super(...)} itself.
+ * Keep {@code @Secured} classes in a package without other callers, or refuse such instances in
+ * the constructor (RF11, since 00.87.00: the diagnostic and the documentation name both paths).
  *
  * <p>The generated class carries
  * {@code @GeneratedByProxyBuilder(...)} and
@@ -532,6 +538,11 @@ public final class SecuredAnnotationProcessor
    * public class - lets any code, a DI container or {@code ServiceLoader} instantiate the
    * unguarded class. Each one is reported as {@code processing/source-class-instantiable}: a
    * warning by default, an error with {@code -Ajcustos.secured.strictConstruction=true}.
+   *
+   * <p>RF11: a {@code protected} or package-private constructor is not reported, and the message
+   * does not present it as complete protection - code in the same package and an anonymous
+   * subclass ({@code new Type() {}}) still create an unguarded instance, and the subclass wrapper
+   * cannot rule that out because it calls {@code super(...)} itself.</p>
    */
   private void verifySourceClassNotInstantiable(TypeElement securedType) {
     if (securedType.getModifiers().contains(Modifier.ABSTRACT)) {
@@ -554,7 +565,11 @@ public final class SecuredAnnotationProcessor
               + ", so it can be instantiated without its generated wrapper and its restricted "
               + "methods then run without any check. Declare the constructors of the @Secured "
               + "class protected - the wrapper's constructors stay public - and instantiate "
-              + "only the generated wrapper.",
+              + "only the generated wrapper. A protected constructor keeps only code in other "
+              + "packages from calling it: code in the same package and an anonymous subclass "
+              + "(new " + securedType.getSimpleName() + "() {}) still create an unguarded "
+              + "instance, so keep the class in a package without other callers or refuse "
+              + "instances that are not the wrapper in its constructor.",
           implicit ? securedType : constructor);
     }
   }

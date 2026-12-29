@@ -144,7 +144,13 @@ declare its constructors `protected` and instantiate only the wrapper,
 whose constructors stay public. Since 00.87.00 (SL118) a public
 constructor of a `@Secured` class is the warning
 `processing/source-class-instantiable` (an error with
-`-Ajcustos.secured.strictConstruction=true`).
+`-Ajcustos.secured.strictConstruction=true`). `protected` constructors
+keep only code in other packages out: code in the same package and an
+anonymous subclass (`new MemberDirectory() {}`) can still create the
+unguarded class, unreported (RF11). Keep the `@Secured` class in a
+package without other callers, or refuse other instances in its
+constructor with `if (!(this instanceof MemberDirectorySecured)) throw
+new IllegalStateException(...)`.
 V00.73 completes the wrapper-index pipeline: `jCustos-processor` now
 writes `META-INF/jcustos/generated-wrappers.idx` after each
 compile (the V00.72 reader path was already in place). One line per
