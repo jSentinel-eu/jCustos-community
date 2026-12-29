@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.propagation.oidc.strategy;
 
 import com.sun.net.httpserver.HttpServer;
+import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.credential.propagation.BearerToken;
 import eu.jsentinel.jcustos.credential.propagation.HeaderValue;
 import eu.jsentinel.jcustos.credential.propagation.OutboundCall;
@@ -76,7 +77,7 @@ class StrategyClientAuthenticationTest {
       receivedAuthorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
       byte[] out = "{\"access_token\":\"minted-54\",\"expires_in\":3600}"
           .getBytes(StandardCharsets.UTF_8);
-      exchange.sendResponseHeaders(200, out.length);
+      exchange.sendResponseHeaders(HttpStatus.OK.code(), out.length);
       try (OutputStream os = exchange.getResponseBody()) {
         os.write(out);
       }

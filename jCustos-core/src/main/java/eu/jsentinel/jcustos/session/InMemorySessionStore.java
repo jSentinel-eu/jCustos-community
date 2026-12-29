@@ -202,7 +202,9 @@ public final class InMemorySessionStore implements SessionStore {
     }
     Instant now = clock.instant();
     // SC110: a revocation whose session is past its absolute lifetime makes room as well
-    SessionPolicy<?> policy = terminalRecords > 0 ? SessionEvictionOrder.registeredPolicy() : null;
+    SessionPolicy<?> policy = terminalRecords > 0
+        ? SessionEvictionOrder.registeredPolicy().orElse(null)
+        : null;
     if (terminalRecords > 0
         && evictFirst(record -> SessionEvictionOrder.isRetired(record, now, policy))) {
       return true;

@@ -34,6 +34,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -62,15 +63,15 @@ public interface EnvelopeStoreContract {
 
   /**
    * A store that keeps a window of at least {@code maxEnvelopes} envelopes
-   * (SC147). The default, {@code null}, marks the implementation as having no
-   * window; the window cases are then skipped.
+   * (SC147). The default, {@code Optional.empty()}, marks the implementation as
+   * having no window; the window cases are then skipped.
    *
    * @param maxEnvelopes the window asked for
-   * @return a new windowed store, or {@code null} when none is supported
+   * @return a new windowed store, or {@code Optional.empty()} when none is supported
    * @since 00.87.00
    */
-  default JCustosEventEnvelopeStore newWindowedEnvelopeStore(int maxEnvelopes) {
-    return null;
+  default Optional<JCustosEventEnvelopeStore> newWindowedEnvelopeStore(int maxEnvelopes) {
+    return Optional.empty();
   }
 
   @Test
@@ -140,8 +141,9 @@ public interface EnvelopeStoreContract {
   @Test
   @DisplayName("SC147: a windowed store drops its oldest envelopes and keeps the positions")
   default void windowKeepsPositions() {
-    JCustosEventEnvelopeStore store = newWindowedEnvelopeStore(WINDOW_CASE_SIZE);
-    assumeTrue(store != null, "the implementation offers no window");
+    Optional<JCustosEventEnvelopeStore> windowed = newWindowedEnvelopeStore(WINDOW_CASE_SIZE);
+    assumeTrue(windowed.isPresent(), "the implementation offers no window");
+    JCustosEventEnvelopeStore store = windowed.orElseThrow();
     for (int i = 1; i <= WINDOW_CASE_APPENDS; i++) {
       assertEquals(i, store.append(TestkitEnvelopes.envelope("w" + i)).position());
     }

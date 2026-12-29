@@ -180,7 +180,7 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
       return;
     }
     Instant now = storage.now();
-    SessionPolicy<?> policy = SessionEvictionOrder.registeredPolicy();
+    SessionPolicy<?> policy = SessionEvictionOrder.registeredPolicy().orElse(null);
     int evicted = sessions.evictEldest(incoming, maxEntries,
         record -> SessionEvictionOrder.isRetired(record, now, policy));
     evicted += sessions.evictEldest(incoming, maxEntries, record -> record.status() == SessionStatus.ACTIVE);
@@ -244,7 +244,9 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
       }
     }
     Instant now = storage.now();
-    SessionPolicy<?> policy = terminal.isEmpty() ? null : SessionEvictionOrder.registeredPolicy();
+    SessionPolicy<?> policy = terminal.isEmpty()
+        ? null
+        : SessionEvictionOrder.registeredPolicy().orElse(null);
     SessionRecord evict = terminal.stream()
         .filter(record -> SessionEvictionOrder.isRetired(record, now, policy))
         .findFirst()

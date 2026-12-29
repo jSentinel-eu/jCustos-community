@@ -112,9 +112,17 @@ public final class AuthorizationRequestSigner {
   public static final Duration MAX_LIFETIME = Duration.ofMinutes(10);
 
   private static final String CLAIM_CLIENT_ID = "client_id";
-  // SC071: request and request_uri must not appear inside a request object (RFC 9101 section 4).
-  private static final Set<String> RESERVED_CLAIMS =
-      Set.of("iss", "aud", "exp", "nbf", "iat", "jti", "sub", "request", "request_uri");
+  private static final String CLAIM_ISSUER = "iss";
+  private static final String CLAIM_AUDIENCE = "aud";
+  private static final String CLAIM_EXPIRES = "exp";
+  private static final String CLAIM_NOT_BEFORE = "nbf";
+  private static final String CLAIM_ISSUED_AT = "iat";
+  private static final String CLAIM_JWT_ID = "jti";
+  // The claims the signer sets itself are reserved; so is sub. SC071: request and request_uri
+  // must not appear inside a request object (RFC 9101 section 4).
+  private static final Set<String> RESERVED_CLAIMS = Set.of(CLAIM_ISSUER, CLAIM_AUDIENCE,
+      CLAIM_EXPIRES, CLAIM_NOT_BEFORE, CLAIM_ISSUED_AT, CLAIM_JWT_ID, "sub", "request",
+      "request_uri");
   private static final int JTI_BYTES = 16;
   private static final Base64.Encoder B64 = Base64.getUrlEncoder().withoutPadding();
   private static final SecureRandom RANDOM = new SecureRandom();
@@ -191,13 +199,13 @@ public final class AuthorizationRequestSigner {
     }
     Instant now = clock.instant();
     Map<String, Object> claims = new LinkedHashMap<>(authorizationRequestParams);
-    claims.put("iss", clientId);
-    claims.put("aud", audience);
+    claims.put(CLAIM_ISSUER, clientId);
+    claims.put(CLAIM_AUDIENCE, audience);
     claims.put(CLAIM_CLIENT_ID, clientId);
-    claims.put("iat", now.getEpochSecond());
-    claims.put("nbf", now.getEpochSecond());
-    claims.put("exp", now.plus(lifetime).getEpochSecond());
-    claims.put("jti", newJti());
+    claims.put(CLAIM_ISSUED_AT, now.getEpochSecond());
+    claims.put(CLAIM_NOT_BEFORE, now.getEpochSecond());
+    claims.put(CLAIM_EXPIRES, now.plus(lifetime).getEpochSecond());
+    claims.put(CLAIM_JWT_ID, newJti());
     return signer.sign(claims, key, REQUEST_OBJECT_TYPE);
   }
 

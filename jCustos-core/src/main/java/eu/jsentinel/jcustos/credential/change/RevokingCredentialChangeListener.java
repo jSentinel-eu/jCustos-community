@@ -183,6 +183,12 @@ public final class RevokingCredentialChangeListener
   public static final Set<Cause> DEFAULT_ENROLMENT_LINK_CAUSES =
       Set.of(Cause.ACCOUNT_DISABLED, Cause.ACCOUNT_COMPROMISED);
 
+  /** Name of the remember-me step in the logs and in the fail-closed message. */
+  static final String REMEMBER_ME_STEP = "remember-me";
+
+  /** Name of the refresh-token step in the logs and in the fail-closed message. */
+  static final String REFRESH_TOKEN_STEP = "refresh-token";
+
   /** Name of the API-key step in the logs and in the fail-closed message. */
   private static final String API_KEY_STEP = "api-key";
 
@@ -293,33 +299,33 @@ public final class RevokingCredentialChangeListener
     if (rememberMe != null || rememberMeService != null) {
       tokenSteps++;
       int count = rememberMe != null
-          ? count("remember-me", username, () -> rememberMe.revokeAll(changed, subject))
-          : count("remember-me", username, tenantPassed
+          ? count(REMEMBER_ME_STEP, username, () -> rememberMe.revokeAll(changed, subject))
+          : count(REMEMBER_ME_STEP, username, tenantPassed
               ? () -> rememberMeService.revokeAll(changed, subject)
               : () -> rememberMeService.revokeAll(subject));
       if (count < 0) {
-        failedSteps.add("remember-me");
+        failedSteps.add(REMEMBER_ME_STEP);
       }
       revoked += Math.max(count, 0);
     } else if (!rememberMeByTenant.isEmpty()) {
-      reportTenantUnserved("remember-me", changed, cause);
-      failedSteps.add("remember-me");
+      reportTenantUnserved(REMEMBER_ME_STEP, changed, cause);
+      failedSteps.add(REMEMBER_ME_STEP);
     }
     TokenService tokens = tokensByTenant.get(changed);
     if (tokens != null || tokenService != null) {
       tokenSteps++;
       int count = tokens != null
-          ? count("refresh-token", username, () -> tokens.revokeAll(changed, subject))
-          : count("refresh-token", username, tenantPassed
+          ? count(REFRESH_TOKEN_STEP, username, () -> tokens.revokeAll(changed, subject))
+          : count(REFRESH_TOKEN_STEP, username, tenantPassed
               ? () -> tokenService.revokeAll(changed, subject)
               : () -> tokenService.revokeAll(subject));
       if (count < 0) {
-        failedSteps.add("refresh-token");
+        failedSteps.add(REFRESH_TOKEN_STEP);
       }
       revoked += Math.max(count, 0);
     } else if (!tokensByTenant.isEmpty()) {
-      reportTenantUnserved("refresh-token", changed, cause);
-      failedSteps.add("refresh-token");
+      reportTenantUnserved(REFRESH_TOKEN_STEP, changed, cause);
+      failedSteps.add(REFRESH_TOKEN_STEP);
     }
     if (apiKeyStore != null && apiKeyCauses.contains(cause)) {
       tokenSteps++;
@@ -344,8 +350,8 @@ public final class RevokingCredentialChangeListener
         () -> stepUp.removeAllFor(changed, subject))) {
       failedSteps.add(STEP_UP_ASSURANCE_STEP);
     }
-    boolean tokenStepFailed = failedSteps.contains("remember-me")
-        || failedSteps.contains("refresh-token") || failedSteps.contains(API_KEY_STEP)
+    boolean tokenStepFailed = failedSteps.contains(REMEMBER_ME_STEP)
+        || failedSteps.contains(REFRESH_TOKEN_STEP) || failedSteps.contains(API_KEY_STEP)
         || failedSteps.contains(SESSION_RECORD_STEP);
     if (tokenSteps > 0 && !tokenStepFailed && revoked == 0) {
       reportEmptyRevocation(username, subject, cause);

@@ -194,7 +194,8 @@ class SecondFactorChangeTenantTest {
         () -> listener.credentialChanged(GAMMA, "bob",
             CredentialChangeListener.Cause.SECURITY_KEYS_RESET, AT));
 
-    assertTrue(reported.getMessage().contains("refresh-token"), reported.getMessage());
+    assertTrue(reported.getMessage().contains(RevokingCredentialChangeListener.REFRESH_TOKEN_STEP),
+        reported.getMessage());
     assertEquals(new JCustosVersion(1), versions.current(new JCustosVersionKey(GAMMA, BOB)),
         "the version is still raised");
     assertTrue(stderr.toString(StandardCharsets.UTF_8).contains("has no service for tenant"));

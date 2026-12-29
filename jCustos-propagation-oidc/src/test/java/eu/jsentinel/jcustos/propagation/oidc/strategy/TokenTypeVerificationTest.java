@@ -10,6 +10,7 @@
  */
 package eu.jsentinel.jcustos.propagation.oidc.strategy;
 
+import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.credential.propagation.BearerToken;
 import eu.jsentinel.jcustos.credential.propagation.HeaderValue;
 import eu.jsentinel.jcustos.credential.propagation.OutboundCall;
@@ -244,7 +245,7 @@ class TokenTypeVerificationTest {
   @Test
   @DisplayName("(f) a response without the type fields is accepted, and the strategy warns once")
   void missingTypeFieldsAreAcceptedWithOneWarning() {
-    stub.respondWith(new StubTokenEndpoint.Response(200,
+    stub.respondWith(new StubTokenEndpoint.Response(HttpStatus.OK.code(),
         "{\"access_token\":\"SYNTH-UNTYPED\",\"expires_in\":3600}"));
     TokenExchangeStrategy exchange = exchange(confidential());
     ClientCredentialsStrategy service = service(confidential());
@@ -303,13 +304,14 @@ class TokenTypeVerificationTest {
       body.append(",\"issued_token_type\":\"").append(issuedType).append('"');
     }
     StubTokenEndpoint.Response response =
-        new StubTokenEndpoint.Response(200, body.append(",\"expires_in\":3600}").toString());
+        new StubTokenEndpoint.Response(HttpStatus.OK.code(),
+            body.append(",\"expires_in\":3600}").toString());
     stub.respondWith(response);
     return response;
   }
 
   private StubTokenEndpoint.Response respondRaw(String body) {
-    StubTokenEndpoint.Response response = new StubTokenEndpoint.Response(200, body);
+    StubTokenEndpoint.Response response = new StubTokenEndpoint.Response(HttpStatus.OK.code(), body);
     stub.respondWith(response);
     return response;
   }

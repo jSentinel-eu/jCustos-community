@@ -1,6 +1,7 @@
 package eu.jsentinel.jcustos.demo.skill.rest;
 
 import com.sun.net.httpserver.HttpServer;
+import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordChecker;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordResult;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
@@ -303,7 +304,7 @@ class HibpSwitchSkillTemplateTest {
           body.append(hash.substring(5)).append(":4711\r\n");
         }
         byte[] bytes = body.toString().getBytes(StandardCharsets.US_ASCII);
-        exchange.sendResponseHeaders(200, bytes.length);
+        exchange.sendResponseHeaders(HttpStatus.OK.code(), bytes.length);
         try (OutputStream out = exchange.getResponseBody()) {
           out.write(bytes);
         }

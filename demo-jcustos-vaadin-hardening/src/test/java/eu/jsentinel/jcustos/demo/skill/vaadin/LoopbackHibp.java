@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.demo.skill.vaadin;
 
 import com.sun.net.httpserver.HttpServer;
+import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.services.PasswordPreflight;
 
 import java.io.IOException;
@@ -74,7 +75,7 @@ final class LoopbackHibp implements AutoCloseable {
         }
       }
       byte[] bytes = body.toString().getBytes(StandardCharsets.US_ASCII);
-      exchange.sendResponseHeaders(200, bytes.length);
+      exchange.sendResponseHeaders(HttpStatus.OK.code(), bytes.length);
       try (OutputStream out = exchange.getResponseBody()) {
         out.write(bytes);
       }

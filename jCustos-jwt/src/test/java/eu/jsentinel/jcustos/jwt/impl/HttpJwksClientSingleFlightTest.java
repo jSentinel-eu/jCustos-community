@@ -29,6 +29,7 @@ import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
 import com.sun.net.httpserver.HttpServer;
+import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.jwt.api.JwksRefreshResult;
 import eu.jsentinel.jcustos.jwt.api.JwsAlgorithm;
 import org.junit.jupiter.api.AfterEach;
@@ -122,7 +123,7 @@ class HttpJwksClientSingleFlightTest {
         }
       }
       byte[] payload = body.getBytes(StandardCharsets.UTF_8);
-      exchange.sendResponseHeaders(200, payload.length);
+      exchange.sendResponseHeaders(HttpStatus.OK.code(), payload.length);
       try (var out = exchange.getResponseBody()) {
         out.write(payload);
       }

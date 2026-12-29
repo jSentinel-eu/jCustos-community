@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -97,17 +98,17 @@ public final class SessionEvictionOrder {
 
   /**
    * The registered session policy the bound judges absolute lifetimes with: the policy of
-   * {@link JCustosServiceResolver#sessionPolicy()}, or {@code null} when it cannot be resolved
+   * {@link JCustosServiceResolver#sessionPolicy()}, or empty when it cannot be resolved
    * (more than one implementation registered, ER32) - then no record is retired early. The
    * warning {@code session-store/eviction-policy-unresolved} is written for the first such call
    * of the process and for every further {@value #UNRESOLVED_REPORTS_PER_LOG_LINE}th.
    *
-   * @return the policy, or {@code null}
+   * @return the policy, or empty when it cannot be resolved
    * @since 00.87.00
    */
-  public static SessionPolicy<?> registeredPolicy() {
+  public static Optional<SessionPolicy<?>> registeredPolicy() {
     try {
-      return JCustosServiceResolver.sessionPolicy();
+      return Optional.of(JCustosServiceResolver.sessionPolicy());
     } catch (RuntimeException unresolved) {
       long count = UNRESOLVED.incrementAndGet();
       if (reportDue(count)) {
@@ -115,7 +116,7 @@ public final class SessionEvictionOrder {
             + " for the bound ({}, {} times in this process); revoked records keep their"
             + " retention of {}", unresolved.getClass().getName(), count, REVOKED_RETENTION);
       }
-      return null;
+      return Optional.empty();
     }
   }
 

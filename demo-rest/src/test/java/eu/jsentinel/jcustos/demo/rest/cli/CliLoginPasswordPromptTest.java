@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.demo.rest.cli;
 
 import com.sun.net.httpserver.HttpServer;
 import com.svenruppert.dependencies.core.net.HttpStatus;
+import com.svenruppert.dependencies.core.net.MediaType;
 import eu.jsentinel.jcustos.bootstrap.BootstrapConfiguration;
 import eu.jsentinel.jcustos.demo.rest.server.DemoRestServer;
 import eu.jsentinel.jcustos.demo.rest.shared.DemoEndpoints;
@@ -130,7 +131,7 @@ class CliLoginPasswordPromptTest {
     HttpResponse<String> created = HttpClient.newHttpClient().send(
         HttpRequest.newBuilder(URI.create(baseUrl + DemoEndpoints.ADMIN_USERS))
             .header("Authorization", "Bearer " + admin)
-            .header("Content-Type", "application/json")
+            .header("Content-Type", MediaType.APPLICATION_JSON.mime())
             .POST(HttpRequest.BodyPublishers.ofString("{\"username\":\"spaced75\","
                 + "\"password\":\"" + SPACED_PASSWORD + "\",\"role\":\"ROLE_VIEWER\"}"))
             .build(), HttpResponse.BodyHandlers.ofString());

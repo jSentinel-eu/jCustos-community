@@ -66,6 +66,23 @@ final class AuditEventFields {
    */
   static final String REFUSALS = "refusals";
 
+  // Keys that more than one record writes; a key of a single record stays inline in the table.
+  private static final String REASON = "reason";
+  private static final String CLIENT = "client";
+  private static final String BY = "by";
+  private static final String TOKEN_HASH = "tokenHash";
+  private static final String ROUTE = "route";
+  private static final String FROM = "from";
+  private static final String TO = "to";
+  private static final String TENANT = "tenant";
+  private static final String SCOPE = "scope";
+  private static final String ROLE = "role";
+  private static final String KEY_NAME = "keyName";
+  private static final String KEY_HASH = "keyHash";
+  private static final String KEY_HASH_PREFIX = "keyHashPrefix";
+  private static final String POLICY = "policy";
+  private static final String EMAIL = "email";
+
   private AuditEventFields() {
     throw new AssertionError("no instances");
   }
@@ -105,159 +122,159 @@ final class AuditEventFields {
     AuditValues.Fields f = new AuditValues.Fields();
     return switch (event) {
       case LoginSucceeded e -> f.put(SUBJECT, e.username())
-          .put("client", e.clientAddress())
+          .put(CLIENT, e.clientAddress())
           .put(SESSION_REF, sessionRef(e.sessionId()));
       case LoginFailed e -> f.put(SUBJECT, e.username())
-          .put("client", e.clientAddress())
-          .put("reason", e.reason());
+          .put(CLIENT, e.clientAddress())
+          .put(REASON, e.reason());
       case LogoutPerformed e -> f.put(SUBJECT, e.subjectId())
           .put(SESSION_REF, sessionRef(e.sessionId()))
-          .put("scope", e.scope());
+          .put(SCOPE, e.scope());
       case LogoutIncomplete e -> f.put(SUBJECT, e.subjectId())
           .put(SESSION_REF, sessionRef(e.sessionId()))
-          .put("scope", e.scope())
+          .put(SCOPE, e.scope())
           .put("failedListeners", e.failedListeners());
       case AccessGranted e -> f.put(SUBJECT, e.subjectId())
-          .put("route", e.route());
+          .put(ROUTE, e.route());
       case AccessDenied e -> f.put(SUBJECT, e.subjectId())
-          .put("route", e.route())
-          .put("reason", e.reason())
+          .put(ROUTE, e.route())
+          .put(REASON, e.reason())
           // SL206: present for a bundle only - a single refusal keeps the line of 00.86.00
           .put(REFUSALS, e.refusals());
       case ActionDenied e -> f.put(SUBJECT, e.subjectId())
           .put("action", e.action());
       case BruteForceLimitReached e -> f.put(SUBJECT, e.username())
-          .put("client", e.clientAddress())
+          .put(CLIENT, e.clientAddress())
           .put("failedAttempts", e.failedAttempts())
           .put("lockoutSeconds", e.lockoutDuration().toSeconds());
       case SessionCreated e -> f.put(SUBJECT, e.subjectId())
           .put(SESSION_REF, sessionRef(e.sessionId()));
       case SessionExpired e -> f.put(SUBJECT, e.subjectId())
           .put(SESSION_REF, sessionRef(e.sessionId()))
-          .put("reason", e.reason())
+          .put(REASON, e.reason())
           .put(REFUSALS, e.refusals());
       case SessionInvalidated e -> f.put(SUBJECT, e.subjectId())
           .put(SESSION_REF, sessionRef(e.sessionId()))
-          .put("reason", e.reason())
+          .put(REASON, e.reason())
           .put(REFUSALS, e.refusals());
       case SessionStale e -> f.put(SUBJECT, e.subjectId())
           .put(SESSION_REF, sessionRef(e.sessionId()))
-          .put("route", e.route())
+          .put(ROUTE, e.route())
           .put("snapshot", e.snapshotVersion())
           .put("current", e.currentVersion());
       case RoleAssigned e -> f.put(SUBJECT, e.subjectId())
-          .put("role", e.role())
-          .put("by", e.assignedBy());
+          .put(ROLE, e.role())
+          .put(BY, e.assignedBy());
       case RoleRevoked e -> f.put(SUBJECT, e.subjectId())
-          .put("role", e.role())
-          .put("by", e.revokedBy());
+          .put(ROLE, e.role())
+          .put(BY, e.revokedBy());
       case UserCreated e -> f.put(SUBJECT, e.username())
-          .put("role", e.role())
-          .put("by", e.createdBy());
+          .put(ROLE, e.role())
+          .put(BY, e.createdBy());
       case UserDeleted e -> f.put(SUBJECT, e.username())
-          .put("by", e.deletedBy());
+          .put(BY, e.deletedBy());
       case BootstrapAdminCreated e -> f.put(SUBJECT, e.username())
-          .put("client", e.clientAddress());
-      case BootstrapTokenRejected e -> f.put("reason", e.reason())
-          .put("client", e.clientAddress());
-      case BootstrapStateReset e -> f.put("tenant", e.tenant())
+          .put(CLIENT, e.clientAddress());
+      case BootstrapTokenRejected e -> f.put(REASON, e.reason())
+          .put(CLIENT, e.clientAddress());
+      case BootstrapStateReset e -> f.put(TENANT, e.tenant())
           .put("recordRemoved", e.recordRemoved());
-      case BootstrapSetupRejected e -> f.put("reason", e.reason())
-          .put("client", e.clientAddress());
-      case BootstrapTokenDiscarded e -> f.put("reason", e.reason());
+      case BootstrapSetupRejected e -> f.put(REASON, e.reason())
+          .put(CLIENT, e.clientAddress());
+      case BootstrapTokenDiscarded e -> f.put(REASON, e.reason());
       case PolicyEvaluated e -> f.put(SUBJECT, e.subjectId())
-          .put("policy", e.policyName())
+          .put(POLICY, e.policyName())
           .put("decision", e.decision())
-          .put("reason", e.reason());
+          .put(REASON, e.reason());
       case StepUpChallenged e -> f.put(SUBJECT, e.subjectId())
-          .put("route", e.route())
+          .put(ROUTE, e.route())
           .put("method", e.method())
-          .put("reason", e.reason());
+          .put(REASON, e.reason());
       case PasswordResetRequested e -> f.put(SUBJECT, e.subjectId())
-          .put("tokenHash", e.tokenHash());
+          .put(TOKEN_HASH, e.tokenHash());
       case PasswordResetCompleted e -> f.put(SUBJECT, e.subjectId())
-          .put("tokenHash", e.tokenHash());
+          .put(TOKEN_HASH, e.tokenHash());
       case PasswordResetRejected e -> f.put(SUBJECT, e.subjectId())
           .put("selector", e.selector())
-          .put("reason", e.reason())
+          .put(REASON, e.reason())
           // SL011: present for a bundle only - a single refusal keeps the line of 00.86.00
           .put(REFUSALS, e.refusals());
       case PasswordChanged e -> f.put(SUBJECT, e.subjectId());
       case PasswordChangeRejected e -> f.put(SUBJECT, e.subjectId())
-          .put("reason", e.reason())
+          .put(REASON, e.reason())
           .put("violation", e.violation());
       case CompromisedPasswordCheckFailed e -> f.put(SUBJECT, e.subjectId())
-          .put("reason", e.reason())
-          .put("policy", e.policy())
+          .put(REASON, e.reason())
+          .put(POLICY, e.policy())
           .put("checker", e.checker())
           .put("accepted", e.accepted());
       case EmailVerificationRequested e -> f.put(SUBJECT, e.subjectId())
-          .put("email", e.email())
-          .put("tokenHash", e.tokenHash());
+          .put(EMAIL, e.email())
+          .put(TOKEN_HASH, e.tokenHash());
       case EmailVerified e -> f.put(SUBJECT, e.subjectId())
-          .put("email", e.email())
-          .put("tokenHash", e.tokenHash());
+          .put(EMAIL, e.email())
+          .put(TOKEN_HASH, e.tokenHash());
       case EmailVerificationRejected e -> f.put(SUBJECT, e.subjectId())
-          .put("tokenHash", e.tokenHash())
-          .put("reason", e.reason())
+          .put(TOKEN_HASH, e.tokenHash())
+          .put(REASON, e.reason())
           // SL011: present for a bundle only - a single refusal keeps the line of 00.86.00
           .put(REFUSALS, e.refusals());
       case ApiKeyUsed e -> f.put(SUBJECT, e.subjectId())
-          .put("keyName", e.keyName())
-          .put("keyHash", e.keyHash());
+          .put(KEY_NAME, e.keyName())
+          .put(KEY_HASH, e.keyHash());
       case ApiKeyDenied e -> f.put(SUBJECT, e.subjectId())
-          .put("keyHash", e.keyHash())
-          .put("reason", e.reason())
+          .put(KEY_HASH, e.keyHash())
+          .put(REASON, e.reason())
           // SL011: present for a bundle only - a single refusal keeps the line of 00.86.00
           .put(REFUSALS, e.refusals());
       case ApiKeyIssued e -> f.put(SUBJECT, e.subjectId())
-          .put("tenant", e.tenant())
-          .put("keyName", e.keyName())
-          .put("keyHashPrefix", e.keyHashPrefix())
+          .put(TENANT, e.tenant())
+          .put(KEY_NAME, e.keyName())
+          .put(KEY_HASH_PREFIX, e.keyHashPrefix())
           .put("scopes", e.scopes())
           .put("expiresAt", e.expiresAt())
-          .put("by", e.issuedBy());
+          .put(BY, e.issuedBy());
       case ApiKeyRevoked e -> f.put(SUBJECT, e.subjectId())
-          .put("tenant", e.tenant())
-          .put("keyName", e.keyName())
-          .put("keyHashPrefix", e.keyHashPrefix())
-          .put("reason", e.reason())
-          .put("by", e.revokedBy());
+          .put(TENANT, e.tenant())
+          .put(KEY_NAME, e.keyName())
+          .put(KEY_HASH_PREFIX, e.keyHashPrefix())
+          .put(REASON, e.reason())
+          .put(BY, e.revokedBy());
       case TokenRotated e -> f.put(SUBJECT, e.subjectId())
           .put("oldHash", e.oldHash())
           .put("newHash", e.newHash());
       case RateLimitExceeded e -> f.put(SUBJECT, e.subjectId())
-          .put("scope", e.scope())
+          .put(SCOPE, e.scope())
           .put("limit", e.limit())
           .put("windowSeconds", e.window().toSeconds())
           .put("eventsInWindow", e.eventsInWindow());
       case CredentialVerificationSucceeded e -> f.put(SUBJECT, e.username())
-          .put("client", e.clientAddress())
+          .put(CLIENT, e.clientAddress())
           .put("algorithm", e.algorithm())
           .put("provider", e.providerId())
           .put("policyVersion", e.policyVersion())
           .put("pepper", e.pepperKeyIdPresent())
           .put("rehashRequired", e.rehashRequired());
       case CredentialVerificationFailed e -> f.put(SUBJECT, e.username())
-          .put("client", e.clientAddress())
+          .put(CLIENT, e.clientAddress())
           .put("internalReason", e.internalAuditEventType());
       case CredentialRehashed e -> f.put(SUBJECT, e.username())
-          .put("from", e.fromAlgorithm())
-          .put("to", e.toAlgorithm())
-          .put("reason", e.reason())
+          .put(FROM, e.fromAlgorithm())
+          .put(TO, e.toAlgorithm())
+          .put(REASON, e.reason())
           .put("targetPolicyVersion", e.targetPolicyVersion());
       case CredentialStatusChanged e -> f.put(SUBJECT, e.username())
-          .put("from", e.fromStatus())
-          .put("to", e.toStatus())
-          .put("reason", e.reason());
+          .put(FROM, e.fromStatus())
+          .put(TO, e.toStatus())
+          .put(REASON, e.reason());
       // SL037: the summary of an emergency run names no single account; the operator who
       // authorised it is a field of its own, not the principal
       case CredentialMassStatusChanged e -> f.put("incident", e.incidentId())
-          .put("reason", e.reason())
+          .put(REASON, e.reason())
           .put("authorisedBy", e.authorisedBy())
           .put("effectiveFrom", e.effectiveFrom())
           .put("effectiveTo", e.effectiveTo())
-          .put("to", e.targetStatus())
+          .put(TO, e.targetStatus())
           .put("changed", e.changed())
           .put("alreadyAtTarget", e.alreadyAtTarget())
           .put("notFound", e.notFound())

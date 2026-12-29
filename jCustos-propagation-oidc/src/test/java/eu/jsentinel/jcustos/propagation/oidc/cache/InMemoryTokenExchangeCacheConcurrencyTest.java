@@ -10,6 +10,7 @@
  */
 package eu.jsentinel.jcustos.propagation.oidc.cache;
 
+import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.credential.propagation.BearerToken;
 import eu.jsentinel.jcustos.credential.propagation.OutboundCall;
 import eu.jsentinel.jcustos.propagation.oidc.StubTokenEndpoint;
@@ -155,7 +156,7 @@ class InMemoryTokenExchangeCacheConcurrencyTest {
     System.setProperty("jcustos.dev", "true");
     StubTokenEndpoint stub = new StubTokenEndpoint();
     try {
-      stub.respondWith(new StubTokenEndpoint.Response(200,
+      stub.respondWith(new StubTokenEndpoint.Response(HttpStatus.OK.code(),
           "{\"access_token\":\"minted\",\"token_type\":\"Bearer\","
               + "\"issued_token_type\":\"urn:ietf:params:oauth:token-type:access_token\","
               + "\"expires_in\":3600}"));

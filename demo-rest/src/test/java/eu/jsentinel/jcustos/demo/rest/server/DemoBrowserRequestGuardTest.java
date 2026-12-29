@@ -217,10 +217,10 @@ class DemoBrowserRequestGuardTest {
     assertTrue(DemoHttpRouter.jsonOrNoBody(headers("Content-Length", "0")));
     assertFalse(DemoHttpRouter.jsonOrNoBody(headers("Content-Length", "12")));
     assertFalse(DemoHttpRouter.jsonOrNoBody(headers("Transfer-Encoding", "chunked")));
-    assertFalse(DemoHttpRouter.jsonOrNoBody(headers("Content-Type", "text/plain")));
+    assertFalse(DemoHttpRouter.jsonOrNoBody(headers("Content-Type", MediaType.TEXT_PLAIN.mime())));
     assertFalse(DemoHttpRouter.jsonOrNoBody(headers("Content-Type",
-        "application/x-www-form-urlencoded")));
-    assertFalse(DemoHttpRouter.jsonOrNoBody(headers("Content-Type", "multipart/form-data")));
+        MediaType.APPLICATION_FORM_URLENCODED.mime())));
+    assertFalse(DemoHttpRouter.jsonOrNoBody(headers("Content-Type", MediaType.MULTIPART_FORM_DATA.mime())));
   }
 
   private String ownHost() {

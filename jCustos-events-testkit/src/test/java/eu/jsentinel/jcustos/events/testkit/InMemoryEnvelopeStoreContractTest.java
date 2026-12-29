@@ -28,11 +28,13 @@ package eu.jsentinel.jcustos.events.testkit;
 import eu.jsentinel.jcustos.events.store.InMemoryEnvelopeStore;
 import eu.jsentinel.jcustos.events.store.JCustosEventEnvelopeStore;
 
+import java.util.Optional;
+
 class InMemoryEnvelopeStoreContractTest implements EnvelopeStoreContract {
   public JCustosEventEnvelopeStore newEnvelopeStore() { return new InMemoryEnvelopeStore(); }
 
   @Override
-  public JCustosEventEnvelopeStore newWindowedEnvelopeStore(int maxEnvelopes) {
-    return new InMemoryEnvelopeStore(maxEnvelopes);
+  public Optional<JCustosEventEnvelopeStore> newWindowedEnvelopeStore(int maxEnvelopes) {
+    return Optional.of(new InMemoryEnvelopeStore(maxEnvelopes));
   }
 }

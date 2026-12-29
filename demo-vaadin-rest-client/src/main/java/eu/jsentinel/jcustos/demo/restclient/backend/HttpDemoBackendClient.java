@@ -531,17 +531,31 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
 
   private static BackendException fromStatus(HttpResponse<String> response) {
     int status = response.statusCode();
-    BackendException.Kind kind = switch (status) {
-      case 401 -> BackendException.Kind.Unauthenticated;
-      case 403 -> BackendException.Kind.Forbidden;
-      case 404 -> BackendException.Kind.NotFound;
-      case 400, 405, 415 -> BackendException.Kind.BadRequest;
-      case 409 -> BackendException.Kind.Conflict;
-      default -> status >= 500
+    BackendException.Kind kind = kindOf(status);
+    return new BackendException(kind, "backend_status_" + status);
+  }
+
+  static BackendException.Kind kindOf(int status) {
+    HttpStatus known;
+    try {
+      known = HttpStatus.fromCode(status);
+    } catch (IllegalArgumentException unknownStatus) {
+      // a code the enum does not list: only its class says anything
+      return status >= HttpStatus.INTERNAL_SERVER_ERROR.code()
+          ? BackendException.Kind.ServerError
+          : BackendException.Kind.Transport;
+    }
+    return switch (known) {
+      case UNAUTHORIZED -> BackendException.Kind.Unauthenticated;
+      case FORBIDDEN -> BackendException.Kind.Forbidden;
+      case NOT_FOUND -> BackendException.Kind.NotFound;
+      case BAD_REQUEST, METHOD_NOT_ALLOWED, UNSUPPORTED_MEDIA_TYPE ->
+          BackendException.Kind.BadRequest;
+      case CONFLICT -> BackendException.Kind.Conflict;
+      default -> known.isServerError()
           ? BackendException.Kind.ServerError
           : BackendException.Kind.Transport;
     };
-    return new BackendException(kind, "backend_status_" + status);
   }
 
   private static RemoteUser remoteUserFrom(String displayName, String subjectId, Map<String, Object> payload) {

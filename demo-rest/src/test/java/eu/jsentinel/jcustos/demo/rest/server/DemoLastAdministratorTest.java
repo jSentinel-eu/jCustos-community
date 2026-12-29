@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.rest.server;
 
+import com.svenruppert.dependencies.core.net.MediaType;
 import eu.jsentinel.jcustos.bootstrap.BootstrapConfiguration;
 import eu.jsentinel.jcustos.demo.rest.cli.CliOperationClient;
 import eu.jsentinel.jcustos.demo.rest.shared.DemoEndpoints;
@@ -188,7 +189,7 @@ class DemoLastAdministratorTest {
     HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
         .header("Authorization", "Bearer " + token);
     if (body != null) {
-      builder.header("Content-Type", "application/json");
+      builder.header("Content-Type", MediaType.APPLICATION_JSON.mime());
     }
     builder.method(method, body == null
         ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
