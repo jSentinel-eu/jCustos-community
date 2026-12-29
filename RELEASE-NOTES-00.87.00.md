@@ -3304,6 +3304,29 @@ The five log lines of `MyLoginView` in `demo-vaadin` and `demo-vaadin-rest-clien
 | Docs | `pepper-compromise.md`: step 2 and the checklist verify the rotation by `PepperService.activeKeyId()` and a scan of freshly signed-in accounts instead of a key id the audit does not carry; step 4 uses the helper and explains why progress is not read from rehash reasons; "What the framework does not do" says no event carries a key id. `audit-review-checklist.md` (`CredentialRehashed` row) and `pkcs11-hsm-pepper-key.md` (Rotation) point to the scan. `FEATURES.md`, `traceability-matrix.md` (PWH-E2). |
 | Tests | `PepperKeyUsageScanTest` (6, `jCustos-core`, real `InMemoryPepperService`, PBKDF2 pipeline and `InMemoryCredentialStore`): three accounts under the old key, one without pepper, one undecodable, one missing; a sign-in that re-encodes `alice` under the new key moves it off the old key; `clean()`, duplicate and blank names, argument checks, and a `toString()` without names or hashes. `PepperCompromisePlaybookTest` runs its store scan through the helper and checks the playbook text and its two siblings (2 new). |
 
+### The Java-serialisation surface is listed and checked; a pending second factor carries no token or subject (SC184, CWE-502, CWE-1059, decision SC184-D1)
+
+| Area | Change |
+|---|---|
+| Problem | `serialization-policy.md` claimed that every `Serializable` class was a Vaadin listener or a `Throwable` and that no class declared a serialisation hook. In fact 107 library classes are `Serializable` (Vaadin components and session state, records inside them, four anonymous JDK maps), six declare hooks (eight hook methods between them), the page named two demo records (`StoredUser`, `UserState`, in five demo modules) as `Serializable` that are not, and nothing checked any of it. `SecondFactorLogin.Held`, the session attribute of a pending second factor, kept the backend `TokenCredential` and the subject in ordinary fields: a session with a token failed with `NotSerializableException`, a session with a serialisable subject wrote it into the stream. |
+| `SecondFactorLogin` (`jCustos-vaadin`), behaviour change | `Held.subject` and `Held.tokenCredential` are `transient`. A pending login read back from a serialised session has no subject and is dropped on its next read: `pending()` is empty, `complete(...)` answers `NOT_PENDING`, and the user signs in again (decision SC184-D1, option (a)). Neither the token nor the subject enters the stream. |
+| `jCustos-architecture-it` (new test-only module, not published) | `SerializationSurfaceTest` (8) loads every class of every library module below `eu.jsentinel.jcustos` and requires exactly `docs/security/credentials/standards/serialization-allowlist.txt` (class, shape, hooks): an unlisted `Serializable` class, a changed hook or a stale entry fails the build. It also checks that the shape fits the class, that nothing is `Externalizable` or declares `serialPersistentFields`, that no `Serializable` class keeps a `TokenCredential`, `SecretValue`, `PasswordHash`, `PepperReference` or `JCustosSubject` in a non-transient field, that every library module of the reactor is on its class path, and that the policy names the allowlist and the test. The enterprise edition has a copy with its own list. |
+| Docs | `serialization-policy.md` rewritten: four shapes (Vaadin listener, `Throwable`, Vaadin component and session state, JDK collection), the table of reviewed hooks, the session state with what it keeps and what it drops, the corrected demo section, the operator checklist (a session holding a backend token is not serialisable; a pending second factor is dropped) and the verification recipe. `docs/process/implementation-cycle.md` of the umbrella follows. |
+| Tests | `SecondFactorLoginBrowserlessTest` (2 new): a pending login with a bound bearer token round-trips without the token in the bytes and is dropped; one with a serialisable subject round-trips without the subject. Both fail without the fix (`NotSerializableException`, subject in the stream), as does `SerializationSurfaceTest.sensitiveFieldsAreTransient`. |
+
+### The reverse-proxy guide names every header of Jetty's `ForwardedRequestCustomizer` (SC185, CWE-348, CWE-807)
+
+| Area | Change |
+|---|---|
+| Problem | Topology B of `reverse-proxy.md` (Jetty's `ForwardedRequestCustomizer`) called its list of headers to strip complete, but named four of the nine the customizer of Jetty 12.1.15 reads. Behind the nginx fragment a client chose the host of the request with `X-Forwarded-Host` - and with it the host of reset or invitation links an application builds from the request - and made plain HTTP look like TLS with `X-Forwarded-Proto`, `Proxy-auth-cert` or `Proxy-ssl-id` (`isSecure() == true`, since `sslIsSecure` defaults to on). Behind the Caddy fragment the last two still did. No jCustos code builds a link from the request; the guide, not the library, was wrong. |
+| Docs | `reverse-proxy.md`, Topology B: a table of all nine headers with what Jetty sets from each and what the proxy must do; the nginx fragment sets `X-Forwarded-Host $server_name` and `X-Forwarded-Proto $scheme` and removes `Proxy-auth-cert` and `Proxy-ssl-id` (with why `$host` is no substitute); the Caddy fragment removes `Proxy-auth-cert` and `Proxy-ssl-id`; HAProxy and other proxies; a hardening that switches the unused headers off at the customizer (`setForwardedHeader(null)` ..., `setForcedHost(...)`), checked against Jetty 12.1.15; a curl check under "Verifying a deployment". `reverse-proxy-embedded-jetty.md`: section 1 points to the list, section 7 says that with the customizer the origin guard sees the host from `X-Forwarded-Host`. The entries of 00.84.00 and 00.84.30 carry a correction note. |
+| Gate | `scripts/gate.sh` requires the nine header names in the Topology B section and the four nginx lines that were missing. |
+| Tests | `ForwardedCustomizerTopologyHttpTest` (21, `jCustos-architecture-it`): a real Jetty with a default customizer behind a JDK `HttpServer` proxy that applies the guide's nginx and Caddy fragments as written; for each fragment and each of nine forged headers the application sees exactly what it sees without the forgery (18). A pass-through proxy lets the client choose host and TLS (negative control); the guide's customizer hardening, applied by reflection, ignores every forged header; the fragments cover every header a fresh customizer reads (every `String`-typed `getForwarded...Header` getter with a default, found by reflection), so a renamed default or a new header of a later Jetty is noticed. Against the guide of 00.86.00 eight of them fail. |
+
+### Unicode normalisation of passwords (SC186) - already fixed by SL032, SL036, SL045 and SL047
+
+SC186 asked for NFKC normalisation before validation and hashing, or for a documented refusal of non-ASCII input. Commit `4977fb6f` (SL032, SL036, SL045, SL047) normalises every password with NFKC in `DefaultPasswordHashingService` by default (`PasswordNormalizer`; another `PasswordInputPolicy` through `DefaultPasswordHashingService.withInputPolicy(...)`), refuses unrepresentable input first and raised the default minimum; `3d96395a` (SC169 to SC173) aligned the ASVS and NIST mappings, the traceability matrix and `gaps.md`. See the entry "Passwords are normalised before they are measured, hashed and verified" (SL045). No further change.
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -3551,6 +3574,7 @@ maintainer's confirmation:
 | SC171-D1 (`c46ab18d`) | Does the DX bootstrap report a pipeline without a pepper? | (a) Yes, `credentials/no-pepper` as PRODUCTION_NOTICE; an explicit `NoOpPepperService` stays silent |
 | SC176-D1 (`d3972714`) | How does the JWKS fetch of the DX bootstrap keep to TLS 1.3 in the FIPS profile? | (b) `FIPS_140_3` sets `JwtValidatorSpec.tls13Only`, and the factory builds the JWKS client from `Tls13HttpClients`; an injectable `HttpClient` in the bootstrap is left for later (recommended, proposed) |
 | SC178-D1 (`2c29c3ac`) | Do the credential audit events gain the pepper key id? | (a) No; the rotation is measured by the stock scan `PepperKeyUsageScan`, the events and the promise of `CredentialVerificationSucceeded` stay as they are (recommended, proposed) |
+| SC184-D1 (`c41f16a0`) | What happens to a pending second-factor login when the Vaadin session is serialised? | (a) Subject and backend token are `transient`; a pending login read back is dropped and the user signs in again (recommended, proposed) |
 
 ## Upgrading
 
@@ -5793,3 +5817,20 @@ deploying, check:
 - **Pepper rotation (SC178).** Replace a hand-written store scan from the playbook of 00.87.00
   pre-releases by `PepperKeyUsageScan`; remove an old pepper key only when its report is
   `clean()`.
+- **Session replication and a pending second factor (SC184), behaviour change.** Where Vaadin
+  sessions are persisted or replicated, a user whose session moves to another node, or is
+  restored after a restart, while the second-factor step is open is asked to sign in again; the
+  pending state no longer travels with the session. Until 00.86.00 such a session failed to
+  serialise as soon as a backend token was bound. A session with a signed-in user who holds a
+  backend token is still not serialisable (see `serialization-policy.md`).
+- **New `Serializable` classes (SC184).** A pull request that adds a `Serializable` class or a
+  serialisation hook to a library module adds its line to
+  `docs/security/credentials/standards/serialization-allowlist.txt`, or `jCustos-architecture-it`
+  fails.
+- **Reverse proxy in Topology B (SC185).** If Jetty's `ForwardedRequestCustomizer` is installed,
+  compare the proxy with the table in `reverse-proxy.md`: behind nginx add
+  `proxy_set_header X-Forwarded-Host $server_name;`, `proxy_set_header X-Forwarded-Proto $scheme;`,
+  `proxy_set_header Proxy-auth-cert "";` and `proxy_set_header Proxy-ssl-id "";` to every location
+  block that leads to the application; behind Caddy add `header_up -Proxy-auth-cert` and
+  `header_up -Proxy-ssl-id`. Or switch the headers off at the customizer. Then run the curl check
+  of "Verifying a deployment" with a forged `X-Forwarded-Host`.

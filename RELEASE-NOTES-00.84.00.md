@@ -195,6 +195,11 @@ topologies — the jCustos resolver with trusted peers, or Jetty's customizer wi
 `Forwarded`, `X-Proxied-Https`, `X-Forwarded-Server` and `X-Forwarded-Port` headers stripped
 at the proxy (Caddy fragment included) — and what not to combine.
 
+> **Correction (00.87.00, SC185).** The list of headers for Jetty's customizer is incomplete:
+> Jetty 12 also reads `X-Forwarded-Host`, `X-Forwarded-Proto`, `Proxy-auth-cert` and
+> `Proxy-ssl-id`, which set the host, the scheme and `isSecure()` of the request. See Topology B
+> of `reverse-proxy.md` in 00.87.00 and its "Upgrading" note.
+
 Migration: nothing changes for direct connections. Behind a reverse proxy call
 `.clientAddress(ClientAddressResolver.trustedProxies("127.0.0.1", "::1"))` (or register the
 resolver programmatically) so throttling keys on the real client again. Verified: forged

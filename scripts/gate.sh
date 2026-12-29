@@ -41,7 +41,9 @@
 #                    release key that exist (scripts/docs-references.py,
 #                    SC174), the reverse-proxy guide still shows the nginx
 #                    X-Forwarded-For line
-#                    (SB27) and every skill text that recommends
+#                    (SB27) and, under Topology B, all nine headers of Jetty's
+#                    ForwardedRequestCustomizer with the four nginx lines
+#                    that were missing (SC185), every skill text that recommends
 #                    trustedProxies(...) states the append-or-replace
 #                    precondition and points to it (SC117), no tracked file
 #                    is covered by .gitignore, every
@@ -294,6 +296,27 @@ if ! grep -q -E '^[[:space:]]*proxy_set_header X-Forwarded-For ' "$REVERSE_PROXY
   problems=$((problems + 1))
   jc_say "$REVERSE_PROXY_GUIDE: the nginx line 'proxy_set_header X-Forwarded-For ...' is missing (SB27)"
 fi
+# SC185 (CWE-348, CWE-807): in Topology B Jetty's ForwardedRequestCustomizer takes address, host,
+# port, scheme and isSecure() from nine headers; the guide named four, so behind nginx a client
+# chose the host of reset links and made plain HTTP look like TLS. The Topology B section must
+# keep naming all nine, and its nginx fragment must keep setting or removing the four it lacked.
+# ForwardedCustomizerTopologyHttpTest (jCustos-architecture-it) applies the fragments to a real
+# Jetty; this check keeps the text from losing them in a rewrite without a build.
+topology_b=$(awk '/^### Topology B/ { inside = 1; print; next } /^### / { inside = 0 } inside' \
+  "$REVERSE_PROXY_GUIDE" 2>/dev/null)
+for header in Forwarded X-Forwarded-For X-Forwarded-Host X-Forwarded-Server X-Forwarded-Port \
+  X-Forwarded-Proto X-Proxied-Https Proxy-auth-cert Proxy-ssl-id; do
+  if ! printf '%s\n' "$topology_b" | grep -q -F "\`$header\`"; then
+    problems=$((problems + 1))
+    jc_say "$REVERSE_PROXY_GUIDE: Topology B does not name the customizer header $header (SC185)"
+  fi
+done
+for header in X-Forwarded-Host X-Forwarded-Proto Proxy-auth-cert Proxy-ssl-id; do
+  if ! printf '%s\n' "$topology_b" | grep -q -E "^[[:space:]]*proxy_set_header $header "; then
+    problems=$((problems + 1))
+    jc_say "$REVERSE_PROXY_GUIDE: the Topology B nginx line 'proxy_set_header $header ...' is missing (SC185)"
+  fi
+done
 # SC117 (SB27, CWE-348): a skill text or template that recommends trustedProxies(...) must name
 # the append-or-replace precondition and point to the guide; the guide alone is not read by
 # someone who follows a skill.
@@ -353,7 +376,7 @@ if [ "$ignored_but_tracked" != 0 ]; then
   jc_say "$ignored_but_tracked tracked file(s) are covered by .gitignore:"
   git ls-files -ci --exclude-standard | head -20
 fi
-DETAIL="scripts parse and their tests pass, wrapper checksum set, installed Maven distribution matches its manifest, nothing switches an enforcer rule off, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, operator documents name existing modules, tests, classes and pages, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}, workflows conform, no credential on a curl command line, no fixed temporary name, no ClickUp snapshot"
+DETAIL="scripts parse and their tests pass, wrapper checksum set, installed Maven distribution matches its manifest, nothing switches an enforcer rule off, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, operator documents name existing modules, tests, classes and pages, reverse-proxy guide shows the nginx X-Forwarded-For line and all nine Topology B headers, skills written for ${VERSION%-SNAPSHOT}, workflows conform, no credential on a curl command line, no fixed temporary name, no ClickUp snapshot"
 if [ "$problems" != 0 ]; then
   record preflight FAIL "$problems problem(s), see above"
 elif [ "$open_decisions" != 0 ]; then

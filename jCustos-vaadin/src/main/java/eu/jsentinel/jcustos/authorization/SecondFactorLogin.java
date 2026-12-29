@@ -127,7 +127,11 @@ import java.util.Set;
  *       count their own failures across logins ({@code SignInPathPolicies});</li>
  *   <li>until a login completes by any route - {@code LoginSessionRotation.afterLogin(...)}
  *       removes it, the OAuth2 callback included - or the session's identity is torn down
- *       ({@code undoLogin}, logout, idle timeout, revocation).</li>
+ *       ({@code undoLogin}, logout, idle timeout, revocation);</li>
+ *   <li>only in the session object it was created in: the subject and the token credential it
+ *       holds are not serialised, so a pending login that the container persisted or
+ *       replicated with the session is dropped on its next read and the user signs in again
+ *       (SC184, since 00.87.00).</li>
  * </ul>
  * An invalid state found on a read is removed.
  *
@@ -711,8 +715,10 @@ public final class SecondFactorLogin {
       return Optional.empty();
     }
     if (held.state().isExpiredAt(now)
-        || !Objects.equals(held.sessionRef(), sessionRefOf(session))) {
-      // CWE-384 / CWE-613: an expired state, or one from before a change of the session id
+        || !Objects.equals(held.sessionRef(), sessionRefOf(session))
+        || held.subject() == null) {
+      // CWE-384 / CWE-613: an expired state, or one from before a change of the session id;
+      // SC184: a state read back from a serialised session lost its transient subject
       clear(session);
       return Optional.empty();
     }
@@ -821,9 +827,15 @@ public final class SecondFactorLogin {
 
   /**
    * What the session holds: the public state plus the subject object, the token credential
-   * and the reference of the session id the state was created under. Serializable like the
-   * subject store's attribute; the subject and the token credential serialise as they do in
-   * their own stores.
+   * and the reference of the session id the state was created under. Serializable because
+   * Vaadin requires it of session attributes, but the subject and the token credential are
+   * {@code transient} (SC184, decision SC184-D1, option a): no authentication state and no
+   * token enters the byte stream when the container persists or replicates the session. A
+   * state read back from such a stream has no subject; {@link #validHeld(VaadinSession, Instant)}
+   * treats it like an expired one and removes it, and the user signs in again (fail closed).
+   * Until 00.86.00 both fields were serialised: a session with a token credential failed with
+   * {@code NotSerializableException}, and without one a serialisable subject went into the
+   * stream.
    */
   private static final class Held implements Serializable {
 
@@ -838,8 +850,9 @@ public final class SecondFactorLogin {
     private final Instant passwordVerifiedAt;
     private final Instant expiresAt;
     private final int failures;
-    private final Object subject;
-    private final TokenCredential tokenCredential;
+    // SC184: never serialised; null after deserialisation, which validHeld() refuses
+    private final transient Object subject;
+    private final transient TokenCredential tokenCredential;
     private final String sessionRef;
     // ER44: absent in a state serialised before 00.87.00, which reads as false
     private final boolean rememberMe;

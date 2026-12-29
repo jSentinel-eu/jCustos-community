@@ -47,8 +47,15 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -605,6 +612,75 @@ class SecondFactorLoginBrowserlessTest extends BrowserlessTest {
     assertFalse(pending.offers(ProofMethod.SECURITY_KEY));
     assertFalse(pending.isExpiredAt(now));
     assertTrue(pending.isExpiredAt(now.plusSeconds(1)));
+  }
+
+  // ── serialisation of the session (SC184, decision SC184-D1) ──
+
+  @Test
+  @DisplayName("SC184: a pending login with a token credential serialises without the token, and the read-back state is dropped")
+  void serializedPendingLogin_withToken_carriesNoTokenAndIsDropped() throws Exception {
+    String rawToken = "sc184-synthetic-backend-token";
+    tokens().bind(new BearerToken(rawToken));
+    PendingSecondFactor pending = begin("alice");
+
+    byte[] bytes = serialize(sessionAttribute());
+
+    assertFalse(contains(bytes, rawToken), "the raw token must not enter the session stream");
+    assertFalse(contains(bytes, BearerToken.class.getName()),
+        "no token credential object may be written");
+    putBack(deserialize(bytes));
+    assertEquals(Optional.empty(), SecondFactorLogin.pending(),
+        "a pending login read back from a serialised session is dropped (fail closed)");
+    assertNull(sessionAttribute(), "the dropped state is removed from the session");
+    assertEquals(Optional.of(SecondFactorLogin.NOT_PENDING), failureOf(SecondFactorLogin.complete(
+        pending, AuthenticationProof.totp(Instant.now()), null)));
+    assertTrue(boundSubject().isEmpty(), "nothing is bound from a deserialised state");
+    assertEquals(Optional.empty(), tokens().current());
+  }
+
+  @Test
+  @DisplayName("SC184: a serialisable subject object does not enter the session stream either")
+  void serializedPendingLogin_withSerializableSubject_carriesNoSubject() throws Exception {
+    begin("alice");
+    assertTrue(SecondFactorLogin.pending().isPresent());
+
+    Object readBack = deserialize(serialize(sessionAttribute()));
+
+    // the String subject is serialisable, so only the transient modifier keeps it out
+    Field subject = readBack.getClass().getDeclaredField("subject");
+    subject.setAccessible(true);
+    assertNull(subject.get(readBack), "the subject object must not enter the session stream");
+    putBack(readBack);
+    assertEquals(Optional.empty(), SecondFactorLogin.pending());
+    assertNull(sessionAttribute());
+  }
+
+  private static byte[] serialize(Object value) throws IOException {
+    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+    try (ObjectOutputStream out = new ObjectOutputStream(buffer)) {
+      out.writeObject(value);
+    }
+    return buffer.toByteArray();
+  }
+
+  private static Object deserialize(byte[] bytes) throws IOException, ClassNotFoundException {
+    try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(bytes))) {
+      return in.readObject();
+    }
+  }
+
+  private static boolean contains(byte[] haystack, String needle) {
+    return new String(haystack, StandardCharsets.ISO_8859_1).contains(needle);
+  }
+
+  private static void putBack(Object value) {
+    VaadinSession session = VaadinSession.getCurrent();
+    session.lock();
+    try {
+      session.setAttribute(SecondFactorLogin.SESSION_ATTRIBUTE, value);
+    } finally {
+      session.unlock();
+    }
   }
 
   /** A state no session holds - for calls that must find nothing pending. */

@@ -1,7 +1,8 @@
 # jCustos on embedded Jetty 12 behind a reverse proxy
 
-Status: 00.84.00 · CWE-614 (Sensitive Cookie Without 'Secure'), CWE-1004 (Sensitive Cookie Without
-'HttpOnly'), CWE-200 (Exposure of Sensitive Information), CWE-352, CWE-778
+Status: 00.87.00 (SC185: Topology B headers) · CWE-614 (Sensitive Cookie Without 'Secure'),
+CWE-1004 (Sensitive Cookie Without 'HttpOnly'), CWE-200 (Exposure of Sensitive Information),
+CWE-352, CWE-778, CWE-348
 
 This page is the checklist for the common production set-up: the application runs an embedded
 Jetty 12 (`jetty-ee11`), a reverse proxy such as Caddy or nginx terminates TLS in front of it, and
@@ -27,6 +28,12 @@ connector.setHost("127.0.0.1");
 connector.setPort(8080);
 server.addConnector(connector);
 ```
+
+If the client address is to come from Jetty's `ForwardedRequestCustomizer` (Topology B of
+[reverse-proxy.md](reverse-proxy.md)) instead of the jCustos resolver, the customizer also takes the
+host, the port, the scheme and `isSecure()` of every request from headers. The proxy must set or
+remove all nine of them, or the customizer is narrowed to the two the proxy sets - see "Every header
+the customizer reads" and "More robust: switch the headers off at the customizer" there (SC185).
 
 ## 2. Session cookie attributes
 
@@ -234,7 +241,11 @@ A REST API whose session rides on a cookie needs protection against cross-site r
 expects a bearer token does not. `RestOriginGuard` refuses a state-changing request whose
 `Sec-Fetch-Site` and `Origin` show a foreign origin. It compares against the `Host` header, so the
 proxy must pass the public host through (Caddy does by default; nginx needs
-`proxy_set_header Host $host;`). If the proxy rewrites `Host`, list the public origin explicitly:
+`proxy_set_header Host $host;`). With `ForwardedRequestCustomizer` installed, the `Host` header the
+guard sees is the one the customizer took from `X-Forwarded-Host` (or the host fixed with
+`setForcedHost`), not the one the proxy sent; the proxy must then set that header to the public host
+(Topology B in [reverse-proxy.md](reverse-proxy.md), SC185). If the proxy rewrites `Host`, list the
+public origin explicitly:
 
 ```java
 RestSecurity.bootstrap()
@@ -292,7 +303,8 @@ configuration keys: [reverse-proxy.md](reverse-proxy.md), "Security response hea
 
 ## Related
 
-- [reverse-proxy.md](reverse-proxy.md) — client address, trusted peers, `X-Forwarded-For`.
+- [reverse-proxy.md](reverse-proxy.md) — client address, trusted peers, `X-Forwarded-For`, and the
+  headers Jetty's `ForwardedRequestCustomizer` reads (Topology B).
 - [cluster.md](cluster.md) — shared stores when more than one node runs behind the proxy.
 - `docs/security/csrf.md` — origin guard.
 - `RELEASE-NOTES-00.84.00.md` — R2, R3, R5 and CSRF sections.

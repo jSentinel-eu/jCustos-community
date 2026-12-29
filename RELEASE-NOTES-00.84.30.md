@@ -431,6 +431,10 @@ Topology A set `proxy_set_header X-Forwarded-For $remote_addr;` (or `$proxy_add_
 in every location block; in Topology B the outermost proxy must replace the header (nginx `$remote_addr`, HAProxy
 `http-request set-header X-Forwarded-For %[src]`). Repeat the curl check through the proxy with a forged header.
 
+> **Correction (00.87.00, SC185).** In Topology B replacing `X-Forwarded-For` is not enough: the
+> customizer also reads `X-Forwarded-Host`, `X-Forwarded-Proto`, `Proxy-auth-cert` and
+> `Proxy-ssl-id`. See Topology B of `reverse-proxy.md` in 00.87.00.
+
 ### `.oauth2(..)` and `.oidc(..)` are reported as recorded, not wired (SB41, CWE-684, CWE-358)
 
 No shipped module reads the configuration these blocks record, yet it was listed as a running service. Every

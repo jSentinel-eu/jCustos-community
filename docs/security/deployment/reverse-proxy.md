@@ -1,6 +1,6 @@
 # Running jCustos behind a reverse proxy
 
-Status: 00.84.30 · JS-SEC-061, JS-SEC-113, SB27 · CWE-348 (Use of Less Trusted Source)
+Status: 00.87.00 · JS-SEC-061, JS-SEC-113, SB27, SC185 · CWE-348 (Use of Less Trusted Source), CWE-807
 
 Behind a reverse proxy the connection peer the application sees is the proxy,
 not the client. Everything jCustos keys on the client address — brute-force
@@ -182,7 +182,10 @@ What the integration has to check:
 Jetty rewrites `getRemoteAddr()` itself when `ForwardedRequestCustomizer` is
 installed on the connector. jCustos then sees the translated address through
 the default resolver and nothing needs configuring on the jCustos side — but
-the proxy needs more care than in Topology A.
+the proxy needs more care than in Topology A, because the customizer rewrites
+more than the address: the host, the port, the scheme and `isSecure()` of the
+request come from headers as well. Whatever header of the list below reaches
+Jetty is believed.
 
 **Precondition: the outermost proxy must replace `X-Forwarded-For`; appending
 is not enough.** Jetty 12's customizer takes the **leftmost** entry of the
@@ -193,50 +196,119 @@ address the client chose, and the default resolver hands it on as the throttle,
 lockout, audit and `ipAllowList` address. Inner proxies of a chain may append,
 because the leftmost entry is then the one the outermost proxy wrote.
 
-- **Caddy** — replaces the header by default (it discards a client's own value
-  unless that client is in Caddy's `trusted_proxies`); nothing to add, as long
-  as `trusted_proxies` lists only proxies that replace the header themselves.
-- **nginx** — neither a bare `proxy_pass` (the client's header passes on
-  unchanged) nor `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
-  (the client's value stays leftmost) is safe here. Set the header to the peer
-  in **every** `location` block that leads to the application (a
+**Every header the customizer reads.** In its default settings Jetty 12.1.15,
+the version this project pins, evaluates nine headers. The outermost proxy must
+set or remove each of them; a header it passes on unchanged is the client's
+choice (SC185, since 00.87.00 - the guide named four of them before):
+
+| Header | What Jetty sets from it | At the proxy |
+|---|---|---|
+| `Forwarded` (RFC 7239) | address, host, port, scheme | remove |
+| `X-Forwarded-For` | the client address (`getRemoteAddr()`) | replace with the address the proxy saw |
+| `X-Forwarded-Host` | host and port of the request URI, the `Host` header, `getServerName()` | replace with the public host, never take the client's |
+| `X-Forwarded-Server` | the server name | remove |
+| `X-Forwarded-Port` | the port | remove |
+| `X-Forwarded-Proto` | the scheme and `isSecure()` | replace with the scheme of the client's connection to the proxy |
+| `X-Proxied-Https` | scheme `https` and `isSecure()` | remove |
+| `Proxy-auth-cert` | scheme `https` and `isSecure() == true` (`sslIsSecure`, default on) | remove |
+| `Proxy-ssl-id` | scheme `https` and `isSecure() == true` (`sslIsSecure`, default on) | remove |
+
+A client that sets `X-Forwarded-Host: evil.example` behind a proxy that passes
+it on chooses the host of every absolute link the application builds from the
+request - a password-reset or invitation link, a redirect - and with it where
+a one-time token in that link goes. A client that sets `X-Forwarded-Proto:
+https`, `Proxy-auth-cert` or `Proxy-ssl-id` over plain HTTP makes Jetty report
+a TLS connection. jCustos itself builds no link from the request (WebAuthn,
+OIDC and the OAuth2 server use configured origins and issuers), but the
+application around it may. The list is the one of Jetty 12.1.15; check it
+against `ForwardedRequestCustomizer` whenever the Jetty version changes
+(`ForwardedCustomizerTopologyHttpTest` reads every `getForwarded...Header`
+getter of a fresh customizer by reflection and fails when a default header name changes or
+a new one appears).
+
+- **Caddy** — replaces `X-Forwarded-For`, `X-Forwarded-Proto` and
+  `X-Forwarded-Host` itself (it discards a client's own values unless that
+  client is in Caddy's `trusted_proxies`), as long as `trusted_proxies` lists
+  only proxies that replace these headers themselves. Its `X-Forwarded-Host` is
+  the `Host` the client sent: serve the application from a site block with its
+  public name only - a site block that accepts any host (`:443`, `http://`)
+  opens the host forgery again. Caddy does not know the other headers and passes
+  them on; remove them:
+
+  ```caddyfile
+  reverse_proxy 127.0.0.1:8080 {
+      header_up -Forwarded
+      header_up -X-Proxied-Https
+      header_up -X-Forwarded-Server
+      header_up -X-Forwarded-Port
+      header_up -Proxy-auth-cert
+      header_up -Proxy-ssl-id
+  }
+  ```
+- **nginx** — `proxy_pass` replaces only `Host` and `Connection` on its own
+  and passes every other header of the client on unchanged. Neither a bare
+  `proxy_pass` nor `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
+  (the client's value stays leftmost) is safe here. Set or remove all nine
+  headers in **every** `location` block that leads to the application (a
   `proxy_set_header` in a `location` block discards those inherited from the
-  `server` level), and strip the other headers the customizer reads (see below):
+  `server` level):
 
   ```nginx
   location / {
       proxy_pass http://127.0.0.1:8080;
-      proxy_set_header X-Forwarded-For $remote_addr;
+      proxy_set_header X-Forwarded-For    $remote_addr;
+      # the configured name of the server block, not the client's Host
+      proxy_set_header X-Forwarded-Host   $server_name;
+      proxy_set_header X-Forwarded-Proto  $scheme;
       # an empty value removes the header
       proxy_set_header Forwarded          "";
       proxy_set_header X-Proxied-Https    "";
       proxy_set_header X-Forwarded-Server "";
       proxy_set_header X-Forwarded-Port   "";
+      proxy_set_header Proxy-auth-cert    "";
+      proxy_set_header Proxy-ssl-id       "";
   }
   ```
+
+  `$server_name` is the first name of the `server_name` directive, so the block
+  needs `server_name app.example;` with the public host first; writing the host
+  literally works as well. `$host` is no substitute: it is taken from the
+  client's `Host` header. Whoever uses it anyway needs an explicit
+  `server_name app.example;` and a `default_server` block that refuses unknown
+  hosts with `return 444;`, otherwise the forgery moves from
+  `X-Forwarded-Host` to `Host`.
 - **HAProxy** — `option forwardfor` adds a second line after the client's, and
   Jetty keeps the first; use `http-request set-header X-Forwarded-For %[src]`
-  instead.
-- **Any other proxy** — make sure it replaces, not appends to, the header.
+  instead, and set or delete the other eight headers likewise
+  (`http-request del-header X-Forwarded-Proto` followed by
+  `http-request set-header X-Forwarded-Proto https if { ssl_fc }`,
+  `http-request del-header Proxy-ssl-id`, ...).
+- **Any other proxy** — make sure it replaces, not appends to,
+  `X-Forwarded-For`, and that it sets or removes each header of the table.
 
-The customizer honours more than `X-Forwarded-For`: RFC 7239 `Forwarded`,
-`X-Forwarded-Server`, `X-Forwarded-Port` and `X-Proxied-Https` are evaluated
-too, and a proxy that does not rewrite those lets the client forge them. The
-proxy **must** therefore strip them (the nginx lines are in the fragment
-above). Caddy fragment for the reverse-proxy block:
+**More robust: switch the headers off at the customizer.** The proxy
+configuration is one change away from passing a header on again. Jetty can be
+told to read only the headers the proxy really sets - the setters exist in
+Jetty 12.1.15; `null` unregisters a header:
 
-```caddyfile
-reverse_proxy 127.0.0.1:8080 {
-    header_up -Forwarded
-    header_up -X-Proxied-Https
-    header_up -X-Forwarded-Server
-    header_up -X-Forwarded-Port
-}
+```java
+ForwardedRequestCustomizer forwarded = new ForwardedRequestCustomizer();
+forwarded.setForwardedHeader(null);              // RFC 7239 Forwarded
+forwarded.setForwardedServerHeader(null);
+forwarded.setForwardedPortHeader(null);
+forwarded.setForwardedHttpsHeader(null);         // X-Proxied-Https
+forwarded.setForwardedCipherSuiteHeader(null);   // Proxy-auth-cert
+forwarded.setForwardedSslSessionIdHeader(null);  // Proxy-ssl-id
+forwarded.setForwardedHostHeader(null);
+forwarded.setForcedHost("app.example");          // the public host, fixed
+// X-Forwarded-For and X-Forwarded-Proto remain; the proxy overwrites both
+httpConfig.addCustomizer(forwarded);
 ```
 
-Also restrict the customizer to the proxy with its forwarded-header trust
-settings where the Jetty version offers them, and make sure the connector is
-not reachable from anywhere but the proxy (bind to loopback).
+`setForwardedOnly(true)` does not switch `Proxy-auth-cert` and `Proxy-ssl-id`
+off; their two setters (or `setSslIsSecure(false)`) do. The proxy rules above
+still apply to the two headers that remain. Make sure the connector is not
+reachable from anywhere but the proxy (bind to loopback).
 
 ### What not to do
 
@@ -326,6 +398,21 @@ If the forged value shows up, there are two possible causes:
    precondition under Topology B.
 2. **The proxy adds a separate header line and the REST adapter in use drops
    it** — see "Several `X-Forwarded-For` lines" above.
+
+In Topology B, repeat a second check through the proxy with the host, scheme
+and TLS headers forged as well, over plain HTTP where the proxy accepts it:
+
+```
+curl -H 'X-Forwarded-Host: evil.example' -H 'X-Forwarded-Proto: https' \
+     -H 'Proxy-auth-cert: x' -H 'Proxy-ssl-id: x' http://app.example/...
+```
+
+An absolute link the application builds from the request - a reset link, the
+`Location` of a redirect where relative redirects are switched off, a
+diagnostics page - must carry the public host, never `evil.example`, and
+`isSecure()` must match the real TLS state between client and proxy. If the
+forged host or `https` shows up, the proxy passes the header on: compare its
+configuration with the table under Topology B.
 
 A request with two `Authorization` lines must be answered with `400`:
 
