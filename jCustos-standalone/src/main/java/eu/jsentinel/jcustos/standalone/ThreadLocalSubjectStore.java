@@ -68,6 +68,13 @@ import java.util.concurrent.atomic.AtomicLong;
  * the user logged out on another thread: a later task without a binding of its
  * own runs anonymously and is refused, rather than running as the logged-out
  * user. Until 00.87.00 a logout removed the binding of the calling thread only.
+ * The same holds for a task handed over before the logout and run after it:
+ * {@link SubjectBinding#wrap} and the dx propagation wrapper note the
+ * {@link #epoch()} when they capture the subject and do not bind it once a
+ * logout has started a new epoch; the task runs anonymously (RF10). A store made
+ * by {@link #perThreadLogout()} never advances the epoch on a logout, so there a
+ * task queued before the logout still runs as the logged-out user; such an
+ * application cancels or re-checks queued work on a logout itself.
  * An application that signs in a different user on each of its threads - a socket
  * or line-protocol server - and must keep the other sign-ins on a logout uses
  * {@link #perThreadLogout()} instead.
@@ -189,8 +196,18 @@ public final class ThreadLocalSubjectStore implements SubjectStore {
     return logoutEndsEveryThread;
   }
 
-  /** SL179: the current logout epoch, so {@link SubjectBinding} sees a logout during its task. */
-  long epoch() {
+  /**
+   * The current logout epoch: a counter that {@link #invalidateAll()} advances (SL179). A helper
+   * that hands a subject to another thread notes it when it captures the subject and binds the
+   * subject only while the epoch is unchanged, so a task that waited in a queue across a logout
+   * does not run as the logged-out user (RF10, CWE-613). {@link SubjectBinding#wrap} and
+   * {@code StandaloneThreadPropagationContext.wrap(executor)} do so.
+   *
+   * @return the current epoch
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public long epoch() {
     return epoch.get();
   }
 }

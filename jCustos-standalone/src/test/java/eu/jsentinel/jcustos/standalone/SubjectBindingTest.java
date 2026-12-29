@@ -29,19 +29,26 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -50,7 +57,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * SL179 (CWE-613, CWE-226): a subject handed to a pooled worker must not outlive the task or the
  * user's logout. Covers {@link SubjectBinding} (bind, run, restore in {@code finally}), the logout
  * epoch of {@link ThreadLocalSubjectStore} that {@link StandaloneLoginFlow#logout()} advances, the
- * opt-out {@link ThreadLocalSubjectStore#perThreadLogout()} and the documentation of both.
+ * opt-out {@link ThreadLocalSubjectStore#perThreadLogout()} and the documentation of both. RF10
+ * adds the logout between {@link SubjectBinding#wrap} and the run: a task that waited in the queue
+ * across a logout runs without the subject, also when the logout lands between the epoch check
+ * and the bind, and each such run is logged as {@link SubjectBinding#LOGGED_OUT_NOT_BOUND}
+ * without naming the subject (read from {@code System.err}, where slf4j-simple writes).
  *
  * <p>No mocks: the real {@link ThreadLocalSubjectStore}, {@link ThreadLocalTokenCredentialStore},
  * {@link StandaloneLoginFlow}, {@link SecuredProxy} with the in-memory role table of
@@ -204,6 +215,145 @@ class SubjectBindingTest {
     assertEquals(0, shared.writes);
   }
 
+  // ── RF10: logout between wrap and run ──────────────────────────
+
+  @Test
+  @DisplayName("RF10: a wrapped task that waits in the queue across a logout runs anonymously and is refused")
+  void wrap_logoutWhileQueued_runsAnonymouslyAndIsRefused() throws Exception {
+    StandaloneLoginFlow<String, String> flow = newFlow();
+    flow.login(ADMIN, ADMIN);
+    AdminOperations secured = SecuredProxy.wrap(AdminOperations.class, new Wiper());
+    CountDownLatch release = new CountDownLatch(1);
+    worker.submit(() -> {
+      release.await(10, TimeUnit.SECONDS);
+      return null;
+    });
+    AtomicReference<Optional<String>> seen = new AtomicReference<>();
+    AtomicReference<Throwable> wipe = new AtomicReference<>();
+    Future<?> queued = worker.submit(SubjectBinding.wrap(ADMIN, String.class, () -> {
+      seen.set(subjects.currentSubject(String.class));
+      try {
+        secured.wipe();
+      } catch (RuntimeException refused) {
+        wipe.set(refused);
+      }
+    }));
+
+    String log = stdErrWhile(() -> {
+      flow.logout();
+      release.countDown();
+      queued.get(10, TimeUnit.SECONDS);
+    });
+
+    assertEquals(Optional.empty(), seen.get(), "the task must not run as the logged-out admin");
+    assertTrue(wipe.get() instanceof AccessDeniedException, String.valueOf(wipe.get()));
+    assertEquals(Optional.empty(), onWorker());
+    assertOneLoggedOutLine(log, String.class, ADMIN);
+  }
+
+  @Test
+  @DisplayName("RF10: a logout between the epoch check and the bind does not leave the subject bound")
+  void wrap_logoutBetweenCheckAndBind_runsAnonymously() throws Exception {
+    LogoutOnCompare alice = new LogoutOnCompare("alice-subject", () -> { });
+    // the worker's own binding: comparing it with the wrapped subject - which bound() does
+    // after the epoch check and before the bind - starts a new logout epoch
+    LogoutOnCompare earlier = new LogoutOnCompare("earlier-subject", subjects::invalidateAll);
+    AtomicReference<Optional<LogoutOnCompare>> seen = new AtomicReference<>();
+    Runnable wrapped = SubjectBinding.wrap(alice, LogoutOnCompare.class,
+        () -> seen.set(subjects.currentSubject(LogoutOnCompare.class)));
+
+    AtomicReference<Optional<LogoutOnCompare>> afterwards = new AtomicReference<>();
+    String log = stdErrWhile(() -> worker.submit(() -> {
+      subjects.setCurrentSubject(earlier, LogoutOnCompare.class);
+      try {
+        wrapped.run();
+        afterwards.set(subjects.currentSubject(LogoutOnCompare.class));
+        return null;
+      } finally {
+        subjects.deleteCurrentSubject(LogoutOnCompare.class);
+      }
+    }).get(10, TimeUnit.SECONDS));
+
+    assertTrue(earlier.compared.get(), "the hook must have placed the logout before the bind");
+    assertEquals(Optional.empty(), seen.get(),
+        "a binding made after the logout would carry the new epoch and survive it");
+    assertEquals(Optional.empty(), afterwards.get(),
+        "the worker's earlier binding ended with the logout and is not restored");
+    assertOneLoggedOutLine(log, LogoutOnCompare.class, "alice-subject");
+  }
+
+  @Test
+  @DisplayName("RF10: a task wrapped after a new login runs as the new user")
+  void wrap_afterANewLogin_runsAsTheNewUser() throws Exception {
+    StandaloneLoginFlow<String, String> flow = newFlow();
+    flow.login(ADMIN, ADMIN);
+    flow.logout();
+    flow.login(ADMIN, ADMIN);
+    AdminOperations secured = SecuredProxy.wrap(AdminOperations.class, new Wiper());
+    AtomicReference<String> wiped = new AtomicReference<>();
+
+    worker.submit(SubjectBinding.wrap(ADMIN, String.class, () -> wiped.set(secured.wipe())))
+        .get(10, TimeUnit.SECONDS);
+
+    assertEquals("WIPED", wiped.get());
+    assertEquals(Optional.empty(), onWorker());
+  }
+
+  @Test
+  @DisplayName("RF10: after a logout the worker's own later binding is hidden during the task and restored after it")
+  void wrap_logoutBeforeTheRun_keepsTheWorkersLaterBinding() throws Exception {
+    tokens.bind(new BearerToken("synthetic-main-token"));
+    Runnable wrapped = SubjectBinding.wrap(ALICE, String.class, () -> {
+      assertEquals(Optional.empty(), subjects.currentSubject(String.class));
+      assertTrue(tokens.current().isEmpty(), "the task must not carry the worker's token");
+    });
+    subjects.invalidateAll();
+
+    Optional<String> afterwards = worker.submit(() -> {
+      subjects.setCurrentSubject(ADMIN, String.class);
+      tokens.bind(new BearerToken("synthetic-worker-token"));
+      try {
+        wrapped.run();
+        assertEquals(Optional.of("synthetic-worker-token"),
+            tokens.current().map(TokenCredential::value));
+        return subjects.currentSubject(String.class);
+      } finally {
+        subjects.deleteCurrentSubject(String.class);
+        tokens.clear();
+      }
+    }).get(10, TimeUnit.SECONDS);
+
+    assertEquals(Optional.of(ADMIN), afterwards);
+  }
+
+  @Test
+  @DisplayName("RF10: a store replaced between wrap and run does not get the captured subject")
+  void wrap_storeReplacedBeforeTheRun_bindsNothing() throws Exception {
+    AtomicReference<Optional<String>> seen = new AtomicReference<>();
+    Runnable wrapped = SubjectBinding.wrap(ALICE, String.class,
+        () -> seen.set(SubjectStores.subjectStore().currentSubject(String.class)));
+    ThreadLocalSubjectStore replacement = new ThreadLocalSubjectStore();
+    SubjectStores.reset();
+    SubjectStores.setSubjectStore(replacement);
+
+    String log = stdErrWhile(() -> worker.submit(wrapped).get(10, TimeUnit.SECONDS));
+
+    assertEquals(Optional.empty(), seen.get(),
+        "the replacement store must not get the subject captured under the old one");
+    assertEquals(Optional.empty(), onWorkerIn(replacement), "replacement store on the worker");
+    assertEquals(Optional.empty(), onWorkerIn(subjects), "old store on the worker");
+    assertOneLoggedOutLine(log, String.class, ALICE);
+  }
+
+  @Test
+  @DisplayName("RF10: runAs binds at once and is not affected by an earlier logout")
+  void runAs_afterALogout_bindsAsBefore() {
+    subjects.invalidateAll();
+    SubjectBinding.runAs(ALICE, String.class,
+        () -> assertEquals(Optional.of(ALICE), subjects.currentSubject(String.class)));
+    assertEquals(Optional.empty(), subjects.currentSubject(String.class));
+  }
+
   // ── logout epoch ───────────────────────────────────────────────
 
   @Test
@@ -289,6 +439,80 @@ class SubjectBindingTest {
 
   private Optional<String> onWorker() throws Exception {
     return worker.submit(() -> SubjectStores.subjectStore().currentSubject(String.class)).get();
+  }
+
+  /** Reads the worker's binding in the given store, whichever store is active. */
+  private Optional<String> onWorkerIn(SubjectStore store) throws Exception {
+    return worker.submit(() -> store.currentSubject(String.class)).get(10, TimeUnit.SECONDS);
+  }
+
+  /** A step whose log output is captured; it may throw. */
+  @FunctionalInterface
+  private interface Step {
+    void run() throws Exception;
+  }
+
+  /**
+   * Captures what the test binding slf4j-simple prints to the current {@code System.err} while
+   * {@code step} runs. No mock: the real logger writes, only its target stream is swapped.
+   */
+  private static String stdErrWhile(Step step) throws Exception {
+    PrintStream original = System.err;
+    ByteArrayOutputStream captured = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+    try {
+      step.run();
+    } finally {
+      System.setErr(original);
+    }
+    return captured.toString(StandardCharsets.UTF_8);
+  }
+
+  /** RF10: exactly one WARN line with the key; it names the subject type, never the subject. */
+  private static void assertOneLoggedOutLine(String log, Class<?> subjectType, String subject) {
+    List<String> lines = log.lines()
+        .filter(line -> line.contains(SubjectBinding.LOGGED_OUT_NOT_BOUND))
+        .toList();
+    assertEquals(1, lines.size(),
+        "expected one '" + SubjectBinding.LOGGED_OUT_NOT_BOUND + "' line in: " + log);
+    String line = lines.get(0);
+    assertTrue(line.contains("WARN"), line);
+    assertTrue(line.contains(subjectType.getName()), "the line names the subject type: " + line);
+    assertFalse(line.contains(subject), "the line must not name the subject: " + line);
+  }
+
+  /**
+   * A subject whose {@code equals} runs a hook once. {@code SubjectBinding} compares the worker's
+   * earlier binding with the wrapped subject between its epoch check and the bind, so the hook
+   * places a logout exactly there - deterministically, without a mock.
+   */
+  private static final class LogoutOnCompare {
+    private final String name;
+    private final Runnable hook;
+    private final AtomicBoolean compared = new AtomicBoolean();
+
+    private LogoutOnCompare(String name, Runnable hook) {
+      this.name = name;
+      this.hook = hook;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      if (compared.compareAndSet(false, true)) {
+        hook.run();
+      }
+      return other instanceof LogoutOnCompare that && that.name.equals(name);
+    }
+
+    @Override
+    public int hashCode() {
+      return name.hashCode();
+    }
+
+    @Override
+    public String toString() {
+      return name;
+    }
   }
 
   /** An operation only an administrator may run. */

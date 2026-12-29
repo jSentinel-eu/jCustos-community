@@ -79,6 +79,13 @@ worker keeps no subject after a task, not even one the task bound itself
 (since 00.87.00, SC017). A login run through `workers` to keep the UI
 responsive therefore does not leave the user bound on the worker: take
 the subject from `LoginResult.Success` and bind it on the UI thread.
+A task submitted before a logout and run after it — still waiting in
+the executor's queue — runs anonymously rather than as the logged-out
+user, and the wrapper logs `standalone/thread-propagation-after-logout`
+(since 00.87.00, RF10). This holds for the default
+`ThreadLocalSubjectStore` only: with `ThreadLocalSubjectStore.perThreadLogout()`
+or a custom thread-confined store, cancel or re-check queued work on a
+logout yourself.
 
 A custom store set with `.subjectStore(...)` that all threads share (one
 entry per process) is meant only for applications with exactly one user

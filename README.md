@@ -1161,7 +1161,20 @@ pooled worker no longer lets a later task run as the logged-out user. An
 application that signs in a different user on each of its threads — a
 socket or line-protocol server — installs
 `ThreadLocalSubjectStore.perThreadLogout()` to keep the per-thread logout
-of earlier releases.
+of earlier releases. A task wrapped before the logout and run after it —
+still waiting in the executor's queue — does not run as the logged-out
+user either (RF10, CWE-613): `SubjectBinding.wrap(...)` and the dx
+wrapper note the store's `epoch()` when they capture the subject and,
+once a logout has started a new epoch, run the task anonymously, so its
+checks are refused (WARN `standalone/subject-binding-after-logout` or
+`standalone/thread-propagation-after-logout`). `runAs(...)` and
+`callAs(...)` bind at once and are not affected. The check relies on the
+logout epoch, so it covers only the default `ThreadLocalSubjectStore`
+whose logout ends every thread's bindings: with
+`ThreadLocalSubjectStore.perThreadLogout()` a logout leaves the epoch
+unchanged, and a custom thread-confined store has no epoch, so a task
+queued before the logout still runs as the logged-out user. Such
+applications cancel or re-check queued work on a logout themselves.
 
 Since 00.87.00 (SC017, CWE-613, CWE-488) the wrapper runs a task on a
 pooled worker with exactly the submitter's state — a task submitted from

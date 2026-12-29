@@ -54,6 +54,26 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * ({@link ThreadLocalSubjectStore#invalidateAll()}), the previous binding is not restored: the
  * thread is left without a subject and without a token.
  *
+ * <p><strong>Logout before the task (since 00.87.00, RF10, CWE-613).</strong> {@link #wrap}
+ * notes the logout epoch of the default {@link ThreadLocalSubjectStore} when it wraps the task.
+ * When a logout ended every thread's bindings between {@code wrap} and the run - the task was
+ * still waiting in the executor's queue - or the active store has been replaced meanwhile, the
+ * subject is not bound: the task runs anonymously for the subject type, with an empty per-thread
+ * token slot, so its {@code @RequiresRole} checks and {@code SecuredProxy} calls are refused.
+ * Each such run is logged as {@link #LOGGED_OUT_NOT_BOUND} (decision RF10-D1). The thread's
+ * previous binding is restored afterwards as usual. {@link #runAs} and {@link #callAs} bind on
+ * the calling thread at once and are not affected.
+ *
+ * <p><strong>Limits of the logout check.</strong> It relies on the logout epoch, which only the
+ * default {@link ThreadLocalSubjectStore} advances, and only while
+ * {@link ThreadLocalSubjectStore#logoutEndsEveryThread()} is {@code true}. With
+ * {@link ThreadLocalSubjectStore#perThreadLogout()} a logout ends the binding of the calling
+ * thread only and leaves the epoch unchanged, and a custom thread-confined store has no epoch at
+ * all; in both cases a task wrapped before a logout still runs as the logged-out user. Such
+ * applications cancel or re-check queued work on a logout themselves. The subject handed to
+ * {@code wrap} is the caller's: a subject read before a logout and wrapped only after it is
+ * noted under the new epoch and is bound.
+ *
  * <p><strong>Token credential.</strong> With the per-thread
  * {@link ThreadLocalTokenCredentialStore} the token slot is handled alike: when the task runs as
  * a subject other than the one already bound on the thread, the slot is empty during the task -
@@ -80,6 +100,16 @@ public final class SubjectBinding {
   @ExperimentalJCustosApi
   public static final String SHARED_STORE_NOT_BOUND = "standalone/subject-binding-shared-store";
 
+  /**
+   * Key of the warning logged each time a task made by {@link #wrap} runs after a logout that
+   * ended the bindings of every thread since it was wrapped: the task runs without the subject
+   * (RF10, CWE-613). The line names the subject type, never the subject.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String LOGGED_OUT_NOT_BOUND = "standalone/subject-binding-after-logout";
+
   private static final AtomicBoolean SHARED_STORE_WARNED = new AtomicBoolean();
 
   private SubjectBinding() {
@@ -98,7 +128,7 @@ public final class SubjectBinding {
    */
   public static <U> void runAs(U subject, Class<U> subjectType, Runnable task) {
     Objects.requireNonNull(task, "task");
-    bound(subject, subjectType, () -> {
+    bound(subject, subjectType, Capture.NONE, () -> {
       task.run();
       return null;
     });
@@ -120,12 +150,15 @@ public final class SubjectBinding {
   public static <U, V> V callAs(U subject, Class<U> subjectType, Callable<V> task)
       throws Exception {
     Objects.requireNonNull(task, "task");
-    return bound(subject, subjectType, task::call);
+    return bound(subject, subjectType, Capture.NONE, task::call);
   }
 
   /**
    * Returns a {@link Runnable} that runs {@code task} as {@link #runAs} does, on whichever thread
-   * executes it - typically a pooled worker of an {@code Executor}.
+   * executes it - typically a pooled worker of an {@code Executor}. The logout epoch of the active
+   * {@link ThreadLocalSubjectStore} is noted now: when a logout ended every thread's bindings
+   * before the returned task runs, the task runs without the subject (RF10, see the class
+   * documentation).
    *
    * @param subject     the subject to bind; non-null
    * @param subjectType the type key the login flow binds it under; non-null
@@ -137,7 +170,34 @@ public final class SubjectBinding {
     Objects.requireNonNull(subject, "subject");
     Objects.requireNonNull(subjectType, "subjectType");
     Objects.requireNonNull(task, "task");
-    return () -> runAs(subject, subjectType, task);
+    Capture capture = Capture.now();
+    return () -> bound(subject, subjectType, capture, () -> {
+      task.run();
+      return null;
+    });
+  }
+
+  /**
+   * RF10: the store and its logout epoch at the time a task was wrapped. {@link #NONE} - for
+   * {@link #runAs} and {@link #callAs}, which bind at once, and for a store without an epoch -
+   * never reports a logout.
+   */
+  private record Capture(ThreadLocalSubjectStore store, long epoch) {
+
+    private static final Capture NONE = new Capture(null, 0L);
+
+    private static Capture now() {
+      return SubjectStores.findSubjectStore()
+          .filter(ThreadLocalSubjectStore.class::isInstance)
+          .map(ThreadLocalSubjectStore.class::cast)
+          .map(threadLocal -> new Capture(threadLocal, threadLocal.epoch()))
+          .orElse(NONE);
+    }
+
+    /** Whether a logout of every thread, or a replaced store, lies between the wrap and now. */
+    private boolean loggedOutSince(SubjectStore current) {
+      return store != null && (current != store || store.epoch() != epoch);
+    }
   }
 
   /** Test helper: re-arms the once-per-process warning. */
@@ -152,7 +212,7 @@ public final class SubjectBinding {
   }
 
   private static <U, V, X extends Exception> V bound(U subject, Class<U> subjectType,
-                                                     Body<V, X> body) throws X {
+                                                     Capture capture, Body<V, X> body) throws X {
     Objects.requireNonNull(subject, "subject");
     Objects.requireNonNull(subjectType, "subjectType");
     SubjectStore store = SubjectStores.subjectStore();
@@ -161,14 +221,27 @@ public final class SubjectBinding {
       return body.run();
     }
     long epochBefore = epochOf(store);
+    // RF10: a logout between wrap() and this run ends the captured subject, too
+    boolean loggedOut = capture.loggedOutSince(store);
     Optional<U> prior = store.currentSubject(subjectType);
     Optional<TokenCredentialStore> tokens = threadTokenStore();
     Optional<TokenCredential> priorToken = tokens.flatMap(TokenCredentialStore::current);
-    boolean sameSubject = prior.isPresent() && prior.get().equals(subject);
-    if (!sameSubject) {
+    boolean samePrior = prior.isPresent() && prior.get().equals(subject);
+    if (!loggedOut) {
+      store.setCurrentSubject(subject, subjectType);
+      // RF10: the store stamps the binding with the epoch at the time of the put. A logout
+      // between the check above and the put would leave a binding that outlives it, so the
+      // epoch is checked again now that the subject is bound.
+      loggedOut = capture.loggedOutSince(store);
+    }
+    if (loggedOut) {
+      HasLogger.staticLogger().warn("{}: a task wrapped for a subject of type {} runs after a "
+          + "logout; the subject is not bound", LOGGED_OUT_NOT_BOUND, subjectType.getName());
+      store.deleteCurrentSubject(subjectType);
+    }
+    if (loggedOut || !samePrior) {
       tokens.ifPresent(TokenCredentialStore::clear);
     }
-    store.setCurrentSubject(subject, subjectType);
     try {
       return body.run();
     } finally {

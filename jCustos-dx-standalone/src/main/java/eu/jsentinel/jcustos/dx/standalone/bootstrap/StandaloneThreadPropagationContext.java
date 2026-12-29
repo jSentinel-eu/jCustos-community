@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.credential.propagation.TokenCredential;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.credential.propagation.standalone.ThreadLocalTokenCredentialStore;
 import eu.jsentinel.jcustos.standalone.ThreadLocalSubjectStore;
@@ -63,6 +64,10 @@ public final class StandaloneThreadPropagationContext {
 
   /** SC017: the foreign-binding warning is logged once per process (until {@link #reset()}). */
   private static final AtomicBoolean FOREIGN_BINDING_WARNED = new AtomicBoolean();
+
+  /** RF10: key of the warning logged each time a task runs without its submitter's subject
+   * because a logout ended every thread's bindings after the task was submitted. */
+  private static final String LOGGED_OUT_NOT_BOUND = "standalone/thread-propagation-after-logout";
 
   private StandaloneThreadPropagationContext() {
     throw new AssertionError("no instances");
@@ -140,6 +145,31 @@ public final class StandaloneThreadPropagationContext {
    * A background login hands its subject back through
    * {@code LoginResult.Success}; bind it on the submitting thread.
    *
+   * <p><strong>Logout before the task (since 00.87.00, RF10, CWE-613):</strong>
+   * with the shipped {@code ThreadLocalSubjectStore} the wrapper notes the
+   * store's logout epoch ({@code ThreadLocalSubjectStore#epoch()}) together
+   * with the submitter's subject. When a logout ended every thread's
+   * bindings ({@code ThreadLocalSubjectStore#invalidateAll()}) before the
+   * task runs - it was still waiting in the executor's queue - or the active
+   * store has been replaced meanwhile, the submitter's subject is not bound:
+   * the task runs anonymously and its checks are refused, rather than running
+   * as the logged-out user. Each such run is logged as
+   * {@code standalone/thread-propagation-after-logout} (decision RF10-D1);
+   * the line names the subject type, never the subject. On the submitting
+   * thread the per-thread token slot is empty during such a run and its
+   * earlier token is restored afterwards. A logout of every thread while a
+   * task runs on the submitting thread ends the earlier entry there, too: it
+   * is not restored.
+   *
+   * <p><strong>Limits of the logout check:</strong> it relies on the logout
+   * epoch, which only the default {@code ThreadLocalSubjectStore} with
+   * {@code logoutEndsEveryThread()} {@code true} advances. With
+   * {@code ThreadLocalSubjectStore.perThreadLogout()} a logout ends the
+   * binding of the calling thread only and leaves the epoch unchanged, and a
+   * custom thread-confined store has no epoch at all; in both cases a task
+   * submitted before a logout still runs as the logged-out user. Such
+   * applications cancel or re-check queued work on a logout themselves.
+   *
    * @param delegate underlying executor; non-null
    * @return wrapped executor
    */
@@ -167,6 +197,12 @@ public final class StandaloneThreadPropagationContext {
       Class<?> subjectType = JCustosServiceResolver.findAuthenticationService()
           .map(AuthenticationService::subjectType)
           .orElse(null);
+      // RF10 (V00.87.00): note the logout epoch BEFORE reading the subject, so a task that
+      // waits in the queue across a logout does not run as the logged-out user. In this order
+      // a logout between the two reads is caught either way: before the subject is read, the
+      // store no longer returns the binding of the older epoch; after it, the noted epoch is
+      // the older one and the run sees the new epoch.
+      Capture capture = subjectType == null ? Capture.NONE : Capture.now();
       Object captured = subjectType == null
           ? null
           : SubjectStores.findSubjectStore()
@@ -177,11 +213,33 @@ public final class StandaloneThreadPropagationContext {
       Thread submitter = Thread.currentThread();
       delegate.execute(() -> {
         if (Thread.currentThread() == submitter) {
-          runOnSubmitter(command, subjectType, captured);
+          runOnSubmitter(command, subjectType, captured, capture);
         } else {
-          runOnWorker(command, subjectType, captured);
+          runOnWorker(command, subjectType, captured, capture);
         }
       });
+    }
+
+    /**
+     * RF10: the store and its logout epoch at submission. {@link #NONE} - for an anonymous
+     * submitter and a store without an epoch - never reports a logout.
+     */
+    private record Capture(ThreadLocalSubjectStore store, long epoch) {
+
+      private static final Capture NONE = new Capture(null, 0L);
+
+      private static Capture now() {
+        return SubjectStores.findSubjectStore()
+            .filter(ThreadLocalSubjectStore.class::isInstance)
+            .map(ThreadLocalSubjectStore.class::cast)
+            .map(threadLocal -> new Capture(threadLocal, threadLocal.epoch()))
+            .orElse(NONE);
+      }
+
+      /** Whether a logout of every thread, or a replaced store, lies between submission and now. */
+      private boolean loggedOutSince(SubjectStore current) {
+        return store != null && (current != store || store.epoch() != epoch);
+      }
     }
 
     /**
@@ -189,7 +247,8 @@ public final class StandaloneThreadPropagationContext {
      * {@code Runnable::run}, or {@code ThreadPoolExecutor.CallerRunsPolicy}): the entry
      * found there is the submitter's own and is restored afterwards.
      */
-    private static void runOnSubmitter(Runnable command, Class<?> subjectType, Object captured) {
+    private static void runOnSubmitter(Runnable command, Class<?> subjectType, Object captured,
+                                       Capture capture) {
       if (captured == null) {
         command.run();
         return;
@@ -202,15 +261,32 @@ public final class StandaloneThreadPropagationContext {
         command.run();
         return;
       }
+      long epochBefore = epochOf(store);
       Object prior = store.currentSubject(subjectType).orElse(null);
-      bind(store, captured, subjectType);
+      Optional<TokenCredentialStore> tokens = threadTokenStore();
+      Optional<TokenCredential> priorToken = tokens.flatMap(TokenCredentialStore::current);
+      boolean anonymous = !bindUnlessLoggedOut(store, captured, subjectType, capture);
+      if (anonymous) {
+        // RF10: the token the thread holds by now belongs to whoever is signed in on it
+        // since the logout, not to the task
+        tokens.ifPresent(TokenCredentialStore::clear);
+      }
       try {
         command.run();
       } finally {
-        if (prior != null) {
-          bind(store, prior, subjectType);
-        } else {
-          store.deleteCurrentSubject(subjectType);
+        // RF10: a logout of every thread while the task ran ends the earlier entry, too;
+        // restoring it would bind the logged-out user again under the new epoch
+        boolean loggedOutMeanwhile = epochOf(store) != epochBefore;
+        try {
+          if (prior != null && !loggedOutMeanwhile) {
+            bind(store, prior, subjectType);
+          } else {
+            store.deleteCurrentSubject(subjectType);
+          }
+        } finally {
+          if (anonymous) {
+            tokens.ifPresent(slot -> restoreToken(slot, priorToken, loggedOutMeanwhile));
+          }
         }
       }
     }
@@ -223,7 +299,8 @@ public final class StandaloneThreadPropagationContext {
      * a user who had logged out since, kept a subject bound by the task itself (a login
      * run in the background) and undid a logout made inside the task (CWE-613, CWE-488).
      */
-    private static void runOnWorker(Runnable command, Class<?> subjectType, Object captured) {
+    private static void runOnWorker(Runnable command, Class<?> subjectType, Object captured,
+                                    Capture capture) {
       SubjectStore store = SubjectStores.findSubjectStore().orElse(null);
       if (store == null) {
         command.run();
@@ -241,7 +318,8 @@ public final class StandaloneThreadPropagationContext {
       warnForeignBindingOnce(store, subjectType);
       clearWorker(store, subjectType);
       if (captured != null) {
-        bind(store, captured, subjectType);
+        // RF10: when the submitter logged out while the task waited, it runs anonymously
+        bindUnlessLoggedOut(store, captured, subjectType, capture);
       }
       try {
         command.run();
@@ -264,9 +342,7 @@ public final class StandaloneThreadPropagationContext {
       } else if (subjectType != null) {
         store.deleteCurrentSubject(subjectType);
       }
-      JCustosServiceResolver.findTokenCredentialStore()
-          .filter(ThreadLocalTokenCredentialStore.class::isInstance)
-          .ifPresent(TokenCredentialStore::clear);
+      threadTokenStore().ifPresent(TokenCredentialStore::clear);
     }
 
     /**
@@ -285,6 +361,55 @@ public final class StandaloneThreadPropagationContext {
                 + "StandaloneThreadPropagationContext.wrap(...).",
             Thread.currentThread().getName());
       }
+    }
+
+    /**
+     * RF10: binds the submitter's subject unless a logout of every thread, or a replaced store,
+     * lies between submission and now; in that case the entry is removed and the run is logged.
+     * The epoch is checked again after the bind: the store stamps a binding with the epoch at
+     * the time of the put, so a logout between the first check and the bind would otherwise
+     * leave a binding that outlives that logout.
+     *
+     * @return whether the subject is bound
+     */
+    private static boolean bindUnlessLoggedOut(SubjectStore store, Object captured,
+                                               Class<?> subjectType, Capture capture) {
+      if (!capture.loggedOutSince(store)) {
+        bind(store, captured, subjectType);
+        if (!capture.loggedOutSince(store)) {
+          return true;
+        }
+      }
+      warnLoggedOut(subjectType);
+      store.deleteCurrentSubject(subjectType);
+      return false;
+    }
+
+    private static void restoreToken(TokenCredentialStore slot,
+                                     Optional<TokenCredential> priorToken,
+                                     boolean loggedOutMeanwhile) {
+      if (priorToken.isPresent() && !loggedOutMeanwhile) {
+        slot.bind(priorToken.get());
+      } else {
+        slot.clear();
+      }
+    }
+
+    /** The token store only when it is the per-thread one; a shared store is not touched. */
+    private static Optional<TokenCredentialStore> threadTokenStore() {
+      return JCustosServiceResolver.findTokenCredentialStore()
+          .filter(ThreadLocalTokenCredentialStore.class::isInstance);
+    }
+
+    private static long epochOf(SubjectStore store) {
+      return store instanceof ThreadLocalSubjectStore threadLocal ? threadLocal.epoch() : 0L;
+    }
+
+    /** RF10: logged for every such run; names the subject type, never the subject. */
+    private static void warnLoggedOut(Class<?> subjectType) {
+      HasLogger.staticLogger().warn("{}: a task submitted for a subject of type {} runs after a "
+              + "logout; the submitter's subject is not bound", LOGGED_OUT_NOT_BOUND,
+          subjectType.getName());
     }
 
     private static void warnSharedStoreOnce(SubjectStore store) {

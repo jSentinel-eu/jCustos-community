@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.dx.standalone.bootstrap;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.credential.propagation.BearerToken;
+import eu.jsentinel.jcustos.credential.propagation.TokenCredential;
 import eu.jsentinel.jcustos.credential.propagation.standalone.ThreadLocalTokenCredentialStore;
 import eu.jsentinel.jcustos.standalone.StandaloneLoginFlow;
 import eu.jsentinel.jcustos.standalone.ThreadLocalSubjectStore;
@@ -29,7 +30,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -41,9 +47,11 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * SC017 (00.87.00, CWE-613, CWE-488): with {@code inheritOnSubmit()} and a pooled executor, a
@@ -53,12 +61,21 @@ import static org.junit.jupiter.api.Assertions.assertSame;
  * task was undone. Real classes only: {@link ThreadLocalSubjectStore}, the real
  * {@link StandaloneLoginFlow} with {@link FakeAuthenticationService}, JDK executors and latches;
  * the raw pool reads the worker's state without the wrapper.
+ *
+ * <p>RF10 (00.87.00, CWE-613): a task that waits in the queue across the submitter's logout runs
+ * anonymously, on a pooled worker and on the submitting thread alike, and is logged as
+ * {@code standalone/thread-propagation-after-logout} without naming the subject; a task submitted
+ * after a new login runs as the new user; a logout inside a task run on the submitting thread is
+ * not undone afterwards. The log lines are read from {@code System.err}, where the test binding
+ * slf4j-simple writes them.
  */
 @DisplayName("StandaloneThreadPropagationContext.wrap - pooled workers keep no subject (SC017)")
 class StandaloneThreadPropagationWorkerHygieneTest {
 
   private static final long WAIT_SECONDS = 5;
   private static final String NONE = "<none>";
+  /** RF10: the key of the WARN line for a task that runs after its submitter's logout. */
+  private static final String LOGGED_OUT_KEY = "standalone/thread-propagation-after-logout";
 
   private final FakeAuthenticationService<String, String> authentication =
       FakeAuthenticationService.<String, String>forType(String.class)
@@ -101,6 +118,40 @@ class StandaloneThreadPropagationWorkerHygieneTest {
 
   private static void unbindHere() {
     SubjectStores.subjectStore().deleteCurrentSubject(String.class);
+  }
+
+  /** A step whose log output is captured; it may throw. */
+  @FunctionalInterface
+  private interface Step {
+    void run() throws Exception;
+  }
+
+  /**
+   * Captures what the test binding slf4j-simple prints to the current {@code System.err} while
+   * {@code step} runs. No mock: the real logger writes, only its target stream is swapped.
+   */
+  private static String stdErrWhile(Step step) throws Exception {
+    PrintStream original = System.err;
+    ByteArrayOutputStream captured = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+    try {
+      step.run();
+    } finally {
+      System.setErr(original);
+    }
+    return captured.toString(StandardCharsets.UTF_8);
+  }
+
+  /** RF10: exactly one WARN line with the key; it names the subject type, never the subject. */
+  private static void assertOneLoggedOutLine(String log, String subject) {
+    List<String> lines = log.lines()
+        .filter(line -> line.contains(LOGGED_OUT_KEY))
+        .toList();
+    assertEquals(1, lines.size(), "expected one '" + LOGGED_OUT_KEY + "' line in: " + log);
+    String line = lines.get(0);
+    assertTrue(line.contains("WARN"), line);
+    assertTrue(line.contains(String.class.getName()), "the line names the subject type: " + line);
+    assertFalse(line.contains(subject), "the line must not name the subject: " + line);
   }
 
   private <V> V onRawWorker(Callable<V> task) throws Exception {
@@ -275,6 +326,115 @@ class StandaloneThreadPropagationWorkerHygieneTest {
     assertEquals(Boolean.FALSE,
         onRawWorker(() -> JCustosServiceResolver.tokenCredentialStore().current().isPresent()),
         "the worker's token slot must be empty after the task");
+  }
+
+  @Test
+  @DisplayName("RF10: a task that waits in the queue across the submitter's logout runs anonymously")
+  void logoutWhileQueued_taskRunsAnonymously() throws Exception {
+    install();
+    pool = Executors.newSingleThreadExecutor();
+    Executor wrapped = StandaloneThreadPropagationContext.wrap(pool);
+    CountDownLatch release = new CountDownLatch(1);
+    pool.execute(() -> {
+      try {
+        release.await(WAIT_SECONDS, TimeUnit.SECONDS);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    assertInstanceOf(StandaloneLoginFlow.LoginResult.Success.class,
+        flow.login("bob-secret", "bob"));
+    CompletableFuture<String> seen = new CompletableFuture<>();
+    wrapped.execute(() -> seen.complete(currentSubject()));
+
+    String log = stdErrWhile(() -> {
+      flow.logout();
+      release.countDown();
+      seen.get(WAIT_SECONDS, TimeUnit.SECONDS);
+    });
+
+    assertEquals(NONE, seen.get(WAIT_SECONDS, TimeUnit.SECONDS),
+        "a task submitted before the logout must not run as the logged-out user");
+    assertOneLoggedOutLine(log, "bob");
+    assertEquals(NONE, onRawWorker(StandaloneThreadPropagationWorkerHygieneTest::currentSubject));
+
+    assertInstanceOf(StandaloneLoginFlow.LoginResult.Success.class,
+        flow.login("bob-secret", "bob"));
+    try {
+      assertEquals("bob", onWrapped(wrapped, StandaloneThreadPropagationWorkerHygieneTest::currentSubject),
+          "a task submitted after a new login runs as the new user");
+    } finally {
+      flow.logout();
+    }
+  }
+
+  @Test
+  @DisplayName("RF10: a task deferred on the submitting thread across a logout runs anonymously")
+  void logoutBeforeADeferredRunOnTheSubmitter_taskRunsAnonymously() throws Exception {
+    install();
+    ThreadLocalTokenCredentialStore tokens = new ThreadLocalTokenCredentialStore();
+    JCustosServiceResolver.setTokenCredentialStore(tokens);
+    pool = Executors.newSingleThreadExecutor();
+    Executor wrapped = StandaloneThreadPropagationContext.wrap(pool);
+    CompletableFuture<String> seen = new CompletableFuture<>();
+    CompletableFuture<Optional<String>> seenToken = new CompletableFuture<>();
+    CompletableFuture<String> after = new CompletableFuture<>();
+    CompletableFuture<Optional<String>> afterToken = new CompletableFuture<>();
+
+    String log = stdErrWhile(() -> {
+      onRawWorker(() -> {
+        bindHere("bob");
+        // runs later on this very thread: the submitter path of the wrapper
+        wrapped.execute(() -> {
+          seen.complete(currentSubject());
+          seenToken.complete(tokens.current().map(TokenCredential::value));
+        });
+        pool.execute(() -> {
+          after.complete(currentSubject());
+          afterToken.complete(tokens.current().map(TokenCredential::value));
+        });
+        flow.logout();
+        bindHere("carol");
+        tokens.bind(new BearerToken("synthetic-carol-token"));
+        return null;
+      });
+      after.get(WAIT_SECONDS, TimeUnit.SECONDS);
+    });
+
+    assertEquals(NONE, seen.get(WAIT_SECONDS, TimeUnit.SECONDS),
+        "bob logged out before the deferred task ran");
+    assertEquals(Optional.empty(), seenToken.get(WAIT_SECONDS, TimeUnit.SECONDS),
+        "the anonymous task must not carry the token the thread holds since the logout");
+    assertEquals("carol", after.get(WAIT_SECONDS, TimeUnit.SECONDS),
+        "the thread's own later entry is restored after the task");
+    assertEquals(Optional.of("synthetic-carol-token"),
+        afterToken.get(WAIT_SECONDS, TimeUnit.SECONDS),
+        "the thread's own later token is restored after the task");
+    assertOneLoggedOutLine(log, "bob");
+    onRawWorker(() -> {
+      unbindHere();
+      tokens.clear();
+      return null;
+    });
+  }
+
+  @Test
+  @DisplayName("RF10: a logout inside a task run on the submitting thread is not undone afterwards")
+  void directExecutor_logoutInTheTask_isNotUndone() throws Exception {
+    install();
+    Executor wrapped = StandaloneThreadPropagationContext.wrap(Runnable::run);
+    assertInstanceOf(StandaloneLoginFlow.LoginResult.Success.class,
+        flow.login("alice-secret", "alice"));
+    try {
+      onWrapped(wrapped, () -> {
+        flow.logout();
+        return null;
+      });
+      assertEquals(NONE, currentSubject(),
+          "restoring the entry found before the task would sign alice in again");
+    } finally {
+      unbindHere();
+    }
   }
 
   @Test
