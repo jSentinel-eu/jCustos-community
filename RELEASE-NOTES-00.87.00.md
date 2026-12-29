@@ -2021,6 +2021,17 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | `JCustosEventReplayStore` (Javadoc), testkit package Javadoc | The contract checks both paths. |
 | Tests | `ReplayStoreContractCatchesScopedOverridesTest` (2, new): a store whose scoped `markSeen` is `containsKey`, pause, `put` on a `ConcurrentHashMap`, and one whose scoped marks lie in a field that `reopen` and a second node do not see, both with atomic and durable bare methods, pass every check of the bare path and the sequential scoped checks; the first fails the scoped single-node and two-node races, the second the scoped restart and second-node checks. With the scoped checks running over the bare methods, as before RF12, both tests fail. `ReplayStoreContractCatchesCheckThenActTest`: the check-then-act store also fails the scoped race, and the scoped hook checks are skipped without hooks. `InMemoryReplayStore` and, in enterprise, `EclipseStoreReplayStore` pass the new checks. |
 
+### An envelope id stored by two origins: `findByEnvelopeId` states what it answers, and a lookup by origin (RF13, follow-up to SL164)
+
+| Area | Change |
+|---|---|
+| Problem | Since SL164 replay protection holds per tenant and producer, so two origins may each store an envelope with the same id. `JCustosEventEnvelopeStore.findByEnvelopeId(EventEnvelopeId)` said only "the stored envelope, if present": which of the two it answers, and that it may be another tenant's, was not documented. Before SL164 one shared replay namespace kept duplicate ids out of the store. No shipped code path calls the method. |
+| `JCustosEventEnvelopeStore.findByEnvelopeId(EventEnvelopeId)` (Javadoc) | Answers the oldest envelope the store still holds with that id, whatever its tenant and producer; once the window or the retention dropped that one, the next one held. Not for a tenant-facing view. Behaviour of `InMemoryEnvelopeStore` unchanged. |
+| `JCustosEventEnvelopeStore.findByEnvelopeId(TenantId, EventProducerId, EventEnvelopeId)` (new default method, `@since 00.87.00`) | The oldest held envelope with this id from this origin. The default pages through `findAfter`; `InMemoryEnvelopeStore` and, in enterprise, the Eclipse-Store envelope store override it with a lookup by id. Existing implementations need no change. |
+| `TestkitEnvelopes.envelope(String, TenantId, EventProducerId)` (`jCustos-events-testkit`, new) | An envelope fixture of a given origin. |
+| `EnvelopeStoreContract` (`jCustos-events-testkit`) | Two new checks: `sameIdFromTwoOrigins` (the bare lookup answers the older envelope, the lookup by origin each origin's own, a foreign producer of the same tenant nothing) and `windowKeepsLaterEnvelopeOfSameId` (with a window: the id stays findable through the later envelope once the window dropped the earlier one, and the dropped origin answers empty). The second fails against the Eclipse-Store envelope store of 00.87.00 before RF13 (see the enterprise notes). |
+| Tests | `InMemoryEnvelopeStoreContractTest` runs both checks. |
+
 ### The Javadoc of `SessionRevokedEvent` no longer promises a consumer (SL166, decision SL166-D1)
 
 | Area | Change |
@@ -3864,6 +3875,12 @@ deploying, check:
   stored envelopes bound with such a digest no longer verify. Extend the list with the
   constructors ending in `Set<PayloadHashAlgorithm>` only knowingly, and on producer and consumer
   alike.
+- **`findByEnvelopeId` answers any origin (RF13), nothing to do.** With replay marks scoped per
+  tenant and producer, two origins may store envelopes with the same id;
+  `JCustosEventEnvelopeStore.findByEnvelopeId(EventEnvelopeId)` answers the oldest one held,
+  whatever its tenant. A view per tenant uses the new overload with `TenantId` and
+  `EventProducerId`. A custom envelope store inherits a default for it that pages through
+  `findAfter`; override it when the store has an index.
 - **Replay marks are scoped per tenant and producer (SL164), behaviour change.** The pipelines
   mark envelopes under a key derived from tenant, producer and envelope id. Marks a persistent
   store wrote under 00.86.00 or earlier keep working: the scoped `hasSeen` also reads the bare id,

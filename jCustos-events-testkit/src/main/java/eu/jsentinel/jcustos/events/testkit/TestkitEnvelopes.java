@@ -82,13 +82,36 @@ public final class TestkitEnvelopes {
    */
   public static SignedJCustosEventEnvelope envelope(String envelopeId,
       byte[] canonicalPayload) {
+    return envelope(envelopeId, TenantId.DEFAULT, EventProducerId.of("rest-service-primary"),
+        canonicalPayload);
+  }
+
+  /**
+   * Builds a valid signed envelope identified by {@code envelopeId} from the
+   * given origin — for the cases where two origins store the same envelope id
+   * (RF13).
+   *
+   * @param envelopeId the envelope id (and seed for derived ids)
+   * @param tenantId the tenant of the envelope
+   * @param producerId the producer of the envelope
+   * @return a fully-populated envelope
+   * @since 00.87.00
+   */
+  public static SignedJCustosEventEnvelope envelope(String envelopeId, TenantId tenantId,
+      EventProducerId producerId) {
+    return envelope(envelopeId, tenantId, producerId,
+        ("{\"id\":\"" + envelopeId + "\"}").getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static SignedJCustosEventEnvelope envelope(String envelopeId, TenantId tenantId,
+      EventProducerId producerId, byte[] canonicalPayload) {
     return SignedJCustosEventEnvelopeBuilder.create()
         .envelopeId(EventEnvelopeId.of(envelopeId))
         .eventId(EventId.of("evt-" + envelopeId))
         .eventType(EventType.of("LoginSucceeded"))
-        .tenantId(TenantId.DEFAULT)
+        .tenantId(tenantId)
         .subjectId(SubjectId.of("alice"))
-        .producerId(EventProducerId.of("rest-service-primary"))
+        .producerId(producerId)
         .occurredAt(AT)
         .issuedAt(AT)
         .expiresAt(AT.plusSeconds(300))

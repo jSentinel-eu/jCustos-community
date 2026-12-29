@@ -26,7 +26,9 @@ package eu.jsentinel.jcustos.events.store;
  */
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.events.api.EventEnvelopeId;
+import eu.jsentinel.jcustos.events.api.EventProducerId;
 import eu.jsentinel.jcustos.events.api.SignedJCustosEventEnvelope;
 
 import java.util.ArrayDeque;
@@ -121,12 +123,36 @@ public final class InMemoryEnvelopeStore implements JCustosEventEnvelopeStore {
     return page;
   }
 
+  /**
+   * The oldest envelope held with this id, whatever its origin (RF13).
+   */
   @Override
   public synchronized Optional<SignedJCustosEventEnvelope> findByEnvelopeId(
       EventEnvelopeId envelopeId) {
     Objects.requireNonNull(envelopeId, "envelopeId");
     for (SignedJCustosEventEnvelope envelope : envelopes) {
       if (envelope.envelopeId().equals(envelopeId)) {
+        return Optional.of(envelope);
+      }
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * RF13: the oldest envelope held with this id from this origin.
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public synchronized Optional<SignedJCustosEventEnvelope> findByEnvelopeId(TenantId tenantId,
+      EventProducerId producerId, EventEnvelopeId envelopeId) {
+    Objects.requireNonNull(tenantId, "tenantId");
+    Objects.requireNonNull(producerId, "producerId");
+    Objects.requireNonNull(envelopeId, "envelopeId");
+    for (SignedJCustosEventEnvelope envelope : envelopes) {
+      if (envelope.envelopeId().equals(envelopeId)
+          && envelope.tenantId().equals(tenantId)
+          && envelope.producerId().equals(producerId)) {
         return Optional.of(envelope);
       }
     }

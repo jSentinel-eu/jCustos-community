@@ -26,10 +26,13 @@ package eu.jsentinel.jcustos.events.store;
  */
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.events.api.EventEnvelopeId;
+import eu.jsentinel.jcustos.events.api.EventProducerId;
 import eu.jsentinel.jcustos.events.api.SignedJCustosEventEnvelope;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -100,10 +103,60 @@ public interface JCustosEventEnvelopeStore {
   List<StoredEnvelope> findAfter(JCustosEventCursor cursor, int limit);
 
   /**
+   * Looks an envelope up by its id alone.
+   *
+   * <p><strong>Any origin (RF13, since 00.87.00).</strong> Since SL164 the
+   * replay protection is scoped by (tenant, producer), so two origins may each
+   * store an envelope with the same id. This method answers the oldest envelope
+   * the store still holds with that id, <em>whatever its tenant and
+   * producer</em>; once the window or the retention has dropped that one, it
+   * answers the next one held. A tenant-facing view must not rely on it — it
+   * could hand out another tenant's envelope; use
+   * {@link #findByEnvelopeId(TenantId, EventProducerId, EventEnvelopeId)}
+   * there.
+   *
    * @param envelopeId the envelope identity
-   * @return the stored envelope, if present
+   * @return the oldest held envelope with this id, of any origin, if present
    */
   Optional<SignedJCustosEventEnvelope> findByEnvelopeId(EventEnvelopeId envelopeId);
+
+  /**
+   * Looks an envelope up by its id within one origin (RF13): the oldest envelope
+   * the store still holds with this id, this tenant and this producer.
+   *
+   * <p>The default pages through {@link #findAfter(JCustosEventCursor, int)}
+   * from the oldest envelope held, so it reads the whole store in the worst
+   * case; the shipped stores override it with a lookup by id.
+   *
+   * @param tenantId the tenant of the envelope
+   * @param producerId the producer of the envelope
+   * @param envelopeId the envelope identity
+   * @return the oldest held envelope with this id from this origin, if present
+   * @since 00.87.00
+   */
+  default Optional<SignedJCustosEventEnvelope> findByEnvelopeId(TenantId tenantId,
+      EventProducerId producerId, EventEnvelopeId envelopeId) {
+    Objects.requireNonNull(tenantId, "tenantId");
+    Objects.requireNonNull(producerId, "producerId");
+    Objects.requireNonNull(envelopeId, "envelopeId");
+    int pageSize = 256;
+    JCustosEventCursor cursor = JCustosEventCursor.start();
+    while (true) {
+      List<StoredEnvelope> page = findAfter(cursor, pageSize);
+      if (page.isEmpty()) {
+        return Optional.empty();
+      }
+      for (StoredEnvelope stored : page) {
+        SignedJCustosEventEnvelope envelope = stored.envelope();
+        if (envelope.envelopeId().equals(envelopeId)
+            && envelope.tenantId().equals(tenantId)
+            && envelope.producerId().equals(producerId)) {
+          return Optional.of(envelope);
+        }
+      }
+      cursor = page.getLast().cursor();
+    }
+  }
 
   /**
    * @return the number of envelopes the store holds; for a store with a window

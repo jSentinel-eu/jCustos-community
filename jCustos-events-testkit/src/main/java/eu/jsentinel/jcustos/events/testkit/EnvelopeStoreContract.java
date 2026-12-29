@@ -26,7 +26,10 @@ package eu.jsentinel.jcustos.events.testkit;
  */
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.events.api.EventEnvelopeId;
+import eu.jsentinel.jcustos.events.api.EventProducerId;
+import eu.jsentinel.jcustos.events.api.SignedJCustosEventEnvelope;
 import eu.jsentinel.jcustos.events.store.JCustosEventCursor;
 import eu.jsentinel.jcustos.events.store.JCustosEventEnvelopeStore;
 import eu.jsentinel.jcustos.events.store.StoredEnvelope;
@@ -58,6 +61,18 @@ public interface EnvelopeStoreContract {
 
   /** Window the window cases ask for (SC147). */
   int WINDOW_CASE_SIZE = 256;
+
+  /** Tenant of the first origin in the same-id cases (RF13). */
+  TenantId TENANT_ONE = TenantId.of("tenant-one");
+
+  /** Producer of the first origin in the same-id cases (RF13). */
+  EventProducerId PRODUCER_ONE = EventProducerId.of("producer-one");
+
+  /** Tenant of the second origin in the same-id cases (RF13). */
+  TenantId TENANT_TWO = TenantId.of("tenant-two");
+
+  /** Producer of the second origin in the same-id cases (RF13). */
+  EventProducerId PRODUCER_TWO = EventProducerId.of("producer-two");
 
   JCustosEventEnvelopeStore newEnvelopeStore();
 
@@ -107,6 +122,58 @@ public interface EnvelopeStoreContract {
     store.append(TestkitEnvelopes.envelope("x"));
     assertTrue(store.findByEnvelopeId(EventEnvelopeId.of("x")).isPresent());
     assertTrue(store.findByEnvelopeId(EventEnvelopeId.of("missing")).isEmpty());
+  }
+
+  @Test
+  @DisplayName("RF13: an id two origins stored resolves to the oldest one, and each origin to its own")
+  default void sameIdFromTwoOrigins() {
+    JCustosEventEnvelopeStore store = newEnvelopeStore();
+    SignedJCustosEventEnvelope first = TestkitEnvelopes.envelope("x", TENANT_ONE, PRODUCER_ONE);
+    SignedJCustosEventEnvelope second = TestkitEnvelopes.envelope("x", TENANT_TWO, PRODUCER_TWO);
+    store.append(first);
+    store.append(TestkitEnvelopes.envelope("y"));
+    store.append(second);
+    EventEnvelopeId id = EventEnvelopeId.of("x");
+
+    assertEquals(Optional.of(first), store.findByEnvelopeId(id));
+    assertEquals(Optional.of(first), store.findByEnvelopeId(TENANT_ONE, PRODUCER_ONE, id));
+    assertEquals(Optional.of(second), store.findByEnvelopeId(TENANT_TWO, PRODUCER_TWO, id));
+    assertTrue(store.findByEnvelopeId(TENANT_ONE, PRODUCER_TWO, id).isEmpty(),
+        "the origin is tenant and producer together");
+    assertTrue(store.findByEnvelopeId(TENANT_ONE, PRODUCER_ONE, EventEnvelopeId.of("missing"))
+        .isEmpty());
+  }
+
+  @Test
+  @DisplayName("RF13: dropping the oldest envelope of an id leaves the later one findable")
+  default void windowKeepsLaterEnvelopeOfSameId() {
+    Optional<JCustosEventEnvelopeStore> windowed = newWindowedEnvelopeStore(WINDOW_CASE_SIZE);
+    assumeTrue(windowed.isPresent(), "the implementation offers no window");
+    JCustosEventEnvelopeStore store = windowed.orElseThrow();
+    SignedJCustosEventEnvelope second = TestkitEnvelopes.envelope("x", TENANT_TWO, PRODUCER_TWO);
+    // The second envelope goes in while the first is still held — a store that drops whole
+    // chunks of up to WINDOW_CASE_SIZE envelopes drops the first one only with a later append —
+    // and the appends stop as soon as the window has dropped the first one.
+    int secondPosition = 2 * WINDOW_CASE_SIZE - 12;
+    store.append(TestkitEnvelopes.envelope("x", TENANT_ONE, PRODUCER_ONE));
+    for (int i = 2; i < secondPosition; i++) {
+      store.append(TestkitEnvelopes.envelope("f" + i));
+    }
+    assertEquals(secondPosition, store.append(second).position());
+    for (int i = secondPosition + 1;
+         store.retainedFrom().position() < 1 && i <= WINDOW_CASE_APPENDS; i++) {
+      store.append(TestkitEnvelopes.envelope("f" + i));
+    }
+    assertTrue(store.retainedFrom().position() >= 1, "the window dropped the first envelope");
+    assertTrue(store.retainedFrom().position() < secondPosition,
+        "the window holds the second envelope");
+    EventEnvelopeId id = EventEnvelopeId.of("x");
+
+    assertEquals(Optional.of(second), store.findByEnvelopeId(id),
+        "the id still resolves while one of its envelopes is held");
+    assertEquals(Optional.of(second), store.findByEnvelopeId(TENANT_TWO, PRODUCER_TWO, id));
+    assertTrue(store.findByEnvelopeId(TENANT_ONE, PRODUCER_ONE, id).isEmpty(),
+        "the dropped envelope is gone");
   }
 
   @Test

@@ -526,7 +526,10 @@ its mark expires with the acceptance window. That matters under
 a duplicate through and the replay store is the only defence. The fallback
 only reads: the pipelines write scoped marks only, so no producer can occupy a
 bare id. A store that overrides `hasSeen(tenant, producer, id)` keeps that
-fallback.
+fallback. Because of the scope, two origins may store envelopes with the same
+id in the envelope store: `findByEnvelopeId(id)` answers the oldest one held,
+whatever its tenant, so a view per tenant looks envelopes up with
+`findByEnvelopeId(tenant, producer, id)` (RF13).
 
 **`ACCEPT_WITH_WARNING` (since 00.87.00, SC104).** The strategy accepts gaps,
 repeats and roll-backs, each with a WARN line `events/sequence-anomaly-accepted`
