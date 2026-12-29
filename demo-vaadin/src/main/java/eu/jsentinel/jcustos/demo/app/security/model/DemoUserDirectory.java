@@ -101,12 +101,16 @@ public interface DemoUserDirectory {
    * The password has to pass {@link DemoPasswordPreflight} (SL064, CWE-521): the input policy,
    * the demo's block list of known-bad passwords and the minimum length - the same chain the
    * first-administrator setup applies. A refused password creates nothing.
+   * <p>
+   * The preflight and the derivation of the password hash run outside that lock (RF07,
+   * SC119): the name is checked before them and again when the account is stored, and the id
+   * is drawn only then. A login never waits for a running creation.
    *
    * @param actor the administrator who creates the account (SL063); never {@code null}
    * @return the created user; {@link UserDirectoryError#USERNAME_TAKEN} when the name is in
-   *     use - the existing account stays as it is; or
-   *     {@link UserDirectoryError#PASSWORD_REJECTED} when the password fails the preflight.
-   *     On a refusal nothing is hashed, written or audited
+   *     use, also when a parallel creation took it while the hash was derived - the existing
+   *     account stays as it is; or {@link UserDirectoryError#PASSWORD_REJECTED} when the
+   *     password fails the preflight. On a refusal nothing is written or audited
    * @throws NullPointerException when {@code actor} is {@code null}; nothing changes
    * @since 00.87.00
    */

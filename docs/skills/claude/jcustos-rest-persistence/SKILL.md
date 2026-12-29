@@ -120,7 +120,7 @@ changed.
 | `JCustosStorageProvider.java.tmpl` | `security/bootstrap/` | shared (resolves base via `AppStoragePaths.frameworkStorageDir()`) |
 | `AdministratorAccountStoreImpl.java.tmpl` | `security/bootstrap/` | shared (logs at INFO/ERROR via `HasLogger`; no swallowed exceptions) |
 | `BootstrapWiring.java.tmpl` | `security/bootstrap/` | shared (token file via `AppStoragePaths.bootstrapTokenFile()`) |
-| `StoredUser.java.tmpl` | `security/model/` | shared (top-level record, no Serializable) |
+| `StoredUser.java.tmpl` | `security/model/` | shared (top-level record, no Serializable) - keep the override of `toString()` that masks the password hash; log the user id, never the record or the hash (SC118, CWE-532) |
 | `UserDirectoryPersistence.java.tmpl` | `security/model/` | shared (pluggable persistence SPI) |
 | `EclipseStoreUserDirectoryPersistence.java.tmpl` | `security/model/` | shared (default impl; uses the `JCustosStoragePair`'s app-side `EmbeddedStorageManager`; lifecycle owned by the pair, V00.74.20+) |
 | `InMemoryUserDirectoryPersistence.java.tmpl` | `security/model/` | shared (test seam) |

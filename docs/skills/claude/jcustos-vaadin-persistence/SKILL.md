@@ -126,7 +126,7 @@ Add ONE dependency under `<dependencies>`:
 | `AdministratorAccountStoreImpl.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/AdministratorAccountStoreImpl.java` |
 | `BootstrapWiring.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/bootstrap/BootstrapWiring.java` |
 | `SetupView.java.tmpl` | `src/main/java/{{BASE_PATH}}/views/SetupView.java` |
-| `StoredUser.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/StoredUser.java` |
+| `StoredUser.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/StoredUser.java` - keep the override of `toString()` that masks the password hash; log the user id, never the record or the hash (SC118, CWE-532) |
 | `UserDirectoryPersistence.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/UserDirectoryPersistence.java` |
 | `EclipseStoreUserDirectoryPersistence.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/EclipseStoreUserDirectoryPersistence.java` |
 | `InMemoryUserDirectoryPersistence.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/InMemoryUserDirectoryPersistence.java` |
@@ -325,6 +325,16 @@ and reads it again in `navigateToApp`, as the layer-1 view does.
 Projects generated from an earlier version: take
 `PersistentUserDirectory.java.tmpl` and `MyLoginView.java.tmpl` again,
 together with `AuthenticationService.java.tmpl` of `jcustos-vaadin`.
+
+`createUser` and `addUser` derive the password hash outside the lock
+(SC119, since 00.87.00, as RF07 for the REST skills): they check the
+name and the id under the lock, hash outside it, and check again before
+they save; `createUser` draws the id only then. The save itself stays
+under the lock, and a save that fails installs and audits nothing
+(SB77). Until 00.86.00 both hashed under the lock, so every login waited
+in `confirmVerified` for a creation in `/admin/roles`. Projects
+generated from an earlier version: take `PersistentUserDirectory.java.tmpl`
+again.
 
 ### User ids survive a restart (RF10)
 

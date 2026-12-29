@@ -3046,6 +3046,30 @@ The five log lines of `MyLoginView` in `demo-vaadin` and `demo-vaadin-rest-clien
 | `scripts/gate.sh` | Stage `preflight` fails when a skill text or template that recommends `trustedProxies(...)` does not state the append-or-replace precondition for `X-Forwarded-For` or does not point to the reverse-proxy guide. |
 | Tests | `SkillTrustedProxyPreconditionTest` (1) in `demo-jcustos-rest` walks all skills; it fails against the skill texts before this change, and so does the new gate check. |
 
+### `DemoUser` of `demo-rest` masks its password hash; demo guard and template parity close the gap (SC118, CWE-532, completes SL070, SL071 and SL072)
+
+| Area | Change |
+|---|---|
+| Already fixed | The `Credentials` records of the three base skill templates and of all thirteen demo copies, `LoginResult.Authenticated` and `BootstrapAdminRequest` (`demo-vaadin-rest-client`), every `StoredUser` (templates and demos) and `UserDirectory.Stored` (`demo-standalone`) mask their secret in `toString()` since SL070, SL071 and SL072 (commits `656a2598`, `cb432c98`, `8e8cabc1`); thirteen demo modules carry a copy of `SecretBearingRecordToStringGuardTest` that also knows `passwordHash`. |
+| `DemoUser` (`demo-rest`), CWE-532, CWE-312 | `toString()` prints `passwordHash=***`; user name, display name and role stay. Until 00.86.00 the generated record `toString()` wrote the password hash into any log line or exception message that formatted the record, also through records that embed the user (`DemoUserStore.RoleChange`, `DemoTokenStore.Metadata`). |
+| Guard in `demo-rest` | `SecretBearingRecordToStringGuardTest` (new, the copy of `demo-standalone` with the same naming rule, `passwordhash` included, anchored at `DemoUser`): no record of the module with a secret-bearing component keeps the generated `toString()`, and none prints a synthetic secret; `DemoUser` and `DemoAuthenticationService.Credentials` must be recognised. Non-secret `String` components are filled in, because a compact constructor may refuse `null`. |
+| Template parity | The secret-bearing record templates are now compared byte for byte with the demo sources the guards check: `Credentials.java.tmpl` in `demo-jcustos-vaadin`, `Credentials.java.tmpl` and `StoredUser.java.tmpl` in `demo-jcustos-vaadin-persistence` and `-vaadin-hardening` (`SkillTemplateParityTest`), `StoredUser.java.tmpl` in `demo-jcustos-rest-persistence` (`PersistenceSkillTemplateParityTest`), `Credentials.java.tmpl` and `InMemoryUserDirectory.java.tmpl` in `demo-jcustos-standalone`, `Credentials.java.tmpl` and `StoredUser.java.tmpl` in `demo-jcustos-standalone-persistence` (`SecretRecordTemplateParityTest`, new). The REST base templates were compared already. |
+| Skills | The `StoredUser.java.tmpl` rows of `jcustos-vaadin-persistence`, `jcustos-rest-persistence` and `jcustos-standalone-persistence` tell the reader to keep the masking override and to log the user id, never the record or the hash. Installed skill copies receive the change through the update path of SB35 (`scripts/install-skills.sh`). |
+| Tests | `DemoUserToStringTest` (2, new): the hash `$pbkdf2$synthetic-hash-SC118` appears neither in `DemoUser` nor in `RoleChange`. Against `DemoUser` before this change four of the five new cases fail (the detector self-check passes). |
+| Not changed | The naming rule of the library guards stays as it is (open decision T4-D2, `3fabb3ce`); the demo copies add `passwordhash`. `DemoSubjectResolver.RemovedKey(keyHash, subjectId)` holds the lookup hash of an API key, which the naming rule does not count as a secret; it is never formatted. |
+
+### The Vaadin skill directories derive the password hash outside their lock (SC119, CWE-400, follow-up to RF07)
+
+| Area | Change |
+|---|---|
+| Problem | Since SB40 every successful login re-reads the account under the directory's lock (`confirmVerified`). `createUser` and `addUser` of the Vaadin directories still ran the whole key derivation - in the persistence variant also the save - while holding that lock, so every correct-password login waited for an account creation in `/admin/roles`; in `demo-vaadin` the login view already waited in `hasAnyAdministrator()`. RF07 (00.85.00) had moved the derivation out of the lock in the REST directories only. |
+| `InMemoryUserDirectory` (`demo-jcustos-vaadin`, `InMemoryUserDirectory.java.tmpl`) | `createUser` checks the name under the lock, derives the hash outside it (`hashOf`), and under the lock checks the name again, draws the id (`highestIssuedId + 1`, RF10) and stores (`store`); a name taken meanwhile answers `USERNAME_TAKEN`, and two parallel creations never get the same id. `addUser` keeps its seeding contract (`void`, `IllegalStateException` for a taken name or id, also one taken during the derivation). `UserCreated` is audited after the lock is released. |
+| `PersistentUserDirectory` (`demo-jcustos-vaadin-persistence`, `-vaadin-hardening`, `PersistentUserDirectory.java.tmpl`) | The same steps; the last step calls `commit(...)`, so the save stays under the lock and a failed save installs and audits nothing (SB77). |
+| `InMemoryDemoUserDirectory` (`demo-vaadin`) | The same steps for `createUser` and `addUser`; the password preflight (SL064) runs outside the lock as well. `hasAnyAdministrator()` is no longer `synchronized`: it reads the concurrent map, as in the skill directories. |
+| Javadoc and skills | `UserDirectory` (demos and `UserDirectory.java.tmpl`) and `DemoUserDirectory` state that the hash is derived outside the lock and that a name taken during the derivation is refused as `USERNAME_TAKEN`; `jcustos-vaadin` and `jcustos-vaadin-persistence` describe the rule. Applications generated from the templates before 00.87.00 keep the old shape: take `InMemoryUserDirectory.java.tmpl` or `PersistentUserDirectory.java.tmpl` again, or move the derivation out of the lock of their own directory in the same way. No API changes. |
+| Tests | `InMemoryUserDirectoryLockTest` (4, `demo-jcustos-vaadin`), `PersistentUserDirectoryLockTest` (9 each, `demo-jcustos-vaadin-persistence` and `-vaadin-hardening`, over the in-memory persistence and Eclipse Store in a temporary directory), `InMemoryDemoUserDirectoryLockTest` (5, `demo-vaadin`): the real `PasswordHashingServices.defaults()` behind a JDK dynamic proxy whose `hash(...)` is held at a latch. A correct-password login and `hasAnyAdministrator()` answer while a creation is held; two creations derive at the same time and get two ids; two creations of one name give one account and one `USERNAME_TAKEN`, and only the winner's password signs in; `addUser` refuses a name taken during its derivation; a creation whose save fails leaves nothing in memory, nothing after a restart and no `UserCreated` (SB77). Against the directories before this change every case fails except the SB77 case. All waits are bounded. |
+| Not changed | The standalone skill directories (`demo-jcustos-standalone`, `-standalone-persistence`, `-standalone-hardening`) still hash in a `synchronized addUser`, and `-standalone-persistence` in `synchronized rehash`; they create accounts on the command line only and take no lock on the regular login path. |
+
 ### The envelope store SPI names its window and its head; the in-memory store takes a window (SC147, SC148, decision SC147-D1, CWE-770, CWE-400)
 
 | Area | Change |
@@ -5647,3 +5671,13 @@ deploying, check:
   `-Djcustos.demo.rest.trusted-proxies`, check that it appends the address it saw to
   `X-Forwarded-For` or replaces the header (nginx: `proxy_set_header X-Forwarded-For
   $remote_addr;`), see `docs/security/deployment/reverse-proxy.md`.
+- **Account creation outside the directory lock in the Vaadin skills (SC119).** Projects rendered
+  from `jcustos-vaadin` or `jcustos-vaadin-persistence` take `InMemoryUserDirectory.java.tmpl`
+  or `PersistentUserDirectory.java.tmpl` (and `UserDirectory.java.tmpl` for the Javadoc) again,
+  or move the key derivation of `createUser` and `addUser` out of the lock of their own
+  directory: check the name, hash, then check the name again and draw the id under the lock. A
+  `createUser` that loses a race for a name now answers `USERNAME_TAKEN` after it derived a
+  hash. No signature changes.
+- **`DemoUser.toString()` in `demo-rest` (SC118), behaviour change.** It prints
+  `passwordHash=***`. Code that parsed the generated form for the hash has to read
+  `passwordHash()` instead.

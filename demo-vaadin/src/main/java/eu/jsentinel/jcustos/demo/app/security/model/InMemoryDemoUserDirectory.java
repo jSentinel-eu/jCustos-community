@@ -84,6 +84,14 @@ import java.util.stream.Stream;
  * id the directory has ever issued or registered. All of this runs under the directory's lock,
  * so two administrators acting at the same moment cannot get the same id or remove each other.
  * <p>
+ * No key derivation runs under that lock (RF07, SC119, CWE-400): every successful login takes it
+ * briefly to confirm the account (SB40), so a creation that hashed a password while holding it
+ * would stall the logins of everyone else for a whole derivation. {@link #createUser} and
+ * {@link #addUser} check the name, derive the hash without the lock, and check the name and the
+ * id again when they store the account; the id is drawn only then. {@link #hasAnyAdministrator}
+ * takes no lock at all. Until 00.86.00 the creation derived the hash under the lock, and the
+ * login view waited for it.
+ * <p>
  * Every audit event of a change names its actor (SL063, CWE-778): {@code UserCreated.createdBy},
  * {@code UserDeleted.deletedBy}, {@code RoleAssigned.assignedBy} and {@code RoleRevoked.revokedBy}
  * carry the {@link SubjectId} the caller passes, {@link DemoUserDirectory#SYSTEM_DEMO_SEED} for
@@ -177,25 +185,40 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     return byUsername.values().stream().map(stored -> stored.user);
   }
 
+  /**
+   * Reads the concurrent map without the directory's lock (SC119): the login view asks on every
+   * visit while the bootstrap mode is on, and must not wait for a running account creation.
+   */
   @Override
-  public synchronized boolean hasAnyAdministrator() {
+  public boolean hasAnyAdministrator() {
     return byUsername.values().stream()
         .anyMatch(stored -> stored.user.roles().contains(AuthorizationRole.ADMIN));
   }
 
+  /**
+   * {@inheritDoc}
+   * <p>
+   * RF07, SC119 (CWE-400): neither the preflight nor the key derivation runs under the
+   * directory's lock. The name is checked under the lock before them and again when the
+   * account is stored; the id is drawn only in that last step, so two parallel creations never
+   * get the same id, and a login waits for no creation. {@code UserCreated} is audited once the
+   * lock is released.
+   */
   @Override
-  public synchronized Result<MyUser, UserDirectoryError> createUser(String username,
-                                                                   String plaintextPassword,
-                                                                   String name,
-                                                                   Set<AuthorizationRole> roles,
-                                                                   SubjectId actor) {
+  public Result<MyUser, UserDirectoryError> createUser(String username,
+                                                       String plaintextPassword,
+                                                       String name,
+                                                       Set<AuthorizationRole> roles,
+                                                       SubjectId actor) {
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(plaintextPassword, "plaintextPassword");
     Objects.requireNonNull(name, "name");
     Objects.requireNonNull(roles, "roles");
     Objects.requireNonNull(actor, "actor");
-    if (byUsername.containsKey(key(username))) {
-      return Result.failure(UserDirectoryError.USERNAME_TAKEN);
+    synchronized (this) {
+      if (byUsername.containsKey(key(username))) {
+        return Result.failure(UserDirectoryError.USERNAME_TAKEN);
+      }
     }
     // SL064 (CWE-521): the same password chain as the first administrator
     if (DemoPasswordPreflight.check(username, null, name, plaintextPassword).isFailure()) {
@@ -203,29 +226,71 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     }
     EnumSet<AuthorizationRole> roleSet = EnumSet.noneOf(AuthorizationRole.class);
     roleSet.addAll(roles);
-    MyUser created = new MyUser(highestIssuedId + 1, name, roleSet);
-    addUser(username, plaintextPassword, created, actor);
+    String hash = hashOf(plaintextPassword);
+    MyUser created;
+    Instant at;
+    synchronized (this) {
+      // the name may have been taken while the hash was derived (RF07, SC119)
+      if (byUsername.containsKey(key(username))) {
+        return Result.failure(UserDirectoryError.USERNAME_TAKEN);
+      }
+      // the id is drawn here, under the lock that stores the account
+      created = new MyUser(highestIssuedId + 1, name, roleSet);
+      store(username, hash, created);
+      at = Instant.now(Clock.systemUTC());
+    }
+    audit(new UserCreated(at, username, firstRoleOf(created), actor.value()));
     return Result.success(created);
   }
 
+  /**
+   * {@inheritDoc}
+   * <p>
+   * RF07, SC119 (CWE-400): the key derivation runs outside the directory's lock. The name and
+   * the id are checked before the hash is derived and again when the account is stored; a name
+   * or id taken meanwhile is refused with {@link IllegalStateException}, and nothing is stored.
+   * {@code UserCreated} is audited once the lock is released.
+   */
   @Override
-  public synchronized void addUser(String username, String plaintextPassword, MyUser user,
-                                   SubjectId actor) {
+  public void addUser(String username, String plaintextPassword, MyUser user,
+                      SubjectId actor) {
     Objects.requireNonNull(username);
     Objects.requireNonNull(plaintextPassword);
     Objects.requireNonNull(user);
     Objects.requireNonNull(actor, "actor");
-    requireNewIdentity(username, user);
+    synchronized (this) {
+      requireNewIdentity(username, user);
+    }
+    String hash = hashOf(plaintextPassword);
+    Instant at;
+    synchronized (this) {
+      store(username, hash, user);
+      at = Instant.now(Clock.systemUTC());
+    }
+    audit(new UserCreated(at, username, firstRoleOf(user), actor.value()));
+  }
+
+  /**
+   * Derives the hash of {@code plaintextPassword} - the key derivation the callers run outside
+   * the lock (RF07, SC119) - and clears the copy of the password.
+   */
+  private String hashOf(String plaintextPassword) {
     char[] raw = plaintextPassword.toCharArray();
-    String hash;
     try {
-      hash = hashing.hash(raw).encodedHash();
+      return hashing.hash(raw).encodedHash();
     } finally {
       Arrays.fill(raw, '\0');
     }
+  }
+
+  /**
+   * Stores an account whose hash was derived outside the lock, after the name and the id were
+   * checked again (RF07, SB38-B): an existing account is never replaced. The caller holds the
+   * lock and audits the creation once it is released.
+   */
+  private void store(String username, String hash, MyUser user) {
+    requireNewIdentity(username, user);
     put(username, new StoredUser(username, user, hash));
-    audit(new UserCreated(
-        Instant.now(Clock.systemUTC()), username, firstRoleOf(user), actor.value()));
   }
 
   @Override

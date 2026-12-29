@@ -46,7 +46,7 @@ Do this before anything else, and stop when it fails:
 | `JCustosStorageProvider.java.tmpl` | shared |
 | `AdministratorAccountStoreImpl.java.tmpl` | shared (logs at INFO/ERROR via `HasLogger`; no swallowed exceptions) |
 | `BootstrapWiring.java.tmpl` | shared (from rest-persistence) |
-| `StoredUser.java.tmpl` | shared (top-level record, no Serializable) |
+| `StoredUser.java.tmpl` | shared (top-level record, no Serializable) - keep the override of `toString()` that masks the password hash; log the user id, never the record or the hash (SC118, CWE-532) |
 | `UserDirectoryPersistence.java.tmpl` | shared (pluggable persistence SPI) |
 | `EclipseStoreUserDirectoryPersistence.java.tmpl` | shared (default impl; uses the `JCustosStoragePair`'s app-side `EmbeddedStorageManager`; lifecycle owned by the pair, V00.74.20+) |
 | `InMemoryUserDirectoryPersistence.java.tmpl` | shared (test seam) |

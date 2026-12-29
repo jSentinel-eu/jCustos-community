@@ -36,6 +36,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * before it reads the role list. SL107 adds the swept session store, the session inventory and the
  * layout's sign-out; SL114 the audit view, which shows the actor of a change.
  * SL104 adds the restriction annotation, whose Javadoc states the meaning of an empty role list.
+ * SC118 adds the credentials record and the stored account, whose {@code toString()} masks the
+ * password or the password hash (CWE-532): a template without the override would teach the leak
+ * to every rendered application.
  */
 @DisplayName("SB31 — skill templates render to the demo source")
 class SkillTemplateParityTest {
@@ -45,6 +48,8 @@ class SkillTemplateParityTest {
 
   @ParameterizedTest(name = "{0} = {1}")
   @CsvSource({
+      "jcustos-vaadin/references/Credentials.java.tmpl, security/model/Credentials.java",
+      "jcustos-vaadin-persistence/references/StoredUser.java.tmpl, security/model/StoredUser.java",
       "jcustos-vaadin/references/AuthorizationService.java.tmpl, security/services/MyAuthorizationService.java",
       "jcustos-vaadin/references/RoleAccessEvaluator.java.tmpl, security/roles/RoleAccessEvaluator.java",
       "jcustos-vaadin/references/VisibleFor.java.tmpl, security/roles/VisibleFor.java",

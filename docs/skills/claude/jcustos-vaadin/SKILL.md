@@ -958,6 +958,20 @@ same moment cannot be told apart from a password change; the one that
 finishes second fails and the user signs in again. Projects generated
 from an earlier version: take `InMemoryUserDirectory.java.tmpl`,
 `AuthenticationService.java.tmpl` and `MyLoginView.java.tmpl` again.
+
+Because every successful login takes the directory's lock in
+`confirmVerified`, no key derivation may run under it (SC119, as RF07
+for the REST skills): `createUser` and `addUser` check the name (and,
+for `addUser`, the id) under the lock, derive the hash outside it, and
+check again before they store. `createUser` draws the id only in that
+last step, so two parallel creations never get the same id; a name taken
+meanwhile answers `USERNAME_TAKEN`, and `addUser` keeps its
+`IllegalStateException`. `UserCreated` is audited after the lock is
+released. Until 00.86.00 both hashed under the lock, and every login
+waited for an account creation in `/admin/roles`. Projects generated
+from an earlier version: take `InMemoryUserDirectory.java.tmpl` and
+`UserDirectory.java.tmpl` again, or move the derivation out of the
+lock of your own directory in the same way.
 Stored data is unchanged.
 
 ### Second factors are opt-in (00.86.00)

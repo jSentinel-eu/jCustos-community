@@ -97,6 +97,13 @@ import java.util.stream.Stream;
  * session that a deletion missed therefore never resolves to the roles of an account created
  * later.
  *
+ * <p>No key derivation runs under the directory's lock (RF07, SC119, CWE-400): every successful
+ * login takes that lock briefly to confirm the account (SB40), so a creation that hashed a
+ * password while holding it would stall the logins of everyone else for a whole derivation.
+ * {@link #createUser} and {@link #addUser} check the name, derive the hash without the lock, and
+ * check the name and the id again when they save the account. Until 00.86.00 both derived the
+ * hash under the lock. The save itself stays under the lock (SB77).
+ *
  * <p>An account is never replaced, and the last administrator stays (SB38-B, CWE-694,
  * CWE-754): a taken user name is refused, and the last account with the {@code ADMIN} role can
  * neither be deleted nor lose that role. Without that refusal a directory without an
@@ -319,6 +326,15 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
         .anyMatch(stored -> stored.user().roles().contains(AuthorizationRole.ADMIN));
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>RF07, SC119 (CWE-400): the key derivation runs outside the directory's lock. The name is
+   * checked under the lock before the hash is derived and again when the account is stored; the
+   * id is drawn only in that last step, so two parallel creations never get the same id, and a
+   * login waits for no creation. The save stays under the lock (SB77): a save that fails installs
+   * nothing and audits nothing. {@code UserCreated} is audited once the lock is released.
+   */
   @Override
   public Result<User, UserDirectoryError> createUser(String username, String plaintextPassword,
                                                      String name, Set<AuthorizationRole> roles,
@@ -331,49 +347,80 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     if (!passesPasswordPolicy(plaintextPassword)) {
       return Result.failure(UserDirectoryError.PASSWORD_POLICY_VIOLATION);
     }
-    return createAccount(username, plaintextPassword, name, roles, actorId);
-  }
-
-  /** Issues the id and stores the account under the lock (RF10, SB38-B). */
-  private synchronized Result<User, UserDirectoryError> createAccount(String username,
-                                                                      String plaintextPassword,
-                                                                      String name,
-                                                                      Set<AuthorizationRole> roles,
-                                                                      String actorId) {
-    if (nameTaken(username)) {
-      return Result.failure(UserDirectoryError.USERNAME_TAKEN);
-    }
     EnumSet<AuthorizationRole> roleSet = EnumSet.noneOf(AuthorizationRole.class);
     roleSet.addAll(roles);
-    User created = new User(highestIssuedId + 1, name, roleSet);
-    storeAccount(username, plaintextPassword, created, actorId);
+    synchronized (this) {
+      if (nameTaken(username)) {
+        return Result.failure(UserDirectoryError.USERNAME_TAKEN);
+      }
+    }
+    String hash = hashOf(plaintextPassword);
+    User created;
+    Instant at;
+    synchronized (this) {
+      // the name may have been taken while the hash was derived (RF07, SC119)
+      if (nameTaken(username)) {
+        return Result.failure(UserDirectoryError.USERNAME_TAKEN);
+      }
+      // RF10: the id is drawn here, under the lock that stores the account
+      created = new User(highestIssuedId + 1, name, roleSet);
+      store(username, hash, created);
+      at = Instant.now(Clock.systemUTC());
+    }
+    audit(new UserCreated(at, username, firstRoleOf(created), actorId));
     return Result.success(created);
   }
 
-  @Override
-  public synchronized void addUser(String username, String plaintextPassword, User user) {
-    // SL114: the start accounts are the system's - the only accounts audited without an actor
-    storeAccount(username, plaintextPassword, user, null);
-  }
-
   /**
-   * Hashes the password and stores the account; audits {@code UserCreated} with
-   * {@code actorId} as {@code createdBy} (SL114). The caller holds the lock.
+   * {@inheritDoc}
+   *
+   * <p>RF07, SC119 (CWE-400): the key derivation runs outside the directory's lock. The name and
+   * the id are checked before the hash is derived and again when the account is stored; a name
+   * or id taken meanwhile is refused with {@link IllegalStateException}, and nothing is stored.
+   * {@code UserCreated} is audited once the lock is released, and only after a save that
+   * returned (SB77).
    */
-  private void storeAccount(String username, String plaintextPassword, User user, String actorId) {
+  @Override
+  public void addUser(String username, String plaintextPassword, User user) {
     Objects.requireNonNull(username);
     Objects.requireNonNull(plaintextPassword);
     Objects.requireNonNull(user);
-    requireNewIdentity(username, user);
+    synchronized (this) {
+      requireNewIdentity(username, user);
+    }
+    String hash = hashOf(plaintextPassword);
+    Instant at;
+    synchronized (this) {
+      store(username, hash, user);
+      at = Instant.now(Clock.systemUTC());
+    }
+    // SL114: the start accounts are the system's - the only accounts audited without an actor
+    audit(new UserCreated(at, username, firstRoleOf(user), null));
+  }
+
+  /**
+   * Derives the hash of {@code plaintextPassword} - the key derivation the callers run outside
+   * the lock (RF07, SC119) - and clears the copy of the password.
+   */
+  private String hashOf(String plaintextPassword) {
     char[] raw = plaintextPassword.toCharArray();
-    String hash;
     try {
-      hash = hashing.hash(raw).encodedHash();
+      return hashing.hash(raw).encodedHash();
     } finally {
       Arrays.fill(raw, '\0');
     }
+  }
+
+  /**
+   * Stores an account whose hash was derived outside the lock, after the name and the id were
+   * checked again (RF07, RF10, SB38-B): an account is never replaced, and an id is never issued
+   * twice. The change is saved all or nothing ({@link #commit}, SB77); a save that fails
+   * propagates and installs nothing. The caller holds the lock and audits the creation once it
+   * is released.
+   */
+  private void store(String username, String hash, User user) {
+    requireNewIdentity(username, user);
     commit(next -> next.put(username, new StoredUser(user, hash)), user.id());
-    audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), actorId));
   }
 
   @Override

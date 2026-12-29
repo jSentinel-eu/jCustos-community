@@ -76,11 +76,17 @@ public interface UserDirectory {
    *
    * <p>The password has to pass {@link #passwordPolicy()} first (SL066).
    *
+   * <p>The password hash is derived outside that lock (RF07, SC119): the
+   * name is checked before the derivation and again when the account is
+   * stored, and the id is drawn only then. A login never waits for a
+   * running creation.
+   *
    * @return the created user; {@link UserDirectoryError#PASSWORD_POLICY_VIOLATION}
    *     when the password does not pass the policy, or
-   *     {@link UserDirectoryError#USERNAME_TAKEN} when the name is in use -
-   *     in both cases nothing is hashed, written or audited, and an existing
-   *     account stays as it is
+   *     {@link UserDirectoryError#USERNAME_TAKEN} when the name is in use,
+   *     also when a parallel creation took it while the hash was derived -
+   *     in each case nothing is written or audited, and an existing account
+   *     stays as it is
    * @param actorId the subject id of the administrator who creates the
    *     account, audited as {@code UserCreated.createdBy} (SL114); {@code null}
    *     only for the system

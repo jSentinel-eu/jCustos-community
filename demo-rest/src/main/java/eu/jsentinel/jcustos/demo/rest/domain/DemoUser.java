@@ -20,6 +20,11 @@ package eu.jsentinel.jcustos.demo.rest.domain;
  * Demo-only user record. Stores a hashed password — never plaintext.
  * <p>
  * Production systems must replace this with a real authentication store.
+ * <p>
+ * {@link #toString()} masks the password hash on purpose (SC118, CWE-532): the generated form
+ * would print it - salt and derived bytes included - into every log line, exception message or
+ * string concatenation that formats the record, and a logged hash can be attacked offline.
+ * Until 00.86.00 it did. Keep the override.
  */
 public record DemoUser(
     String username,
@@ -27,4 +32,15 @@ public record DemoUser(
     String passwordHash,
     DemoRole role
 ) {
+
+  /**
+   * The user name, the display name and the role; a fixed mask instead of the password hash.
+   *
+   * @return a description without the password hash
+   */
+  @Override
+  public String toString() {
+    return "DemoUser[username=" + username + ", displayName=" + displayName
+        + ", passwordHash=***, role=" + role + "]";
+  }
 }

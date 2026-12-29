@@ -21,8 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  *
  * <p>RF07: likewise {@code KeyDerivationOutsideTheLockTest} speaks for the rendered
  * {@code PersistentUserDirectory.java.tmpl} only if it equals the demo's directory.
+ *
+ * <p>SC118: likewise the toString guard of this module speaks for {@code StoredUser.java.tmpl}.
  */
-@DisplayName("SB37, RF07 — the jcustos-rest-persistence templates render to the tested demo sources")
+@DisplayName("SB37, RF07, SC118 — the jcustos-rest-persistence templates render to the tested demo sources")
 class PersistenceSkillTemplateParityTest {
 
   private static final Path SOURCE = Path.of("src", "main", "java", "eu", "jsentinel", "jcustos",
@@ -50,6 +52,21 @@ class PersistenceSkillTemplateParityTest {
         .replace("{{SUBJECT_TYPE}}", "User");
     assertEquals(rendered, Files.readString(DIRECTORY_SOURCE),
         "PersistentUserDirectory.java.tmpl and the demo's PersistentUserDirectory.java differ"
+            + " - regenerate the template from the demo");
+  }
+
+  /**
+   * SC118 (CWE-532): the stored account of the template masks its password hash in
+   * {@code toString()}, as the demo's does; the guard of this module checks the demo's record.
+   */
+  @Test
+  void storedUserTemplateRendersToTheDemoSource() throws IOException {
+    String rendered = Files.readString(skillsDirectory().resolve("jcustos-rest-persistence")
+            .resolve("references").resolve("StoredUser.java.tmpl"))
+        .replace("{{BASE_PACKAGE}}", "eu.jsentinel.jcustos.demo.skill.rest")
+        .replace("{{SUBJECT_TYPE}}", "User");
+    assertEquals(rendered, Files.readString(DIRECTORY_SOURCE.resolveSibling("StoredUser.java")),
+        "StoredUser.java.tmpl and the demo's StoredUser.java differ"
             + " - regenerate the template from the demo");
   }
 
