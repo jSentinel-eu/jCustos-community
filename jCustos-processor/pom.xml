@@ -44,7 +44,10 @@
          exists on Maven Central; proxybuilder-annotations 00.11.00 was never
          published, so the 00.11.00 pin only resolved from a local repository. -->
     <proxybuilder.version>00.11.01</proxybuilder.version>
-    <compile-testing.version>0.21.0</compile-testing.version>
+    <!-- 00.87.00 (SC166): 0.21.0 asked for Guava 31.1-jre (GHSA-xxph-c9ww-hj94,
+         GHSA-5mg8-w23w-74h3, GHSA-7g45-4rm6-3mm3); 0.24.0 asks for 33.7.2-jre,
+         and guava.version of the parent pins the fixed line in any case. -->
+    <compile-testing.version>0.24.0</compile-testing.version>
     <!-- SC021: the late-member tests run the real Lombok processor before and after
          jCustos-processor. Test scope only. -->
     <lombok.version>1.18.42</lombok.version>

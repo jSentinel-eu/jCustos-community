@@ -53,11 +53,19 @@
 #     attributes from core.attributesFile or the system-wide gitattributes
 #     file; a non-empty .git/info/attributes refuses the release.
 #   * After the upload the log is checked: every uploaded file needs an
-#     uploaded .asc, and no test jar may have left the machine. Then POM, jar
-#     and SBOM of every module are fetched back from the registry and their
-#     signatures verified against the pinned key. The script fails otherwise;
-#     the version is then on the registry and has to be removed there by hand,
-#     because releases are not overwritten.
+#     uploaded .asc, and no test jar may have left the machine. Then every
+#     published file of every module - POM, jar, sources, Javadoc, both SBOM
+#     formats - is fetched back from the registry with its .asc, the signature
+#     verified against the pinned key, the coordinates the file declares
+#     compared with its path (pom.properties, POM, SBOM component, Javadoc
+#     title), and its SHA-256 compared with the build output of this run
+#     (SC168); a signature binds bytes to a key, not to a path, so a signed file
+#     of an older release under the new version would pass the signature check
+#     alone. The script fails otherwise; the version is then on the registry
+#     and has to be removed there by hand, because releases are not
+#     overwritten. A passing run writes the SHA-256 of every file and .asc to
+#     target/registry-release-<version>/jsentinel-release.manifest.txt, for a
+#     later --verify-published --manifest.
 #   * A release also requires that every Claude Code skill names the version
 #     and that the jcustos-* skills installed on this workstation match the
 #     tag (scripts/install-skills.sh, security analysis 2026-12-02, SB35).
@@ -82,23 +90,31 @@
 #
 # Usage:
 #   scripts/deploy-jsentinel.sh [--dry-run] [-- <maven arguments, snapshots only>]
-#   scripts/deploy-jsentinel.sh --verify-published [<version>] [--compare <base URL>]
+#   scripts/deploy-jsentinel.sh --verify-published [<version>] [--manifest <file>] [--compare <base URL>]
 #   scripts/deploy-jsentinel.sh --check-log <maven log>
 #
 #   --dry-run           Performs every check and the complete build with
 #                       "verify", but neither signs nor uploads. Lists per
 #                       module what would be signed and uploaded, and where to.
 #                       Failed checks are reported and the run goes on.
-#   --verify-published  Uploads nothing. Fetches POM, jar and SBOM of every
-#                       module of <version> (default: the version in pom.xml)
-#                       together with their .asc from the registry and verifies
-#                       the signatures against the pinned release key.
+#   --verify-published  Uploads nothing. Fetches POM, jar, sources, Javadoc
+#                       and both SBOM formats of every module of <version>
+#                       (default: the version in pom.xml) together with their
+#                       .asc from the registry, verifies the signatures against
+#                       the pinned release key and compares the coordinates
+#                       each file declares with its path. Without --manifest
+#                       nothing binds the files to the bytes of the release
+#                       build; the output says so.
 #                       JCUSTOS_VERIFY_BASE_URL selects another repository,
 #                       for example https://repo.maven.apache.org/maven2
 #                       (https:// only; http:// on the loopback interface).
 #                       JCUSTOS_RELEASE_KEY_FINGERPRINT checks against another
 #                       key instead of the pinned one, with a warning; only
 #                       this mode accepts it.
+#   --manifest <file>   With --verify-published only: the release manifest a
+#                       release run wrote (target/registry-release-<version>/
+#                       jsentinel-release.manifest.txt, "<sha256>  <path>");
+#                       every file and its .asc must have the SHA-256 it lists.
 #   --compare <base URL>
 #                       With --verify-published only: fetches POM, jar and
 #                       SBOM of every module from a second repository as well,
@@ -125,6 +141,7 @@ usage() {
 MODE=deploy
 REQUESTED_VERSION=""
 COMPARE_BASE=""
+MANIFEST=""
 CHECK_LOG=""
 MAVEN_EXTRA=()
 MAVEN_EXTRA_COUNT=0
@@ -132,6 +149,14 @@ while [ $# -gt 0 ]; do
   case "$1" in
   --dry-run) JC_DRY_RUN=true ;;
   --verify-published) MODE=verify ;;
+  --manifest)
+    MANIFEST="${2:-}"
+    [ -f "$MANIFEST" ] || {
+      usage >&2
+      exit 64
+    }
+    shift
+    ;;
   --compare)
     COMPARE_BASE="${2:-}"
     # https:// only; plain http:// on the loopback interface for the tests.
@@ -169,8 +194,14 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-if [ -n "$COMPARE_BASE" ] && [ "$MODE" != verify ]; then
+if { [ -n "$COMPARE_BASE" ] || [ -n "$MANIFEST" ]; } && [ "$MODE" != verify ]; then
   usage >&2
+  exit 64
+fi
+# The check after a release upload reads back from the registry the release went to; a variable
+# that sent it elsewhere would verify another server's files (SC168).
+if [ "$MODE" != verify ] && [ -n "${JCUSTOS_VERIFY_BASE_URL:-}" ]; then
+  printf 'ERROR: JCUSTOS_VERIFY_BASE_URL applies to --verify-published only; unset it for this run\n' >&2
   exit 64
 fi
 if [ "$MODE" = verify ] && [ -n "${JCUSTOS_VERIFY_BASE_URL:-}" ] && ! jc_acceptable_base_url "$JCUSTOS_VERIFY_BASE_URL"; then
@@ -215,55 +246,10 @@ check_uploads() {
   return 0
 }
 
-# Fetches the published files of one version and checks their signatures.
-verify_published() {
-  local version="$1" base="${JCUSTOS_VERIFY_BASE_URL:-$JC_RELEASES_URL}" directory module name url suffixes missing=0 checked=0 unverified=0 compared=0
-  jc_require_tools curl gpg
-  directory=$(mktemp -d)
-  # shellcheck disable=SC2064
-  trap "rm -rf '$directory'" EXIT
-  jc_say "Verifying $JC_GROUP_ID $version on $base"
-  jc_check_trust_anchor
-  for module in $MODULES; do
-    suffixes=".pom .jar -cyclonedx.json"
-    [ "$module" = "$JC_PARENT_ARTIFACT" ] && suffixes=".pom -cyclonedx.json"
-    [ "$module" = "$JC_BOM_ARTIFACT" ] && suffixes=".pom"
-    for suffix in $suffixes; do
-      name="$module-$version$suffix"
-      url="$base/$JC_GROUP_PATH/$module/$version/$name"
-      checked=$((checked + 1))
-      if ! curl -fsS -m 60 -o "$directory/$name" "$url" 2>/dev/null; then
-        missing=$((missing + 1))
-        jc_fail "not published: $url"
-        continue
-      fi
-      if ! curl -fsS -m 60 -o "$directory/$name.asc" "$url.asc" 2>/dev/null; then
-        missing=$((missing + 1))
-        jc_fail "no signature: $url.asc"
-        continue
-      fi
-      if ! jc_signature_is_pinned "$directory/$name.asc" "$directory/$name"; then
-        unverified=$((unverified + 1))
-        [ -z "$JCUSTOS_RELEASE_KEY_FINGERPRINT" ] || jc_fail "signature does not verify against the pinned key: $name"
-      fi
-      if [ -n "$COMPARE_BASE" ]; then
-        compared=$((compared + 1))
-        jc_same_bytes "$directory/$name" "$COMPARE_BASE/$JC_GROUP_PATH/$module/$version/$name" "$name"
-      fi
-    done
-  done
-  jc_say ""
-  jc_say "$checked files checked: $missing missing or unsigned, $unverified not verified against $(jc_release_key_description)."
-  if [ -n "$COMPARE_BASE" ]; then
-    jc_say "$compared files compared byte for byte with $COMPARE_BASE."
-  fi
-  jc_warn_fingerprint_source
-}
-
 # Both read-only modes report every finding instead of stopping at the first.
 if [ "$MODE" = verify ]; then
   JC_DRY_RUN=true
-  verify_published "${REQUESTED_VERSION:-$VERSION}"
+  jc_verify_published "${REQUESTED_VERSION:-$VERSION}" "$MODULES" "" "$MANIFEST" "$COMPARE_BASE"
   [ "$JC_CHECK_FAILURES" -eq 0 ] || exit 1
   exit 0
 fi
@@ -390,12 +376,12 @@ fi
 if [ "$RELEASE" = true ]; then
   JC_DRY_RUN=true
   check_uploads "$LOG"
-  [ "$JC_CHECK_FAILURES" -eq 0 ] && verify_published "$VERSION"
+  [ "$JC_CHECK_FAILURES" -eq 0 ] && jc_verify_published "$VERSION" "$MODULES" "$BUILD_ROOT" "$WORK/jsentinel-release.manifest.txt" ""
   if [ "$JC_CHECK_FAILURES" -ne 0 ]; then
     jc_die "$VERSION is on the registry, but not as a signed release ($JC_CHECK_FAILURES finding(s) above). Remove the version there before the next attempt."
   fi
-  jc_say "Deployed, and what the registry serves verified against $(jc_release_key_description)."
-  jc_say "Repeat the check at any time with: scripts/deploy-jsentinel.sh --verify-published $VERSION"
+  jc_say "Deployed. What the registry serves - POM, jar, sources, Javadoc and SBOMs of every module - carries signatures of $(jc_release_key_description), declares the coordinates of its path and equals the build output of this run."
+  jc_say "Repeat the check at any time with: scripts/deploy-jsentinel.sh --verify-published $VERSION --manifest <copy of $WORK/jsentinel-release.manifest.txt>"
 else
   jc_say "Deployed $(grep -c "Uploaded to $REPOSITORY_ID" "$LOG" || true) files (snapshot, unsigned)."
 fi

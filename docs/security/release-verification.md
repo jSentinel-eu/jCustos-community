@@ -158,7 +158,11 @@ The output has to say `Good signature`, and the line `Primary key fingerprint`
 from any other key means the file was signed by someone else. A warning that
 the key is not certified with a trusted signature only says that you have not
 marked the key as trusted in your own keyring; the fingerprint comparison is
-what counts.
+what counts. A release signature file holds exactly one signature. If gpg
+reports two or more for one file, or `revoked` for any of them, do not use the
+file: one `Good signature` from the release key next to a signature by a
+revoked or unknown key is not a valid release signature. The release scripts
+refuse such files from 00.87.00 on (SC165).
 
 For a whole build, Maven can do the comparison for every dependency. One way
 is the plugin `org.simplify4u.plugins:pgpverify-maven-plugin` with a key map
@@ -187,8 +191,8 @@ strict checksums (SC159), and the build is reproducible, so a version is
 expected to have the same bytes in both places.
 `scripts/deploy-jsentinel.sh --verify-published <version> --compare https://repo.maven.apache.org/maven2`
 checks that: it verifies the signatures on `repo.jsentinel.eu` and fails for
-every POM, jar or SBOM whose SHA-256 differs from the copy on Central, or that
-Central does not serve (decision SC159-D1). The signature files differ between
+every POM, jar, sources or Javadoc jar or SBOM whose SHA-256 differs from the
+copy on Central, or that Central does not serve (decision SC159-D1). The signature files differ between
 the two because they are made in separate runs; both verify against the same
 key.
 
@@ -244,7 +248,12 @@ built with (`Build-Jdk-Spec` in its `META-INF/MANIFEST.MF` names the feature
 release, the release manifest the exact build); a different compiler may emit
 different class files. The Maven version is fixed by the wrapper, whose
 download is pinned by `distributionSha256Sum` in
-`.mvn/wrapper/maven-wrapper.properties`.
+`.mvn/wrapper/maven-wrapper.properties`. The wrapper checks that sum only when
+it downloads; a distribution already unpacked in `~/.m2/wrapper/dists` - by
+another wrapper with the same URL, say - is run as it stands. From 00.87.00 on
+`.mvn/wrapper/maven-distribution.sha256` lists the SHA-256 of every file of
+the distribution, and `scripts/maven-distribution.py check` compares the
+installed one with it (SC167); the gate does so before its first build.
 
 The same holds for your own jars that carry wrappers generated from
 `@Secured`. Up to 00.86.00 the `@GeneratedByProxyBuilder` marker of every
@@ -264,7 +273,12 @@ check and the whole build without signing, installing or uploading anything.
 
 1. `scripts/gate.sh` — the verification gate. Clean reactor build with all
    tests, the enforcer rules (among them: no SNAPSHOT dependency in a release,
-   converging dependency versions), the BOM against the reactor, SpotBugs with
+   converging dependency versions; from 00.87.00 on the stage `enforcer`
+   requires every rule of every execution to report "passed" in every project
+   that inherits it, and refuses a POM, `.mvn` file or `MAVEN_ARGS` that
+   switches a rule off - up to 00.86.00 it counted the header lines Maven
+   prints before an execution, which a skipped execution prints as well,
+   SC164), the BOM against the reactor, SpotBugs with
    FindSecBugs over the library modules (stage `sast`; the accepted findings
    are listed per class and method in `config/spotbugs/spotbugs-exclude.xml`),
    a throw-away consumer project resolved against the freshly installed
@@ -327,11 +341,23 @@ check and the whole build without signing, installing or uploading anything.
    deploy writes its log into a new private directory created with `mktemp`
    (SC160). After the upload
    it fails if any uploaded file lacks an uploaded signature or a test jar was
-   uploaded, and it fetches POM, jar and SBOM of every module back and
-   verifies their signatures against the release key.
-   `scripts/deploy-jsentinel.sh --verify-published <version>` repeats that
-   check at any time; with `JCUSTOS_VERIFY_BASE_URL` it checks another
-   repository, for example Maven Central. That URL and the one of `--compare`
+   uploaded, and it fetches every published file of every module back - POM,
+   jar, sources, Javadoc and both SBOM formats - verifies its signature against
+   the release key, compares the coordinates the file declares with its path
+   (`pom.properties` in the jars, the POM, the SBOM component, the version in
+   the Javadoc title) and its SHA-256 with the build output of the run. A
+   signature binds bytes to a key, not to a path: up to 00.86.00 a correctly
+   signed file of an older release, served under the new version, passed, and
+   sources, Javadoc and the XML SBOM were not fetched at all (SC168). A
+   passing run writes the SHA-256 of every file and signature to
+   `target/registry-release-<version>/jsentinel-release.manifest.txt`; keep a
+   copy with the release.
+   `scripts/deploy-jsentinel.sh --verify-published <version> [--manifest <file>]`
+   repeats signature and coordinate checks at any time, and with the manifest
+   also the bytes; without it the output says that nothing binds the files to
+   the release build. With `JCUSTOS_VERIFY_BASE_URL` it checks another
+   repository, for example Maven Central; a release run refuses the variable,
+   it reads back from the registry it uploaded to. That URL and the one of `--compare`
    have to use `https://` (plain `http://` on the loopback interface only):
    over plain HTTP anyone on the path could answer with the local bytes.
 

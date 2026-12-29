@@ -22,7 +22,13 @@
 #
 #   preflight        shell and Python syntax of scripts/, the tests of the
 #                    Python scripts (scripts/tests), the Maven wrapper pins
-#                    its download, SECURITY.md has its sections and marks the
+#                    its download, the installed Maven distribution that
+#                    ./mvnw runs equals .mvn/wrapper/maven-distribution.sha256
+#                    and a wrapper of the umbrella directory pins the same
+#                    distribution (scripts/maven-distribution.py, SC167), no
+#                    POM, .mvn file, MAVEN_ARGS or MAVEN_OPTS switches an
+#                    enforcer rule off (scripts/enforcer-evidence.py config,
+#                    SC164), SECURITY.md has its sections and marks the
 #                    reactor's minor line as the supported one (on a
 #                    maintenance line: as receiving critical fixes, next to
 #                    one newer supported line; scripts/security-policy.py,
@@ -70,11 +76,15 @@
 #                    the fixture modules (property jcustos.fixture) in test
 #                    scope, every other entry without a scope (SC154)
 #   build            clean reactor build with all tests (mvnw clean verify)
-#   enforcer         the rules against vulnerable Jackson and Vaadin
+#   enforcer         the rules against vulnerable Jackson, Vaadin and Guava
 #                    versions, foreign repositories, unversioned plugins,
 #                    mocking frameworks, SNAPSHOT dependencies of a release and
-#                    diverging dependency versions ran in every module that
-#                    inherits them
+#                    diverging dependency versions, the Maven version rule and
+#                    the rules the modules add (ban-json-libraries and so on):
+#                    every rule of these executions reported "passed" once in
+#                    every project that inherits it; a skipped execution or a
+#                    rule left out fails the stage (scripts/enforcer-evidence.py,
+#                    SC164; the build runs with -Denforcer.ignoreCache=true)
 #   sast             SpotBugs with FindSecBugs (-Pstatic-analysis) over the
 #                    library modules: every one of them ran the spotbugs-gate
 #                    check and none reported a finding that
@@ -226,6 +236,24 @@ if [ "$(grep -c -E '^distributionSha256Sum=[0-9a-f]{64}$' .mvn/wrapper/maven-wra
   problems=$((problems + 1))
   jc_say ".mvn/wrapper/maven-wrapper.properties: distributionSha256Sum is missing or malformed"
 fi
+# SC167 (CWE-494): mvnw checks distributionSha256Sum only when it downloads; an installed
+# distribution - put there by any wrapper with the same URL, the umbrella's included - is run
+# unchecked. Compare it with the manifest before the first build. On a machine without it, the
+# wrapper installs it first, and a fresh download is checked against the checksum.
+if [ ! -d "$(python3 -I scripts/maven-distribution.py home)" ] && [ "$OFFLINE" != true ]; then
+  jc_say "installing the Maven distribution through the wrapper (checked against distributionSha256Sum)"
+  ./mvnw -B --version >"$GATE_DIR/maven-install.log" 2>&1 || cat "$GATE_DIR/maven-install.log"
+fi
+if ! python3 -I scripts/maven-distribution.py check --umbrella "$JC_REPO_ROOT/.." >"$GATE_DIR/maven-distribution.log" 2>&1; then
+  problems=$((problems + 1))
+  cat "$GATE_DIR/maven-distribution.log"
+fi
+# SC164 (CWE-693): enforcer.skip and its siblings switch the rules off while Maven still prints
+# the execution's header line; no POM, .mvn file or variable of this run may name them.
+if ! python3 -I scripts/enforcer-evidence.py config >"$GATE_DIR/enforcer-config.log" 2>&1; then
+  problems=$((problems + 1))
+  cat "$GATE_DIR/enforcer-config.log"
+fi
 # SA44-F: the rules of the CI workflows, which a later edit could otherwise drop unnoticed.
 if ! python3 -I scripts/workflow-policy.py --require verify.yml --require mutation.yml \
   --require dependency-updates.yml --allow-secret GITHUB_TOKEN >"$GATE_DIR/workflow-policy.log" 2>&1; then
@@ -295,7 +323,7 @@ if [ "$ignored_but_tracked" != 0 ]; then
   jc_say "$ignored_but_tracked tracked file(s) are covered by .gitignore:"
   git ls-files -ci --exclude-standard | head -20
 fi
-DETAIL="scripts parse and their tests pass, wrapper checksum set, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}, workflows conform, no credential on a curl command line, no fixed temporary name, no ClickUp snapshot"
+DETAIL="scripts parse and their tests pass, wrapper checksum set, installed Maven distribution matches its manifest, nothing switches an enforcer rule off, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}, workflows conform, no credential on a curl command line, no fixed temporary name, no ClickUp snapshot"
 if [ "$problems" != 0 ]; then
   record preflight FAIL "$problems problem(s), see above"
 elif [ "$open_decisions" != 0 ]; then
@@ -359,7 +387,9 @@ fi
 begin build
 git status --porcelain --untracked-files=all >"$GATE_DIR/tree-before.txt"
 git diff HEAD | shasum -a 256 >>"$GATE_DIR/tree-before.txt"
-MAVEN=(./mvnw -B -V -fae)
+# -Denforcer.ignoreCache=true: requireMavenVersion has a cache id, and from the second project on
+# the plugin serves it from the cache without reporting "passed" (SC164, enforcer stage below).
+MAVEN=(./mvnw -B -V -fae -Denforcer.ignoreCache=true)
 if [ "$OFFLINE" = true ]; then
   MAVEN+=(-o)
 else
@@ -398,23 +428,21 @@ fi
 
 # --- enforcer ----------------------------------------------------------------
 begin enforcer
-# Every project of the reactor inherits the rules except the BOM, which has no
-# parent: the root project plus all modules but one.
-expected=$(($(printf '%s\n%s\n' "$LIBRARIES" "$(jc_reactor demos)" | grep -c .)))
-problems=0
-DETAIL=""
-for rule in ban-vulnerable-jackson ban-vulnerable-vaadin enforce-repository-hygiene ban-mocking-frameworks \
-  enforce-release-dependencies enforce-dependency-convergence; do
-  ran=$(grep -c -E "^\[INFO\] --- enforcer:[^ ]+:enforce \($rule\) @ " "$GATE_DIR/build.log")
-  DETAIL="$DETAIL$rule $ran, "
-  [ "$ran" -ge "$expected" ] || problems=$((problems + 1))
-done
-DETAIL="${DETAIL}expected $expected each"
-if [ "$problems" = 0 ] && [ "$BUILD_STATUS" = 0 ]; then
+# SC164 (CWE-693): Maven prints the header line of an execution before the plugin runs, and a
+# skipped execution prints nothing but "Skipping Rule Enforcement.". Counting header lines, as
+# up to 00.86.00, passed rules that never ran. scripts/enforcer-evidence.py reads the
+# executions from the POMs - every execution of the root POM in every project that inherits it
+# (all but the BOM), and the executions of the modules (ban-json-libraries and so on) in their
+# module - and requires each to report every one of its rules as "passed", exactly once.
+python3 -I scripts/enforcer-evidence.py evidence --log "$GATE_DIR/build.log" >"$GATE_DIR/enforcer.log" 2>&1
+evidence_status=$?
+DETAIL=$(tail -1 "$GATE_DIR/enforcer.log")
+if [ "$evidence_status" = 0 ] && [ "$BUILD_STATUS" = 0 ]; then
   record enforcer PASS "$DETAIL"
-elif [ "$problems" = 0 ]; then
+elif [ "$evidence_status" = 0 ]; then
   record enforcer FAIL "$DETAIL; the build failed, so a rule may be the reason"
 else
+  grep -v -x -F "$DETAIL" "$GATE_DIR/enforcer.log" | head -40
   record enforcer FAIL "$DETAIL"
 fi
 

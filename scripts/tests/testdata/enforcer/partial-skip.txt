@@ -1,0 +1,50 @@
+[INFO] Scanning for projects...
+[INFO] ------------------------------------------------------------------------
+[INFO] Reactor Build Order:
+[INFO] 
+[INFO] fixture-parent                                                     [pom]
+[INFO] fixture-alpha                                                      [pom]
+[INFO] fixture-bom                                                        [pom]
+[INFO] 
+[INFO] ----------------< eu.jsentinel.fixture:fixture-parent >-----------------
+[INFO] Building fixture-parent 1.0.0                                      [1/3]
+[INFO]   from pom.xml
+[INFO] --------------------------------[ pom ]---------------------------------
+[INFO] 
+[INFO] --- enforcer:3.7.0:enforce (ban-mocking-frameworks) @ fixture-parent ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.dependency.BannedDependencies passed
+[INFO] 
+[INFO] --- enforcer:3.7.0:enforce (enforce-repository-hygiene) @ fixture-parent ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.dependency.DependencyConvergence passed
+[INFO] Copying eu.jsentinel.fixture:fixture-parent:pom:1.0.0 to project local repository
+[INFO] Copying eu.jsentinel.fixture:fixture-parent:pom:consumer:1.0.0 to project local repository
+[INFO] 
+[INFO] -----------------< eu.jsentinel.fixture:fixture-alpha >-----------------
+[INFO] Building fixture-alpha 1.0.0                                       [2/3]
+[INFO]   from alpha/pom.xml
+[INFO] --------------------------------[ pom ]---------------------------------
+[INFO] 
+[INFO] --- enforcer:3.7.0:enforce (ban-mocking-frameworks) @ fixture-alpha ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.dependency.BannedDependencies passed
+[INFO] 
+[INFO] --- enforcer:3.7.0:enforce (enforce-repository-hygiene) @ fixture-alpha ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.dependency.DependencyConvergence passed
+[INFO] 
+[INFO] --- enforcer:3.7.0:enforce (ban-json-libraries) @ fixture-alpha ---
+[INFO] Rule 0: org.apache.maven.enforcer.rules.dependency.BannedDependencies passed
+[INFO] Copying eu.jsentinel.fixture:fixture-alpha:pom:1.0.0 to project local repository
+[INFO] Copying eu.jsentinel.fixture:fixture-alpha:pom:consumer:1.0.0 to project local repository
+[INFO] 
+[INFO] ------------------< eu.jsentinel.fixture:fixture-bom >------------------
+[INFO] Building fixture-bom 1.0.0                                         [3/3]
+[INFO]   from bom/pom.xml
+[INFO] --------------------------------[ pom ]---------------------------------
+[INFO] Copying eu.jsentinel.fixture:fixture-bom:pom:1.0.0 to project local repository
+[INFO] Copying eu.jsentinel.fixture:fixture-bom:pom:consumer:1.0.0 to project local repository
+[INFO] ------------------------------------------------------------------------
+[INFO] Reactor Summary for fixture-parent 1.0.0:
+[INFO] 
+[INFO] ------------------------------------------------------------------------
+[INFO] BUILD SUCCESS
+[INFO] ------------------------------------------------------------------------
+[INFO] ------------------------------------------------------------------------

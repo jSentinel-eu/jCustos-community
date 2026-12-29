@@ -3120,6 +3120,55 @@ SC112 describes the defect that SL202 removed: on a filesystem without the `posi
 | Docs | `docs/security/release-verification.md` no longer says that the npm build stays out of reach of the signing key; it names the account, the gate and the open step. |
 | Tests | `scripts/tests/test_reactor_frontend.py` (7), on copies of the reactor's POMs in a throw-away git repository: the reactor as it stands is reported with all five findings for each of the six demos; a pinned root configuration with committed lockfiles passes; an uncommitted lockfile, a module that switches `ciBuild` off and an unresolved `nodeVersion` property are reported, a resolved one passes; the root profile `production` switching `ciBuild` off and emptying `nodeVersion` is reported for all six demos with the profile's id, and so is a property of a module profile that empties the `nodeVersion` property. |
 
+### The enforcer stage requires every rule to report "passed" (SC164, CWE-693)
+
+| Area | Change |
+|---|---|
+| Problem | The stage `enforcer` of `scripts/gate.sh` counted the header lines `--- enforcer:…:enforce (<id>) @ <project> ---` per execution. Maven prints that line before the plugin runs, and an execution switched off with `-Denforcer.skip=true` prints it as well, followed only by `Skipping Rule Enforcement.`; with `-Denforcer.skipRules=…` a rule is left out silently. `MAVEN_ARGS`, `MAVEN_OPTS` or a line in `.mvn/maven.config` was enough for a passing stage without a single rule having run. |
+| `pom.xml` | The `maven-enforcer-plugin` declares `skip=false`, `failIfNoRules=true` and `fail=true` in its plugin configuration; a value in the POM takes precedence over the user properties `enforcer.skip`, `enforcer.failIfNoRules` and `enforcer.fail`. |
+| `scripts/enforcer-evidence.py` | New. `config` reports every tracked POM that sets one of the properties `enforcer.skip`, `enforcer.skipRules`, `enforcer.failIfNoRules` or `enforcer.fail`, or an enforcer configuration with `skip` other than `false`, `fail` or `failIfNoRules` other than `true`, or any `rulesToSkip`; the same keys in `.mvn/maven.config` and `.mvn/jvm.config`, and `MAVEN_ARGS`, `MAVEN_OPTS` or `MAVEN_CONFIG` mentioning `enforcer.`. `evidence --log` reads the executions from the POMs - every execution of the root POM in every project that inherits it (all but the BOM), and the executions of the modules in their module - and requires each to run exactly once, not to be skipped, and to report every one of its rules as `Rule N: <class> passed`. Used by both editions. |
+| `scripts/gate.sh` | Stage `preflight` runs `enforcer-evidence.py config`; the build runs with `-Denforcer.ignoreCache=true`, because `requireMavenVersion` is otherwise served from the cache from the second project on without reporting "passed"; stage `enforcer` runs `enforcer-evidence.py evidence` instead of the count. The stage now covers the module executions (`ban-json-libraries` and its siblings) and the Maven version rule as well. |
+| Tests | `scripts/tests/test_enforcer_evidence.py` (16), on a three-project reactor and three logs Maven 4.0.0-rc-5 with maven-enforcer-plugin 3.7.0 wrote for it (`scripts/tests/testdata/enforcer`): the passing log passes; the log of `-Denforcer.skip=true`, whose header lines equal those of the passing log, fails with all five executions skipped; the log of `-Denforcer.skipRules=bannedRepositories` fails with the missing rule; a removed execution block fails; the expectations of this repository contain every root execution, the Guava rule included, and the module executions; `config` reports a skip property with its line, the other three properties, a skip in a module execution, `fail`, `failIfNoRules` and `rulesToSkip`, the `.mvn` files and `MAVEN_ARGS`/`MAVEN_OPTS`, and passes the POMs of this repository. With the count of header lines the skipped log passes. |
+
+### A signature file with more than one signature is refused (SC165, CWE-347)
+
+| Area | Change |
+|---|---|
+| Problem | `jc_validsig_fingerprints` read the `VALIDSIG` lines of `gpg --status-fd` and took the last one. A file signed by the release key and a second, revoked or unknown key - or by the release key twice, once with a revoked subkey - carries one `GOODSIG` next to a `REVKEYSIG`, `ERRSIG` or `NO_PUBKEY`; gpg exits with 0 for the good one, and the parser accepted the release key. |
+| `scripts/lib/release-common.sh` | `jc_validsig_fingerprints` accepts exactly one signature: one `NEWSIG` at most, exactly one result line, which is `GOODSIG`, exactly one `VALIDSIG`, whose key matches the `GOODSIG`; any `BADSIG`, `ERRSIG`, `EXPSIG`, `EXPKEYSIG`, `REVKEYSIG` or `NO_PUBKEY` refuses the file. Artefact signatures and tag signatures (`jc_check_tag_signature`) go through it. The enterprise edition carries the same program (`release-trust.sh`). |
+| Tests | `scripts/tests/test_release_signature.py` (9), with real gpg keys in a temporary `GNUPGHOME` and a real `git mktag`: one signature by the pinned key passes; the revoked pinned key alone fails; another key and the revoked pinned key in one file fail in either order, two valid signatures in one file fail, and so does a tag whose single armour block holds another key's and the revoked pinned key's signature (`jc_check_tag_signature`); the pinned key next to an unknown key fails in either order; a rotated pin rejects the file with two signatures; lines that are no status lines are ignored. Against the parser before this change the cases with two signatures (another key followed by the revoked pinned key, two valid signatures, the tag, the unknown key) are accepted. |
+
+### No Guava with advisories on the test class paths (SC166, completes SA40 step 4, CWE-1395)
+
+| Area | Change |
+|---|---|
+| Problem | Step 4 of SA40 corrected AssertJ only. Truth 1.4.5, which the parent `com.svenruppert:dependencies` adds to every project, brings Guava 33.4.3-android, and `compile-testing` 0.21.0 in `jCustos-processor` Guava 31.1-jre; both are affected by GHSA-xxph-c9ww-hj94 (fixed in 33.7.2), 31.1-jre also by GHSA-5mg8-w23w-74h3 and GHSA-7g45-4rm6-3mm3. No source uses Guava or Truth; the risk is on the test class paths only. |
+| `pom.xml` | New property `guava.version` 33.8.0-jre (not 33.7.1-jre, which is still affected), managed in `<dependencyManagement>` without a scope. New enforcer execution `ban-vulnerable-guava`: `com.google.guava:guava:(,33.7.2-android)` is refused in any scope. |
+| `jCustos-processor/pom.xml` | `compile-testing` 0.21.0 → 0.24.0. |
+| Docs | `docs/security/credentials/standards/sbom-and-provenance.md`, `FEATURES.md`. |
+| Tests | The build resolves Guava 33.8.0-jre in every project (`dependency:tree`); with `-Dguava.version=33.4.3-android` it fails at `ban-vulnerable-guava` of the parent. The enforcer stage of the gate requires the new execution in every project. |
+
+### The installed Maven distribution is compared with a manifest; the umbrella wrapper pins the same one (SC167, CWE-494, decision SC167-D1)
+
+| Area | Change |
+|---|---|
+| Problem | `mvnw` checks `distributionSha256Sum` only when it downloads. It derives `MAVEN_HOME` from `distributionUrl` alone and runs a directory that already exists as it stands. The umbrella directory around the editions carried wrapper 3.3.2 without a checksum and the same URL: whichever wrapper ran first on a machine decided whether the distribution in `~/.m2/wrapper/dists` was ever checked, and a jar added below `lib/ext` later was run by every gate. |
+| `.mvn/wrapper/maven-distribution.sha256` | New: the SHA-256 of each of the 159 files of `apache-maven-4.0.0-rc-5-bin.zip`, made from an archive whose SHA-256 matches `distributionSha256Sum` and whose SHA-512 matches the one Maven Central publishes; the header names URL and checksum. |
+| `scripts/maven-distribution.py` | New. `check` computes `MAVEN_HOME` exactly as `mvnw` does (`MAVEN_USER_HOME`, `MVNW_REPOURL`) and compares every file in it with the manifest - a changed, missing or additional file, or a link, fails; it never downloads. With `--umbrella` the umbrella's wrapper has to be 3.3.4 or later with the same URL and checksum. `manifest --archive` writes the manifest for a new distribution after checking the archive. Used by both editions. |
+| `scripts/gate.sh` | Stage `preflight` installs a missing distribution through the wrapper (which checks the checksum on the download) and runs `maven-distribution.py check --umbrella ..`. Release builds already download the distribution afresh into their work directory (SC157-D1). |
+| Umbrella | Decision SC167-D1, option (b): wrapper 3.3.4 with the same `distributionUrl` and `distributionSha256Sum` as the editions instead of removing it, because the aggregator build `./mvnw clean install` of the umbrella stays in use. |
+| Tests | `scripts/tests/test_maven_distribution.py` (18): the real `mvnw` of this repository runs a directory planted at the path it computes, also with `MVNW_REPOURL`, and the script names the same path; a distribution that matches its manifest passes; a changed byte, an additional jar below `lib/ext`, a deleted file, a link, a missing directory (nothing is downloaded), a missing manifest, a manifest for another distribution and a missing checksum fail; an umbrella with wrapper 3.3.2 and no checksum fails, one with the same pins passes, an `mvnw` without properties fails; the umbrella of this checkout carries the same wrapper and properties. |
+
+### The check after the upload binds coordinates and bytes and fetches every file (SC168, CWE-345, CWE-494)
+
+| Area | Change |
+|---|---|
+| Problem | `verify_published` of `deploy-jsentinel.sh` fetched POM, jar and the JSON SBOM of every module and verified their signatures only. A signature binds bytes to a key, not to a path: a registry that served the correctly signed files of an older release under the new version passed, and the sources and Javadoc jars and the XML SBOM were not fetched at all. |
+| `scripts/lib/release-common.sh` | New: `jc_verify_published` (moved from `deploy-jsentinel.sh`), `jc_published_suffixes`, `jc_coordinates_match` and `jc_manifest_sha256`. Every published file - POM, jar, sources, Javadoc, both SBOM formats; the parent its POM and SBOMs, the BOM its POM - is fetched with its `.asc`, its signature verified against the pinned key, and the coordinates it declares compared with its path: `pom.properties` in the jar and the sources jar, `groupId`/`artifactId`/`version` (or the parent's) in the POM, `metadata.component` in both SBOMs, the version in the title of the Javadoc's `index.html`. A file of another kind fails. After the upload each file, and its `.asc` where the build kept one, is compared by SHA-256 with the build output of the run, and a passing run writes `target/registry-release-<version>/jsentinel-release.manifest.txt` with the SHA-256 of every file and signature. The function refuses a base URL other than `https://` or loopback `http://` itself. |
+| `scripts/deploy-jsentinel.sh` | `--verify-published <version> --manifest <file>` compares files and signatures with such a manifest as well; without it the output says that nothing binds the files to the release build. A release or dry run refuses `JCUSTOS_VERIFY_BASE_URL`: the check after the upload reads from the registry the release went to. The messages after the upload say what was checked. |
+| Docs | Header and usage of `deploy-jsentinel.sh`; `docs/security/release-verification.md`. |
+| Tests | `scripts/tests/test_verify_published.py` (9), with synthetic releases 0.0.1 and 0.0.2 of `jCustos-core` in all six kinds of file, signed by a throw-away key and served by a loopback HTTP server: the signed 0.0.1 files under 0.0.2 fail with "carries a valid release signature, but is not that artefact" for all six; a POM of another module and a Javadoc jar of another version fail; a sources jar with a foreign signature and a Javadoc jar without one fail; a jar of a second build fails against the build output (and no manifest is written) and against a manifest; the complete release passes without, with the build output (6 of 6, 12 manifest lines) and with the manifest, and a re-signed jar fails against the manifest; `--manifest` needs a file and `--verify-published`, and `JCUSTOS_VERIFY_BASE_URL` is refused outside it. Against the function before this change all six behavioural tests fail. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -3358,6 +3407,7 @@ maintainer's confirmation:
 | SC158-D1 (`c7e9bb2d`) | How do the signing community release runs treat a fingerprint from `JCUSTOS_RELEASE_KEY_FINGERPRINT`? | (a) Refused, in a dry run as well; only `--verify-published` accepts it, with a warning (recommended, proposed) |
 | SC159-D1 (`2b300549`) | Does a single build of the release tag feed both `repo.jsentinel.eu` and Maven Central? | (a) No: two isolated builds of the exported tag, compared with `--verify-published --compare` (recommended, proposed) |
 | SC163-D1 (`742359a6`) | How is the npm build of the six Vaadin demos secured (SA43 step 2)? | (a) Committed lockfiles, `ciBuild`, a pinned Node.js and a binding gate stage; prepared in this release, the lockfiles follow (recommended, proposed) |
+| SC167-D1 (`26ddac64`) | Is the Maven wrapper of the umbrella directory removed or aligned with the editions? | (b) Aligned: wrapper 3.3.4 with the same `distributionUrl` and `distributionSha256Sum`, checked by the gate (recommended, proposed) |
 
 ## Upgrading
 
@@ -5522,3 +5572,15 @@ deploying, check:
   move it away. `--verify-published --compare` and `JCUSTOS_VERIFY_BASE_URL` accept `https://`
   only (plain `http://` on the loopback interface); a plain `http://` URL is now a usage error. `scripts/download-clickup-prompts.py` is gone; read the
   old ClickUp lists through the tracker tools.
+- **Gate and release scripts (SC164 to SC168), maintainers only.** The gate refuses
+  `enforcer.skip`, `enforcer.skipRules`, `enforcer.fail` and `enforcer.failIfNoRules` in the POMs,
+  in `.mvn/maven.config` and `.mvn/jvm.config` and in `MAVEN_ARGS`, `MAVEN_OPTS` or `MAVEN_CONFIG`;
+  unset them. It compares the installed Maven distribution with
+  `.mvn/wrapper/maven-distribution.sha256`: when it reports a difference, remove the directory it
+  names and run `./mvnw --version` once. A change of `distributionUrl` needs a new manifest
+  (`scripts/maven-distribution.py manifest --archive <zip>`). A release signature file with two
+  signatures is refused, even when one of them is a good one by the release key. A release run and
+  a dry run refuse `JCUSTOS_VERIFY_BASE_URL`; keep a copy of
+  `target/registry-release-<version>/jsentinel-release.manifest.txt` and pass it to
+  `--verify-published --manifest` for a later check of the bytes. A test dependency on a Guava
+  below 33.7.2 now fails the build.

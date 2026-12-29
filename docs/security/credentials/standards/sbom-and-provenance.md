@@ -78,6 +78,14 @@ resolved from Maven Central; `repo.jsentinel.eu` carries only the project's own
 artefacts. The test-only `webauthn4j-test` (authenticator emulators) brings
 `bcpkix-jdk18on`, held on the managed 1.86, and does not appear in the SBOM.
 
+Guava reaches the test class paths only, through Truth in the parent and
+`compile-testing` in `jCustos-processor`, and is not part of any SBOM. Up to
+00.86.00 those were Guava 33.4.3-android and 31.1-jre, both affected by
+GHSA-xxph-c9ww-hj94 (fixed in 33.7.2). From 00.87.00 on the parent manages
+`guava.version` 33.8.0-jre, `compile-testing` is at 0.24.0, and the enforcer
+execution `ban-vulnerable-guava` refuses any Guava below 33.7.2 in any scope
+(SC166); the enterprise parent carries the same pin and rule.
+
 ### The BOM keeps the fixtures in test scope (SC154)
 
 `jCustos-bom` manages the jCustos modules with their version only, with one

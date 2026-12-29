@@ -211,6 +211,19 @@
              webauthn4j (bcprov, optional) and webauthn4j-test (bcpkix, test
              scope) reach for the same line. Do not go below 1.85. -->
         <bouncycastle.version>1.86</bouncycastle.version>
+        <!-- 00.87.00 (SC166, completes step 4 of SA40): Guava reaches every
+             test class path through com.google.truth:truth 1.4.5, which the
+             parent com.svenruppert:dependencies declares for every child
+             (33.4.3-android), and jCustos-processor through compile-testing
+             (31.1-jre up to 0.21.0). Both lie in the range of
+             GHSA-xxph-c9ww-hj94 (fixed in 33.7.2); 31.1-jre is also affected
+             by GHSA-5mg8-w23w-74h3 and GHSA-7g45-4rm6-3mm3. Test scope only,
+             no released artefact contains Guava, and the SBOM leaves the test
+             scope out, so the advisories stage cannot see it: the pin in
+             <dependencyManagement> and the enforcer execution
+             ban-vulnerable-guava guard it instead. Not 33.7.1-jre, which is
+             still affected. -->
+        <guava.version>33.8.0-jre</guava.version>
 
         <!-- Security analysis 2026-11-10, SA42: reproducible builds. With this
              property set, the archive plugins write entries in a fixed order
@@ -466,6 +479,13 @@
                 <artifactId>bcpkix-jdk18on</artifactId>
                 <version>${bouncycastle.version}</version>
             </dependency>
+            <!-- SC166: see guava.version. No scope, so that the pin holds in
+                 every scope; Guava arrives in test scope only. -->
+            <dependency>
+                <groupId>com.google.guava</groupId>
+                <artifactId>guava</artifactId>
+                <version>${guava.version}</version>
+            </dependency>
             <!--
               SA44 (dependencyConvergence): Vaadin Flow asks for JSpecify
               1.0.1, Reactor (through vaadin-ai-core-flow) for 1.0.0.
@@ -569,6 +589,25 @@
                 <inherited>true</inherited>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-enforcer-plugin</artifactId>
+                <!--
+                  00.87.00 (SC164): skip and failIfNoRules are bound to the
+                  user properties enforcer.skip and enforcer.failIfNoRules, so
+                  a -D argument, a line in .mvn/maven.config, MAVEN_ARGS or a
+                  property of a module could switch every execution below off
+                  while Maven still printed the execution's header line (fail,
+                  bound to enforcer.fail, would turn a broken rule into a
+                  warning where an execution does not set it). A
+                  value set here takes precedence over the property; the
+                  executions of the modules (ban-json-libraries and so on)
+                  inherit it. scripts/gate.sh refuses a POM, .mvn/maven.config
+                  or environment that names these switches, and its enforcer
+                  stage requires every rule to report "passed".
+                -->
+                <configuration>
+                    <skip>false</skip>
+                    <failIfNoRules>true</failIfNoRules>
+                    <fail>true</fail>
+                </configuration>
                 <executions>
                     <execution>
                         <id>enforce-maven-3</id>
@@ -641,6 +680,34 @@
                                         <exclude>com.fasterxml.jackson.core:jackson-databind:(,2.22.3)</exclude>
                                     </excludes>
                                     <message>A Jackson version with published advisories is on the class path. Keep jackson3.version / jackson2.version in the community parent at or above the fixed versions.</message>
+                                </bannedDependencies>
+                            </rules>
+                            <fail>true</fail>
+                        </configuration>
+                    </execution>
+                    <!--
+                      00.87.00 (SC166): the Guava counterpart of the rule above.
+                      GHSA-xxph-c9ww-hj94 (CompactHashMap deserialisation
+                      allocates without bound) is fixed in 33.7.2; the bound
+                      33.7.2-android lies below 33.7.2-jre in Maven's version
+                      order, so both variants below the fixed release are
+                      refused. Guava is on the test class paths only (Truth,
+                      compile-testing), which the SBOM and therefore the
+                      advisories stage of scripts/gate.sh do not see; the pin
+                      is guava.version above.
+                    -->
+                    <execution>
+                        <id>ban-vulnerable-guava</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <bannedDependencies>
+                                    <excludes>
+                                        <exclude>com.google.guava:guava:(,33.7.2-android)</exclude>
+                                    </excludes>
+                                    <message>A Guava version with published advisories (GHSA-xxph-c9ww-hj94) is on the class path, in any scope. Keep guava.version in the community parent at or above 33.7.2.</message>
                                 </bannedDependencies>
                             </rules>
                             <fail>true</fail>

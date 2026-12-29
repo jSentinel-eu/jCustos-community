@@ -1735,6 +1735,10 @@ Alle Module grün.
   (Jackson 3) und `com.webauthn4j:*` außerhalb des Test-Scopes verboten.
 - `ban-vulnerable-jackson` im Parent deckt auch `tools.jackson.dataformat:*` ab;
   `jackson-dataformat-cbor` ist in `<dependencyManagement>` auf `jackson3.version` gepinnt.
+- `ban-vulnerable-guava` im Parent (V00.87, SC166): Guava unter 33.7.2 ist in jedem Scope
+  verboten (GHSA-xxph-c9ww-hj94); `guava.version` 33.8.0-jre ist in `<dependencyManagement>`
+  gepinnt, `compile-testing` in `jCustos-processor` auf 0.24.0 angehoben. Guava steht nur
+  auf den Test-Klassenpfaden (Truth, compile-testing).
 - Architekturtest `WebAuthnModuleBoundaryTest`: kein Hauptquelltext eines anderen Moduls
   importiert `com.webauthn4j` (Schutz für die Vaadin-Module, in denen Jackson 3 über Flow
   ohnehin vorhanden ist).

@@ -447,15 +447,33 @@ jc_require_tracked_release_key() {
 }
 
 # Prints the fingerprints gpg reports for a good signature: the key that made
-# it and, last, its primary key. Prints nothing when the signature is bad, the
-# key is unknown, expired or revoked, or the status output is missing: GnuPG
-# emits VALIDSIG for every cryptographically valid signature, but GOODSIG only
-# when the key is neither expired nor revoked (EXPKEYSIG, REVKEYSIG otherwise).
+# it and, last, its primary key - only when the status output holds exactly one
+# signature, that signature is good (GOODSIG, and a VALIDSIG whose fingerprint
+# ends in the key id of GOODSIG) and no line reports a bad, unverifiable,
+# expired or revoked signature or key (BADSIG, ERRSIG, EXPSIG, EXPKEYSIG,
+# REVKEYSIG, NO_PUBKEY). Prints nothing otherwise, including for a file that
+# carries more than one signature: GnuPG reports each signature of a file on
+# its own (NEWSIG ... VALIDSIG) and emits VALIDSIG for every cryptographically
+# valid one, revoked keys included, so a parser that kept one state for the
+# whole output took the GOODSIG of another key in the keyring for the VALIDSIG
+# of a revoked pinned key (SC165). An official artefact or tag carries exactly
+# one signature. Older GnuPG versions send no NEWSIG before the first
+# signature, so the results are counted as well. The enterprise edition keeps
+# the same program as validsig_fingerprints in scripts/lib/release-trust.sh.
 jc_validsig_fingerprints() {
   awk '
-    $1 == "[GNUPG:]" && $2 == "GOODSIG" { good = 1 }
-    $1 == "[GNUPG:]" && $2 == "VALIDSIG" { signer = $3; primary = $NF }
-    END { if (good && signer != "") { print signer; print primary } }
+    $1 != "[GNUPG:]" { next }
+    $2 == "NEWSIG" { blocks++ }
+    $2 == "GOODSIG" { results++; good++; goodkey = $3 }
+    $2 == "BADSIG" || $2 == "ERRSIG" || $2 == "EXPSIG" || $2 == "EXPKEYSIG" || $2 == "REVKEYSIG" { results++; veto = 1 }
+    $2 == "NO_PUBKEY" { veto = 1 }
+    $2 == "VALIDSIG" { validsig++; signer = $3; primary = $NF }
+    END {
+      if (veto || blocks > 1 || results != 1 || good != 1 || validsig != 1 || signer == "") exit
+      if (goodkey != signer && goodkey != substr(signer, length(signer) - 15)) exit
+      print signer
+      print primary
+    }
   '
 }
 
@@ -853,4 +871,242 @@ PY
     jc_fail "$module: $(basename "$file") is not a CycloneDX SBOM for $module $version"
   fi
   return 0
+}
+
+# --- what the registry serves (security analysis 2026-12-22, SC168) -------------
+
+# The kinds of file every module publishes, one suffix per line - the same set
+# jc_check_module_files requires of a release: a jar module its POM, jar,
+# sources, Javadoc and both SBOM formats, the parent its POM and the aggregate
+# SBOM in both formats, the BOM its POM. Up to 00.86.00 the check after the
+# upload fetched POM, jar and the JSON SBOM only.
+jc_published_suffixes() {
+  case "$1" in
+  "$JC_BOM_ARTIFACT") printf '%s\n' .pom ;;
+  "$JC_PARENT_ARTIFACT") printf '%s\n' .pom -cyclonedx.json -cyclonedx.xml ;;
+  *) printf '%s\n' .pom .jar -sources.jar -javadoc.jar -cyclonedx.json -cyclonedx.xml ;;
+  esac
+}
+
+# Succeeds when file $1, published as $4 of module $2 in version $3 (group
+# JC_GROUP_ID), declares these coordinates; prints the mismatch otherwise. A
+# signature binds bytes to a key, not to a path: every file the release key
+# ever signed passes the signature check under every path, so a registry that
+# served the signed jar of an older release under a newer version passed
+# (SC168, R7 of the exit review 00.84.10 in the enterprise edition). The
+# rules: a POM names groupId, artifactId and version (or those of its parent),
+# the jar and the sources jar carry META-INF/maven/<group>/<artifact>/
+# pom.properties, an SBOM names group, name and version in metadata.component,
+# and the Javadoc jar, which carries no coordinates, names the version in the
+# title of its index.html ("... <version> API", windowtitle of the parent);
+# which module's Javadoc it is, only the comparison with the build output or a
+# release manifest shows. Any other kind of file fails. Call it for files whose
+# signature verified, so that the parser reads bytes the release key signed.
+jc_coordinates_match() {
+  python3 -I - "$1" "$JC_GROUP_ID" "$2" "$3" "$4" <<'PY'
+import json
+import re
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+
+path, group, artifact, version, name = sys.argv[1:6]
+expected = (group, artifact, version)
+stem = artifact + "-" + version
+
+
+def local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def child_text(element, child_name):
+    if element is None:
+        return None
+    for child in element:
+        if local(child.tag) == child_name and child.text:
+            return child.text.strip()
+    return None
+
+
+def child(element, child_name):
+    if element is None:
+        return None
+    return next((node for node in element if local(node.tag) == child_name), None)
+
+
+def properties_of(jar_path):
+    entry = "META-INF/maven/%s/%s/pom.properties" % (group, artifact)
+    try:
+        with zipfile.ZipFile(jar_path) as jar:
+            lines = jar.read(entry).decode("utf-8").splitlines()
+    except (KeyError, OSError, zipfile.BadZipFile, UnicodeDecodeError):
+        sys.exit("the jar has no readable " + entry)
+    values = {}
+    for line in lines:
+        line = line.strip()
+        if line and not line.startswith(("#", "!")) and "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip()
+    return values.get("groupId"), values.get("artifactId"), values.get("version")
+
+
+try:
+    if name == stem + ".pom":
+        project = ET.parse(path).getroot()
+        if local(project.tag) != "project":
+            sys.exit("not a POM")
+        parent = child(project, "parent")
+        found = (child_text(project, "groupId") or child_text(parent, "groupId"),
+                 child_text(project, "artifactId"),
+                 child_text(project, "version") or child_text(parent, "version"))
+    elif name in (stem + ".jar", stem + "-sources.jar"):
+        found = properties_of(path)
+    elif name == stem + "-javadoc.jar":
+        try:
+            with zipfile.ZipFile(path) as jar:
+                index = jar.read("index.html").decode("utf-8", "replace")
+        except (KeyError, OSError, zipfile.BadZipFile):
+            sys.exit("the Javadoc jar has no readable index.html")
+        title = re.search(r"<title>([^<]*)</title>", index)
+        if not title or not re.search(r"(^|[\s(])" + re.escape(version) + r" API\b", title.group(1)):
+            sys.exit("the Javadoc title does not name version %s (%s)"
+                     % (version, title.group(1) if title else "no title"))
+        found = expected
+    elif name == stem + "-cyclonedx.json":
+        with open(path, encoding="utf-8") as handle:
+            component = json.load(handle).get("metadata", {}).get("component", {})
+        found = (component.get("group"), component.get("name"), component.get("version"))
+    elif name == stem + "-cyclonedx.xml":
+        component = child(child(ET.parse(path).getroot(), "metadata"), "component")
+        found = (child_text(component, "group"), child_text(component, "name"), child_text(component, "version"))
+    else:
+        sys.exit("not a kind of file whose coordinates can be checked")
+except (OSError, ValueError, ET.ParseError, AttributeError) as error:
+    sys.exit("cannot be read: %s" % error)
+if found != expected:
+    sys.exit("it declares %s:%s:%s, its path %s:%s:%s" % (tuple(str(part) for part in found) + expected))
+PY
+}
+
+# The SHA-256 that release manifest $1 lists for path $2 (<module>/<version>/<file>); nothing when
+# the manifest does not list it. The format is "<sha256>  <path>", as central-bundle.manifest.txt.
+jc_manifest_sha256() {
+  awk -v path="$2" '$2 == path && NF == 2 { print $1; exit }' "$1"
+}
+
+# Fetches what the registry serves for version $1 of the modules $2 (one per
+# line or separated by blanks) and checks it: every kind of file a module
+# publishes (jc_published_suffixes) with its .asc, the signature against the
+# pinned key, and for a file whose signature verified the coordinates it
+# declares against its path (jc_coordinates_match): a signature binds bytes to
+# a key, not to a path (SC168). $3, after the upload: the
+# source root of this run's build - every fetched file and, where the build
+# kept one, its .asc are compared by SHA-256 with the build output, and a
+# release manifest is written to $4. $3 empty and $4 set (--manifest): the
+# files and their .asc are compared with the manifest a release run wrote.
+# Neither: signature and coordinates only, and the output says so. $5: the
+# base URL of a second repository whose copies must have the same bytes
+# (--compare); the .asc files are not compared there, they differ between two
+# signing runs. Failed checks go through jc_fail; the caller sets JC_DRY_RUN
+# to report all of them. Used by deploy-jsentinel.sh.
+jc_verify_published() {
+  local version="$1" modules="$2" build_root="${3:-}" manifest="${4:-}" compare_base="${5:-}"
+  local base="${JCUSTOS_VERIFY_BASE_URL:-$JC_RELEASES_URL}"
+  local directory module name url suffix missing=0 checked=0 unverified=0 foreign=0 compared=0 bound=0
+  local mismatch local_file entry expected written=""
+  jc_require_tools curl gpg
+  # The callers check the URL already; a check that fetched over plain HTTP from another host
+  # would compare whatever the path answers.
+  jc_acceptable_base_url "$base" || jc_die "not an https:// URL (plain http:// on the loopback interface only): $base"
+  directory=$(mktemp -d)
+  # shellcheck disable=SC2064
+  trap "rm -rf '$directory'" EXIT
+  jc_say "Verifying $JC_GROUP_ID $version on $base"
+  jc_check_trust_anchor
+  if [ -n "$build_root" ] && [ -n "$manifest" ]; then
+    written="$manifest"
+    : >"$written.part"
+  fi
+  for module in $modules; do
+    for suffix in $(jc_published_suffixes "$module"); do
+      name="$module-$version$suffix"
+      url="$base/$JC_GROUP_PATH/$module/$version/$name"
+      entry="$module/$version/$name"
+      checked=$((checked + 1))
+      if ! curl -fsS -m 60 -o "$directory/$name" "$url" 2>/dev/null; then
+        missing=$((missing + 1))
+        jc_fail "not published: $url"
+        continue
+      fi
+      if ! curl -fsS -m 60 -o "$directory/$name.asc" "$url.asc" 2>/dev/null; then
+        missing=$((missing + 1))
+        jc_fail "no signature: $url.asc"
+        continue
+      fi
+      if ! jc_signature_is_pinned "$directory/$name.asc" "$directory/$name"; then
+        unverified=$((unverified + 1))
+        [ -z "$JCUSTOS_RELEASE_KEY_FINGERPRINT" ] || jc_fail "signature does not verify against the pinned key: $name"
+        continue
+      fi
+      if ! mismatch=$(jc_coordinates_match "$directory/$name" "$module" "$version" "$name" 2>&1); then
+        foreign=$((foreign + 1))
+        jc_fail "$name carries a valid release signature, but is not that artefact: $mismatch"
+        continue
+      fi
+      if [ -n "$build_root" ]; then
+        local_file=$(jc_planned_path "$build_root" "$module" "$version" "$name")
+        if [ ! -f "$local_file" ]; then
+          jc_fail "no build output to compare $name with: $local_file"
+        elif [ "$(jc_sha256 "$directory/$name")" != "$(jc_sha256 "$local_file")" ]; then
+          jc_fail "the registry serves other bytes than this run built: $name"
+        else
+          bound=$((bound + 1))
+          # The build keeps the signature beside the file when the signing plugin attached it there.
+          if [ -f "$local_file.asc" ] && [ "$(jc_sha256 "$directory/$name.asc")" != "$(jc_sha256 "$local_file.asc")" ]; then
+            jc_fail "the registry serves another signature than this run made: $name.asc"
+          fi
+        fi
+        if [ -n "$written" ]; then
+          printf '%s  %s\n%s  %s\n' "$(jc_sha256 "$directory/$name")" "$entry" \
+            "$(jc_sha256 "$directory/$name.asc")" "$entry.asc" >>"$written.part"
+        fi
+      elif [ -n "$manifest" ]; then
+        expected=$(jc_manifest_sha256 "$manifest" "$entry")
+        if [ -z "$expected" ]; then
+          jc_fail "the manifest $manifest does not list $entry"
+        elif [ "$expected" != "$(jc_sha256 "$directory/$name")" ]; then
+          jc_fail "the registry serves other bytes than the release manifest lists: $name"
+        elif [ "$(jc_manifest_sha256 "$manifest" "$entry.asc")" != "$(jc_sha256 "$directory/$name.asc")" ]; then
+          jc_fail "the registry serves another signature than the release manifest lists: $name.asc"
+        else
+          bound=$((bound + 1))
+        fi
+      fi
+      if [ -n "$compare_base" ]; then
+        compared=$((compared + 1))
+        jc_same_bytes "$directory/$name" "$compare_base/$JC_GROUP_PATH/$module/$version/$name" "$name"
+      fi
+    done
+  done
+  jc_say ""
+  jc_say "$checked files checked (POM, jar, sources, Javadoc and SBOMs): $missing missing or unsigned, $unverified not verified against $(jc_release_key_description), $foreign signed but not the artefact of their path."
+  if [ -n "$build_root" ]; then
+    jc_say "$bound of $checked files equal the build output of this run (SHA-256)."
+  elif [ -n "$manifest" ]; then
+    jc_say "$bound of $checked files and their signatures equal the release manifest $manifest (SHA-256)."
+  else
+    jc_say "Signatures and coordinates only: without --manifest nothing binds the files to the bytes of the release build; the Javadoc jar of another module of the same version, or a file of a second signing run, would pass."
+  fi
+  if [ -n "$compare_base" ]; then
+    jc_say "$compared files compared byte for byte with $compare_base."
+  fi
+  if [ -n "$written" ]; then
+    if [ "$JC_CHECK_FAILURES" -eq 0 ]; then
+      mv "$written.part" "$written"
+      jc_say "Release manifest: $written - keep it with the release; scripts/deploy-jsentinel.sh --verify-published $version --manifest <copy> compares against it later."
+    else
+      rm -f "$written.part"
+    fi
+  fi
+  jc_warn_fingerprint_source
 }
