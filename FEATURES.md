@@ -1118,6 +1118,21 @@ Argon2id), und der Build blieb grün.
 | `scripts/gate.sh` | `preflight` schlägt bei abweichenden Versionsangaben fehl; die Stufe `skills` meldet abweichende installierte Kopien als WARN |
 | `deploy-jsentinel.sh`, `clean-bundle-for-central.sh` | Verweigern ein Release, solange Versionsangaben oder installierte Kopien abweichen |
 
+### Release-Skripte, BOM und Prüf-Workflows: Lieferkette (seit V00.87.00)
+
+Seit **V00.87.00** (SC154 bis SC158) binden die Release-Skripte und die
+Workflows ihr Ergebnis enger an den signierten Stand.
+
+| Baustein | Zweck |
+|---|---|
+| `jCustos-bom` | Verwaltet die Fixture-Module `jCustos-test`, `jCustos-test-oidc`, `jCustos-events-testkit` und `jCustos-persistence-testkit` mit `<scope>test</scope>`; eine Deklaration ohne Scope bringt die Fakes, den Stub-Identity-Provider und JUnit nicht mehr auf den Laufzeit-Klassenpfad (SC154, schließt SA39 ab) |
+| `scripts/lib/reactor.py check-bom` | Gate-Stufe `bom`: ein mit der Eigenschaft `jcustos.fixture` markiertes Modul muss im Scope `test` verwaltet sein, jeder andere Eintrag trägt keinen Scope; `--root <dir>` prüft eine Kopie des Reaktors (SC154) |
+| `.forgejo/workflows/*.yml`, Schritt „Check out the commit“ | Holt den Ereignis-Commit `GITHUB_SHA` per Objekt-Id und schlägt fehl, wenn er einen anderen Commit auschecken würde; der Status eines Laufs gehört damit zum geprüften Commit (SC155) |
+| `clean-bundle-for-central.sh` | Gibt das Upload-Rezept für das Central-Portal so aus, dass das User-Token `curl` über stdin erreicht (`Authorization: Bearer`), nie als Argument (SC156) |
+| `scripts/gate.sh`, Stufe `preflight` | Schlägt fehl, wenn ein `curl`-Aufruf unter `scripts/` eine Zugangsangabe als Argument übergibt (`--user`, `-u`, `CENTRAL_PASSWORD`; SC156) |
+| `deploy-jsentinel.sh` (Release), `clean-bundle-for-central.sh` | Verweigern ein Release mit Maven- oder JVM-Optionen aus der Umgebung (`MAVEN_OPTS`, `MAVEN_ARGS`, `MAVEN_DEBUG_OPTS`, `MAVEN_MAIN_CLASS`, `MAVEN_CONFIG`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `JDK_JAVAC_OPTIONS`, `_JAVA_OPTIONS`, `MVNW_REPOURL`, `MAVEN_USER_HOME`), mit Maven-Argumenten nach `--` oder solange `~/.m2/extensions.xml`, `~/.m2/maven-user.properties`, `~/.m2/maven.properties`, `~/.m2/maven-system.properties` oder `~/.m2/toolchains.xml` vorhanden ist (unter `HOME` und unter `user.home` des JDK, Entscheidung SC157-D2); der Build läuft mit einer Allow-List (`env -i`), `MAVEN_SKIP_RC=true` und einer frisch geladenen, gegen `distributionSha256Sum` geprüften Maven-Distribution (SC157, Entscheidung SC157-D1) |
+| `deploy-jsentinel.sh` (Release), `clean-bundle-for-central.sh`, `build-relocation-bundle.sh` | Verweigern einen Vertrauensanker aus `JCUSTOS_RELEASE_KEY_FINGERPRINT`, auch im Probelauf; `--verify-published` nimmt ihn mit Warnung an und nennt die Herkunft des Schlüssels (SC158, Entscheidung SC158-D1) |
+
 ### OIDC-Skill: Client-Secret nur zur Laufzeit (seit V00.84.30)
 
 Seit **V00.84.30** (SB36, CWE-798, CWE-540) schreibt der Skill `jcustos-vaadin-oidc` das

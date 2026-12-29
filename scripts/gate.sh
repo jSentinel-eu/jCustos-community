@@ -39,7 +39,9 @@
 #                    per job, no expression in a script, the job token named
 #                    only in a step that does not build and unset at the start
 #                    of every script, the build started with exec
-#                    (scripts/workflow-policy.py, SA44-F). Reports WARN while
+#                    (scripts/workflow-policy.py, SA44-F), no curl command of
+#                    scripts/ hands a credential over as an argument (--user,
+#                    -u, CENTRAL_PASSWORD; SC156). Reports WARN while
 #                    decisions
 #                    of the maintainer are still open in the published
 #                    documents (contact address, release key and so on)
@@ -60,7 +62,9 @@
 #                    is installed
 #   bom              jCustos-bom has the reactor's version and output timestamp
 #                    and manages exactly the publishable modules (the BOM has no
-#                    parent, so Maven itself does not tie it to the reactor)
+#                    parent, so Maven itself does not tie it to the reactor);
+#                    the fixture modules (property jcustos.fixture) in test
+#                    scope, every other entry without a scope (SC154)
 #   build            clean reactor build with all tests (mvnw clean verify)
 #   enforcer         the rules against vulnerable Jackson and Vaadin
 #                    versions, foreign repositories, unversioned plugins,
@@ -182,6 +186,8 @@ record() {
 
 jc_say "jCustos community gate: version $VERSION, commit $(jc_head_commit)$(jc_tree_is_clean || printf ' with local changes')"
 jc_say "Mode: $([ "$OFFLINE" = true ] && printf 'offline' || printf 'online'), logs in $GATE_DIR"
+# SC158: the published documents are checked against the pinned key whatever the shell says.
+jc_warn_fingerprint_source
 
 # --- preflight ---------------------------------------------------------------
 begin preflight
@@ -236,6 +242,14 @@ if ! grep -q -E '^[[:space:]]*proxy_set_header X-Forwarded-For ' "$REVERSE_PROXY
   problems=$((problems + 1))
   jc_say "$REVERSE_PROXY_GUIDE: the nginx line 'proxy_set_header X-Forwarded-For ...' is missing (SB27)"
 fi
+# SC156 (CWE-214): a credential in the argument list of curl can be read by every local user
+# while the process starts. The scripts print and run curl commands; none may pass one that way.
+credential_arguments=$(jc_credentials_on_command_line scripts/*.sh scripts/lib/*.sh)
+if [ -n "$credential_arguments" ]; then
+  problems=$((problems + 1))
+  jc_say "curl commands that pass a credential as an argument (SC156):"
+  printf '%s\n' "$credential_arguments"
+fi
 # SB35 (CWE-1104): a skill names the jCustos release it is written for, and step 0 of every skill
 # compares that with the project. A version mark the bump of the release window missed would
 # make a current skill refuse current projects, or an old one pass as current.
@@ -249,7 +263,7 @@ if [ "$ignored_but_tracked" != 0 ]; then
   jc_say "$ignored_but_tracked tracked file(s) are covered by .gitignore:"
   git ls-files -ci --exclude-standard | head -20
 fi
-DETAIL="scripts parse and their tests pass, wrapper checksum set, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}, workflows conform"
+DETAIL="scripts parse and their tests pass, wrapper checksum set, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}, workflows conform, no credential on a curl command line"
 if [ "$problems" != 0 ]; then
   record preflight FAIL "$problems problem(s), see above"
 elif [ "$open_decisions" != 0 ]; then

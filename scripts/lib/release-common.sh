@@ -41,6 +41,18 @@ JC_SNAPSHOTS_URL="https://repo.jsentinel.eu/snapshots"
 # value then.
 JC_DEFAULT_RELEASE_KEY_FINGERPRINT="4CCCE751C38AD66AB1DC94D044A7EECD37010CF3"
 # ---------------------------------------------------------------------------
+# JCUSTOS_RELEASE_KEY_FINGERPRINT in the environment replaces the value above.
+# Up to 00.86.00 it did so without a word, and every message of the run then
+# called the foreign key "pinned" (SC158). Where the value comes from is kept:
+# the runs that sign refuse a value from the environment
+# (jc_require_tracked_release_key) - a new release key is introduced by
+# changing JC_DEFAULT_RELEASE_KEY_FINGERPRINT in a commit -, and
+# "deploy-jsentinel.sh --verify-published", which may check against another
+# key, warns (jc_warn_fingerprint_source) and names the source.
+JC_FINGERPRINT_FROM_ENVIRONMENT=false
+if [ -n "${JCUSTOS_RELEASE_KEY_FINGERPRINT:-}" ]; then
+  JC_FINGERPRINT_FROM_ENVIRONMENT=true
+fi
 JCUSTOS_RELEASE_KEY_FINGERPRINT="${JCUSTOS_RELEASE_KEY_FINGERPRINT:-$JC_DEFAULT_RELEASE_KEY_FINGERPRINT}"
 JCUSTOS_RELEASE_KEY_FINGERPRINT=$(printf '%s' "$JCUSTOS_RELEASE_KEY_FINGERPRINT" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
 
@@ -67,6 +79,153 @@ jc_fail() {
 }
 
 jc_reactor() { python3 "$JC_REPO_ROOT/scripts/lib/reactor.py" "$@"; }
+
+# --- build environment (security analysis 2026-12-22, SC157) -------------------
+
+# Environment variables that hand options to Maven, to its JVM, to javac or to
+# the wrapper's choice of Maven. None of them may reach a release build: what is
+# built and signed has to follow from the tag alone. MAVEN_DEBUG_OPTS reaches
+# the JVM command line even without --debug, MAVEN_MAIN_CLASS chooses the class
+# the launcher starts; MAVEN_CONFIG is not read by the launcher of
+# 4.0.0-rc-5, but by others. Kept in step with BUILD_ENVIRONMENT of the
+# enterprise scripts deploy-sensitive.sh and issue-licence.sh, whose test
+# requires every name of this list.
+JC_BUILD_ENVIRONMENT="MAVEN_OPTS MAVEN_ARGS MAVEN_DEBUG_OPTS MAVEN_MAIN_CLASS MAVEN_CONFIG JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS JDK_JAVAC_OPTIONS _JAVA_OPTIONS MVNW_REPOURL MAVEN_USER_HOME"
+
+# The only variables a release build receives (jc_release_maven). A list of
+# refused names is never complete; the allow-list closes the class. GNUPGHOME
+# and GPG_TTY are for the signing, JAVA_HOME chooses the JDK the build runs
+# with.
+JC_RELEASE_ENVIRONMENT="PATH HOME LANG LC_ALL LC_CTYPE TZ TMPDIR GNUPGHOME GPG_TTY JAVA_HOME"
+
+# Files of Maven's user configuration directory (maven.user.conf, which
+# conf/maven-system.properties of 4.0.0-rc-5 sets to ${user.home}/.m2) that the
+# launcher reads besides settings.xml: maven-system.properties,
+# maven-user.properties and maven.properties are included as system and user
+# properties - a user property works like a -D argument (maven.repo.local,
+# maven.repo.local.tail, gpg.executable) -, extensions.xml loads core
+# extensions, that is code, into the signing build, and toolchains.xml names
+# the JDK programs that plugins with toolchain support run. env -i does not keep
+# them out: Java takes user.home from the account database, not from HOME. A
+# release is refused while one of them exists (decision SC157-D2); kept in step
+# with USER_CONFIGURATION_FILES of the enterprise
+# scripts/lib/release-environment.sh.
+JC_USER_CONFIGURATION_FILES="extensions.xml maven-user.properties maven.properties maven-system.properties toolchains.xml"
+
+# A fresh directory for the Maven distribution of a release build, set by
+# jc_prepare_release_maven_home. The wrapper checks distributionSha256Sum only
+# when it downloads; a distribution already unpacked under ~/.m2/wrapper/dists
+# is run as it lies there (decision SC157-D1: a release build downloads it
+# afresh into this directory).
+JC_RELEASE_MAVEN_USER_HOME=""
+
+# user.home of the JVM a release build runs with: the JDK of JAVA_HOME or PATH,
+# started with the allow-listed environment of jc_release_maven. Prints nothing
+# when the JDK cannot be started.
+jc_release_user_home() {
+  jc_release_maven "${JAVA_HOME:+$JAVA_HOME/bin/}java" -XshowSettings:properties -version 2>&1 |
+    sed -n 's/^[[:space:]]*user\.home = //p' | head -1
+}
+
+# The directories Maven 4 may take as maven.user.conf, one per line: $HOME/.m2
+# and, when it differs, ${user.home}/.m2 of the release JVM. Returns 1 when
+# user.home cannot be determined.
+jc_user_configuration_directories() {
+  local user_home
+  user_home=$(jc_release_user_home)
+  if [ -n "${HOME:-}" ]; then
+    printf '%s/.m2\n' "$HOME"
+  fi
+  [ -n "$user_home" ] || return 1
+  if [ "$user_home" != "${HOME:-}" ]; then
+    printf '%s/.m2\n' "$user_home"
+  fi
+  return 0
+}
+
+# Refuses every variable of JC_BUILD_ENVIRONMENT that is set and not empty,
+# Maven arguments after "--" ($1: their number) and every file of
+# JC_USER_CONFIGURATION_FILES in a user configuration directory. In a dry run
+# the findings are reported and the run goes on.
+jc_check_build_environment() {
+  local extra="${1:-0}" variable outside=0 directories directory file
+  for variable in $JC_BUILD_ENVIRONMENT; do
+    if [ -n "${!variable:-}" ]; then
+      outside=$((outside + 1))
+      jc_fail "$variable is set; it would reach the release build from outside the tag (unset it)"
+    fi
+  done
+  if [ "$extra" -gt 0 ]; then
+    outside=$((outside + 1))
+    jc_fail "Maven arguments after -- would reach the release build from outside the tag"
+  fi
+  if ! directories=$(jc_user_configuration_directories); then
+    outside=$((outside + 1))
+    jc_fail "cannot determine user.home of the JDK the release build runs with, so its Maven user configuration cannot be checked"
+  fi
+  while IFS= read -r directory; do
+    [ -n "$directory" ] || continue
+    for file in $JC_USER_CONFIGURATION_FILES; do
+      if [ -e "$directory/$file" ] || [ -L "$directory/$file" ]; then
+        outside=$((outside + 1))
+        jc_fail "$directory/$file exists; Maven reads it into the release build from outside the tag (move it away for the release, SC157-D2)"
+      fi
+    done
+  done <<EOF
+$directories
+EOF
+  if [ "$outside" -eq 0 ]; then
+    jc_pass "no Maven or JVM options from the environment, the command line or the Maven user configuration ($(printf '%s' "$directories" | paste -sd ',' - | sed 's/,/, /g'): no $(printf '%s' "$JC_USER_CONFIGURATION_FILES" | sed 's/ /, /g'))"
+  fi
+  return 0
+}
+
+# Creates the empty, private directory $1 for the Maven distribution of a
+# release build and makes jc_release_maven hand it to the wrapper as
+# MAVEN_USER_HOME. The wrapper then downloads the distribution and refuses it
+# unless it matches distributionSha256Sum. ~/.m2/settings.xml and the local
+# repository are not affected: Maven reads them from ${user.home}/.m2.
+jc_prepare_release_maven_home() {
+  local directory="$1"
+  rm -rf "$directory"
+  (umask 077 && mkdir -p "$directory") || jc_die "cannot create $directory"
+  JC_RELEASE_MAVEN_USER_HOME="$directory"
+}
+
+# Runs "$@" - a release build - with the variables of JC_RELEASE_ENVIRONMENT
+# that are set, MAVEN_SKIP_RC=true (the mvn launcher would otherwise source
+# /usr/local/etc/mavenrc, /etc/mavenrc and ~/.mavenrc) and, after
+# jc_prepare_release_maven_home, MAVEN_USER_HOME; nothing else of the caller's
+# environment.
+jc_release_maven() {
+  local variable environment=()
+  for variable in $JC_RELEASE_ENVIRONMENT; do
+    if [ -n "${!variable:-}" ]; then
+      environment+=("$variable=${!variable}")
+    fi
+  done
+  if [ -n "$JC_RELEASE_MAVEN_USER_HOME" ]; then
+    environment+=("MAVEN_USER_HOME=$JC_RELEASE_MAVEN_USER_HOME")
+  fi
+  env -i ${environment[@]+"${environment[@]}"} MAVEN_SKIP_RC=true "$@"
+}
+
+# One line for logs and the manifest: what the release build receives.
+jc_release_environment_description() {
+  local variable names=""
+  for variable in $JC_RELEASE_ENVIRONMENT; do
+    if [ -n "${!variable:-}" ]; then
+      names="$names $variable"
+    fi
+  done
+  printf 'env -i with%s, MAVEN_SKIP_RC=true; Maven distribution %s' "$names" \
+    "$([ -n "$JC_RELEASE_MAVEN_USER_HOME" ] && printf 'downloaded afresh into %s and checked against distributionSha256Sum' "$JC_RELEASE_MAVEN_USER_HOME" || printf 'from ~/.m2/wrapper/dists')"
+}
+
+# The first line of "java -version" for the JDK a release build runs with.
+jc_release_java_version() {
+  "${JAVA_HOME:+$JAVA_HOME/bin/}java" -version 2>&1 | head -1
+}
 
 jc_require_tools() {
   local tool
@@ -163,12 +322,56 @@ jc_check_trust_anchor() {
     ;;
   *)
     if [ "${#JCUSTOS_RELEASE_KEY_FINGERPRINT}" -eq 40 ] || [ "${#JCUSTOS_RELEASE_KEY_FINGERPRINT}" -eq 64 ]; then
-      jc_pass "release signing key pinned: $JCUSTOS_RELEASE_KEY_FINGERPRINT"
+      if [ "$JC_FINGERPRINT_FROM_ENVIRONMENT" = true ]; then
+        jc_pass "release signing key pinned: $JCUSTOS_RELEASE_KEY_FINGERPRINT (from JCUSTOS_RELEASE_KEY_FINGERPRINT, not from scripts/lib/release-common.sh)"
+      else
+        jc_pass "release signing key pinned: $JCUSTOS_RELEASE_KEY_FINGERPRINT"
+      fi
     else
       jc_fail "the configured release key fingerprint has ${#JCUSTOS_RELEASE_KEY_FINGERPRINT} digits; expected 40 (or 64 for a v5 key)"
     fi
     ;;
   esac
+}
+
+# Where the trust anchor of this run comes from, for messages and the manifest.
+jc_release_key_source() {
+  if [ "$JC_FINGERPRINT_FROM_ENVIRONMENT" = true ]; then
+    printf 'from JCUSTOS_RELEASE_KEY_FINGERPRINT, not from scripts/lib/release-common.sh'
+  else
+    printf 'pinned in scripts/lib/release-common.sh'
+  fi
+}
+
+jc_release_key_description() {
+  printf '%s (%s)' "${JCUSTOS_RELEASE_KEY_FINGERPRINT:-not configured}" "$(jc_release_key_source)"
+}
+
+# A block on stderr when the trust anchor comes from the environment, so that
+# it is not lost in a long build log. Called at the start and at the end of a
+# run; prints nothing for the pinned value.
+jc_warn_fingerprint_source() {
+  [ "$JC_FINGERPRINT_FROM_ENVIRONMENT" = true ] || return 0
+  {
+    printf '%s\n' '************************************************************************'
+    printf 'WARNING: the release key fingerprint comes from the environment variable\n'
+    printf 'WARNING: JCUSTOS_RELEASE_KEY_FINGERPRINT, not from scripts/lib/release-common.sh:\n'
+    printf 'WARNING:   %s\n' "$JCUSTOS_RELEASE_KEY_FINGERPRINT"
+    printf 'WARNING: the script pins %s\n' "$JC_DEFAULT_RELEASE_KEY_FINGERPRINT"
+    printf 'WARNING: every signature of this run is checked against the value above.\n'
+    printf '%s\n' '************************************************************************'
+  } >&2
+}
+
+# A run that signs takes the release key from this file only (SC158, decision
+# SC158-D1). Consumers verify against the published key; a release signed with
+# another one is immutable on Maven Central and useless to them.
+jc_require_tracked_release_key() {
+  if [ "$JC_FINGERPRINT_FROM_ENVIRONMENT" = true ]; then
+    jc_fail "JCUSTOS_RELEASE_KEY_FINGERPRINT is set ($JCUSTOS_RELEASE_KEY_FINGERPRINT); a run that signs takes the release key from scripts/lib/release-common.sh only ($JC_DEFAULT_RELEASE_KEY_FINGERPRINT). Unset it; a new release key is introduced by changing JC_DEFAULT_RELEASE_KEY_FINGERPRINT in a commit"
+  else
+    jc_pass "the release key is the one pinned in scripts/lib/release-common.sh"
+  fi
 }
 
 # Prints the fingerprints gpg reports for a good signature: the key that made
@@ -254,10 +457,12 @@ docs/security/release-verification.md"
 # 00.86.00 nothing compared the table with the release:
 # 00.85.00 was published with a policy that called it unsupported.
 # SECURITY.md and every document in JC_RELEASE_KEY_DOCUMENTS also have to name
-# $JCUSTOS_RELEASE_KEY_FINGERPRINT, the key the scripts sign with and verify
+# $JC_DEFAULT_RELEASE_KEY_FINGERPRINT, the key the scripts sign with and verify
 # against (SA42): up to 00.86.00 nothing tied the published trust anchor to the
-# pinned value, so a change of either went unnoticed. Prints the script's
-# output; succeeds when every document passes.
+# pinned value, so a change of either went unnoticed. The pinned value, not a
+# JCUSTOS_RELEASE_KEY_FINGERPRINT from the environment, which would have made
+# the documents agree with whatever key the shell named (SC158). Prints the
+# script's output; succeeds when every document passes.
 jc_security_policy() {
   local version="$1" section document status=0 arguments=()
   while IFS= read -r section; do
@@ -266,10 +471,10 @@ jc_security_policy() {
 $JC_SECURITY_SECTIONS
 EOF
   python3 -I "$JC_REPO_ROOT/scripts/security-policy.py" "$JC_REPO_ROOT/SECURITY.md" --version "$version" \
-    --release-key "$JCUSTOS_RELEASE_KEY_FINGERPRINT" "${arguments[@]}" || status=1
+    --release-key "$JC_DEFAULT_RELEASE_KEY_FINGERPRINT" "${arguments[@]}" || status=1
   while IFS= read -r document; do
     python3 -I "$JC_REPO_ROOT/scripts/security-policy.py" "$JC_REPO_ROOT/$document" \
-      --release-key "$JCUSTOS_RELEASE_KEY_FINGERPRINT" || status=1
+      --release-key "$JC_DEFAULT_RELEASE_KEY_FINGERPRINT" || status=1
   done <<EOF
 $JC_RELEASE_KEY_DOCUMENTS
 EOF
@@ -279,7 +484,7 @@ EOF
 jc_check_security_policy() {
   local output
   if output=$(jc_security_policy "$1" 2>&1); then
-    jc_pass "SECURITY.md has its sections and a supported-versions table that is current for $1; it, README.md and docs/security/release-verification.md name the release key $JCUSTOS_RELEASE_KEY_FINGERPRINT"
+    jc_pass "SECURITY.md has its sections and a supported-versions table that is current for $1; it, README.md and docs/security/release-verification.md name the release key $JC_DEFAULT_RELEASE_KEY_FINGERPRINT"
   else
     jc_fail "SECURITY.md is incomplete or not current for $1, or a document does not name the release key: $(printf '%s' "$output" | paste -sd ';' -)"
   fi
@@ -296,6 +501,60 @@ jc_check_secret_scan() {
   else
     jc_fail "$(printf '%s' "$output" | paste -sd ';' -)"
   fi
+}
+
+# --- the Central upload (security analysis 2026-12-22, SC156) --------------------
+
+JC_CENTRAL_PUBLISHER_URL="https://central.sonatype.com/api/v1/publisher"
+
+# Prints the commands that upload bundle $1 as the user-managed deployment
+# jCustos-V$2 to the Central Portal, for the maintainer to paste into a shell
+# where CENTRAL_USER and CENTRAL_PASSWORD hold the user token. The token never
+# becomes an argument of a process that other local users can list: the
+# command substitution and printf run inside the shell (printf is a builtin),
+# base64 reads the token on standard input, and curl reads the header -
+# Authorization: Bearer <base64 of user:password>, as the Publisher API
+# documents it - as configuration from standard input (--config -). The
+# base64 value is a secret as well (it decodes to the password), so it never
+# appears in an option either. tr removes the line break GNU base64 inserts
+# after 76 characters; macOS has no "base64 -w0". The bundle path stands in
+# single quotes, a single quote inside it written as '\''.
+jc_central_upload_command() {
+  local bundle version="$2"
+  bundle=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+  cat <<EOF
+CENTRAL_AUTH=\$(printf '%s:%s' "\$CENTRAL_USER" "\$CENTRAL_PASSWORD" | base64 | tr -d '\n')
+printf 'header = "Authorization: Bearer %s"\n' "\$CENTRAL_AUTH" |
+  curl --fail-with-body --silent --show-error --config - \\
+    --request POST \\
+    --form 'bundle=@$bundle' \\
+    '$JC_CENTRAL_PUBLISHER_URL/upload?name=jCustos-V$version&publishingType=USER_MANAGED'
+unset CENTRAL_AUTH
+EOF
+}
+
+# Prints "file:line: command" for every command of the shell files "$@" that
+# runs curl and hands it a credential as an argument (SC156): the options
+# --user, --proxy-user or -u, or the variable CENTRAL_PASSWORD on the command
+# itself. Lines continued with a backslash count as one command; comments are
+# skipped. Prints nothing when every file is clean.
+jc_credentials_on_command_line() {
+  awk '
+    FNR == 1 { command = "" }
+    {
+      if (command == "") { first = FNR }
+      command = command $0
+    }
+    /\\$/ { sub(/\\+$/, " ", command); next }
+    {
+      if (command !~ /^[[:space:]]*#/ &&
+          command ~ /(^|[^A-Za-z0-9_.-])curl([^A-Za-z0-9_-]|$)/ &&
+          command ~ /(--user|--proxy-user|(^|[[:space:]])-u[[:space:]=]|CENTRAL_PASSWORD)/) {
+        print FILENAME ":" first ": " command
+      }
+      command = ""
+    }
+  ' "$@"
 }
 
 # --- Claude Code skills (security analysis 2026-12-02, SB35) ---------------------

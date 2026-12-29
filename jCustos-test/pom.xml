@@ -29,6 +29,16 @@
     this artifact as a test-scope dependency.
   </description>
 
+  <properties>
+    <!--
+      Marks a fixture module: test support that must never reach a runtime
+      class path. jCustos-bom manages every module with this mark in test
+      scope, and scripts/lib/reactor.py (gate stage bom) requires that
+      (SC154, completes SA39).
+    -->
+    <jcustos.fixture>true</jcustos.fixture>
+  </properties>
+
   <dependencies>
     <dependency>
       <groupId>eu.jsentinel</groupId>
@@ -49,7 +59,10 @@
       <version>${junit-jupiter.version}</version>
       <!--
         Override the grandparent's test-scope pin: this module needs
-        the Jupiter API at compile time for JCustosTestExtension.
+        the Jupiter API at compile time for JCustosTestExtension. That is
+        acceptable only because the module itself is a fixture: jCustos-bom
+        manages it in test scope (property jcustos.fixture, SC154), so the
+        API does not reach a consumer's runtime class path.
       -->
       <scope>compile</scope>
     </dependency>

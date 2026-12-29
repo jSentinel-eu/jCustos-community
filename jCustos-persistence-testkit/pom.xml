@@ -33,6 +33,16 @@
     the adapter.
   </description>
 
+  <properties>
+    <!--
+      Marks a fixture module: test support that must never reach a runtime
+      class path. jCustos-bom manages every module with this mark in test
+      scope, and scripts/lib/reactor.py (gate stage bom) requires that
+      (SC154, completes SA39).
+    -->
+    <jcustos.fixture>true</jcustos.fixture>
+  </properties>
+
   <dependencies>
     <dependency>
       <groupId>eu.jsentinel</groupId>
@@ -42,7 +52,9 @@
     <!--
       JUnit Jupiter API at compile scope so contract interfaces can
       declare @Test default methods. Mirrors the approach already used
-      by jCustos-test for its lifecycle extension.
+      by jCustos-test for its lifecycle extension. Acceptable only because
+      the module itself is a fixture that jCustos-bom manages in test scope
+      (property jcustos.fixture, SC154).
     -->
     <dependency>
       <groupId>org.junit.jupiter</groupId>

@@ -26,9 +26,20 @@
         below; keep them in step with the community parent.
       * Only eu.jsentinel entries belong into <dependencyManagement>, and
         neither properties nor imports that would leak into consumers.
+      * Fixture modules (marked with the property jcustos.fixture in their
+        own POM: jCustos-test, jCustos-test-oidc, jCustos-events-testkit and
+        jCustos-persistence-testkit) are managed with <scope>test</scope>;
+        every other entry carries no scope. Fake authentication and
+        authorisation services, a token-signing stub identity provider and
+        the JUnit engine must not reach a consumer's runtime class path
+        because a declaration without <scope> fell back to compile (SA39
+        step 2, SC154). A consumer that wants a fixture in another scope, for
+        example in a shared test-support module, declares that scope
+        explicitly.
       * scripts/gate.sh (stage bom) compares this POM with the reactor:
-        same version, same project.build.outputTimestamp, and exactly the
-        publishable modules of the root POM under <dependencyManagement>.
+        same version, same project.build.outputTimestamp, exactly the
+        publishable modules of the root POM under <dependencyManagement>,
+        and the scope rule above.
   -->
   <groupId>eu.jsentinel</groupId>
   <artifactId>jCustos-bom</artifactId>
@@ -123,6 +134,7 @@
         <groupId>eu.jsentinel</groupId>
         <artifactId>jCustos-test</artifactId>
         <version>${project.version}</version>
+        <scope>test</scope>
       </dependency>
       <dependency>
         <groupId>eu.jsentinel</groupId>
@@ -133,6 +145,7 @@
         <groupId>eu.jsentinel</groupId>
         <artifactId>jCustos-persistence-testkit</artifactId>
         <version>${project.version}</version>
+        <scope>test</scope>
       </dependency>
       <dependency>
         <groupId>eu.jsentinel</groupId>
@@ -208,6 +221,7 @@
         <groupId>eu.jsentinel</groupId>
         <artifactId>jCustos-events-testkit</artifactId>
         <version>${project.version}</version>
+        <scope>test</scope>
       </dependency>
       <dependency>
         <groupId>eu.jsentinel</groupId>
@@ -248,6 +262,7 @@
         <groupId>eu.jsentinel</groupId>
         <artifactId>jCustos-test-oidc</artifactId>
         <version>${project.version}</version>
+        <scope>test</scope>
       </dependency>
       <dependency>
         <groupId>eu.jsentinel</groupId>

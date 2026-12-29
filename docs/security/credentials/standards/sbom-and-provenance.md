@@ -78,6 +78,20 @@ resolved from Maven Central; `repo.jsentinel.eu` carries only the project's own
 artefacts. The test-only `webauthn4j-test` (authenticator emulators) brings
 `bcpkix-jdk18on`, held on the managed 1.86, and does not appear in the SBOM.
 
+### The BOM keeps the fixtures in test scope (SC154)
+
+`jCustos-bom` manages the jCustos modules with their version only, with one
+exception: the fixture modules `jCustos-test`, `jCustos-test-oidc`,
+`jCustos-events-testkit` and `jCustos-persistence-testkit` are managed with
+`<scope>test</scope>`. They carry fake authentication and authorisation
+services, a stub identity provider that signs real RS256 tokens and the JUnit
+Jupiter API in compile scope; a consumer that declared one of them without a
+scope received all of that on the runtime class path up to 00.86.00. A module
+counts as a fixture when its own POM sets the property `jcustos.fixture` to
+`true`; the gate's `bom` stage (`scripts/lib/reactor.py check-bom`) fails when
+a marked module is not managed in test scope or when any other entry carries a
+scope. The enterprise testkits carry the same mark for a later enterprise BOM.
+
 ### What the SBOM of the reactor does not show (SC032)
 
 The module SBOMs are generated inside the reactor, where the parent's own

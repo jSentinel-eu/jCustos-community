@@ -19,8 +19,11 @@
 # is the question of which key signs (security analysis 2026-11-10, SA42): it
 # signs with the pinned release key of scripts/lib/release-common.sh and
 # verifies every signature against it, instead of using whatever key gpg
-# considers the default. --dry-run generates the POMs and their checksums and
-# lists what would be signed, without signing and without writing a bundle.
+# considers the default. A JCUSTOS_RELEASE_KEY_FINGERPRINT in the environment
+# is refused, in a dry run as well (SC158): the bundle is signed with the key
+# pinned in scripts/lib/release-common.sh or not at all. --dry-run generates
+# the POMs and their checksums and lists what would be signed, without signing
+# and without writing a bundle.
 set -euo pipefail
 
 # shellcheck source=scripts/lib/release-common.sh
@@ -32,7 +35,9 @@ if [ "${1:-}" = "--dry-run" ]; then
 fi
 REPO_ROOT="$JC_REPO_ROOT"
 VERSION="${1:?usage: build-relocation-bundle.sh [--dry-run] <version>}"
+jc_warn_fingerprint_source
 jc_check_trust_anchor
+jc_require_tracked_release_key
 OLD_GROUP="com.svenruppert.jsentinel"
 OLD_GROUP_PATH="com/svenruppert/jsentinel"
 NEW_GROUP="eu.jsentinel"
@@ -138,9 +143,10 @@ done
 
 if [ "$JC_DRY_RUN" = true ]; then
     echo "Dry run finished: $total relocation POMs generated under $STAGING, nothing signed, no bundle written, $JC_CHECK_FAILURES check(s) failed."
+    jc_warn_fingerprint_source
     [ "$JC_CHECK_FAILURES" -eq 0 ] || exit 1
     exit 0
 fi
 
 ( cd "$STAGING" && zip -q -r "$BUNDLE" com )
-echo "Relocation bundle ready: $BUNDLE ($total relocation POMs, signed with $JCUSTOS_RELEASE_KEY_FINGERPRINT and checksummed)."
+echo "Relocation bundle ready: $BUNDLE ($total relocation POMs, signed with $(jc_release_key_description) and checksummed)."

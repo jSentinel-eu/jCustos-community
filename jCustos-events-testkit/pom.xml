@@ -32,6 +32,16 @@
     and inherits the full contract.
   </description>
 
+  <properties>
+    <!--
+      Marks a fixture module: test support that must never reach a runtime
+      class path. jCustos-bom manages every module with this mark in test
+      scope, and scripts/lib/reactor.py (gate stage bom) requires that
+      (SC154, completes SA39).
+    -->
+    <jcustos.fixture>true</jcustos.fixture>
+  </properties>
+
   <dependencies>
     <dependency>
       <groupId>eu.jsentinel</groupId>
@@ -39,7 +49,9 @@
       <version>${project.version}</version>
     </dependency>
 
-    <!-- Contract suites use @Test default methods, so the API is compile-scoped. -->
+    <!-- Contract suites use @Test default methods, so the API is compile-scoped.
+         Acceptable only because the module itself is a fixture that jCustos-bom
+         manages in test scope (property jcustos.fixture, SC154). -->
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter-api</artifactId>

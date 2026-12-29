@@ -118,7 +118,16 @@ stays valid, so earlier releases can still be verified.
 
 The same value is configured in `scripts/lib/release-common.sh`
 (`JC_DEFAULT_RELEASE_KEY_FINGERPRINT`); the release scripts sign with that key
-and refuse artefacts and tags signed with another one. From 00.87.00 on the
+and refuse artefacts and tags signed with another one. Up to 00.86.00 an
+environment variable `JCUSTOS_RELEASE_KEY_FINGERPRINT` replaced the value
+without a word, and every message of the run then called the other key
+"pinned". From 00.87.00 on every run that signs (`deploy-jsentinel.sh` for a
+release, `clean-bundle-for-central.sh`, `build-relocation-bundle.sh`) refuses
+the variable, in a dry run as well; a new release key is introduced by changing
+`JC_DEFAULT_RELEASE_KEY_FINGERPRINT` in a commit. Only
+`deploy-jsentinel.sh --verify-published` accepts it, to check a repository
+against another key, and then prints a warning at the start and at the end and
+names the source of the key in its messages (SC158). From 00.87.00 on the
 gate (`scripts/gate.sh`, stage `preflight`) and the release scripts also
 refuse a tree in which this page, `SECURITY.md` or `README.md` does not name
 that key (`scripts/security-policy.py --release-key`), so the published anchor
@@ -270,10 +279,38 @@ check and the whole build without signing, installing or uploading anything.
    empty directory and builds it into an empty local repository with strict
    checksums, takes the artefacts from that repository only, verifies every
    signature against the release key, writes and re-reads the checksums and
-   records tag, commit, tool versions and the SHA-256 of every file in
+   records tag, commit, tool versions, the release key with its source, the
+   build environment and the SHA-256 of every file in
    `target/central-publishing/central-bundle.manifest.txt`.
+   The build receives an allow-listed environment only - `env -i` with
+   `PATH`, `HOME`, the locale, `TZ`, `TMPDIR`, `GNUPGHOME`, `GPG_TTY` and
+   `JAVA_HOME` - and `MAVEN_SKIP_RC=true`, so `/usr/local/etc/mavenrc`,
+   `/etc/mavenrc` and `~/.mavenrc` are not read; the Maven distribution is
+   downloaded afresh into the work directory and checked against
+   `distributionSha256Sum` instead of being taken from `~/.m2/wrapper/dists`,
+   where the wrapper never checks it again. A release is refused while one of
+   `MAVEN_OPTS`, `MAVEN_ARGS`, `MAVEN_DEBUG_OPTS`, `MAVEN_MAIN_CLASS`,
+   `MAVEN_CONFIG`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`,
+   `JDK_JAVAC_OPTIONS`, `_JAVA_OPTIONS`, `MVNW_REPOURL` or `MAVEN_USER_HOME`
+   is set, or with Maven arguments after `--` (SC157, from 00.87.00 on). It
+   is also refused while one of `~/.m2/extensions.xml`,
+   `~/.m2/maven-user.properties`, `~/.m2/maven.properties`,
+   `~/.m2/maven-system.properties` or `~/.m2/toolchains.xml` exists, both in
+   `HOME` and in `user.home` of the JDK, which Java takes from the account
+   database rather than from `HOME` (decision SC157-D2): Maven 4 reads these
+   files as properties that act like `-D` arguments, as core extensions,
+   which are code inside the signing build, and as toolchains, and `env -i`
+   does not keep them out. What the machine still contributes:
+   `~/.m2/settings.xml` with its mirrors, proxies and profiles (the
+   properties of an active profile act like `-D` arguments as well), and the
+   JDK of `JAVA_HOME` or `PATH`. The signature check against the release key
+   cannot see a change made inside the build before signing; that is why
+   these channels are closed or named here.
 3. `scripts/deploy-jsentinel.sh` — the upload to `repo.jsentinel.eu`, under
-   the same preconditions and with the same profiles and key. After the upload
+   the same preconditions, environment rules and launcher settings as step 2
+   and with the same profiles and key; unlike step 2 it builds the working
+   tree at the tag against the maintainer's local repository
+   `~/.m2/repository`, not against an empty one. After the upload
    it fails if any uploaded file lacks an uploaded signature or a test jar was
    uploaded, and it fetches POM, jar and SBOM of every module back and
    verifies their signatures against the release key.
@@ -309,7 +346,10 @@ Not part of the process yet, and stated here so that nobody assumes it:
   runs the same script on push, pull request and nightly, but no runner
   executes it yet and it is not a required check of `develop`. The workflow
   uses no action and a container image pinned by digest, and names the job
-  token in the checkout step only. Forgejo puts that token into the
+  token in the checkout step only. The checkout step fetches the commit the
+  run was triggered for (`GITHUB_SHA`) by its object id and fails when it
+  would check out another one, so the status of a run belongs to the commit it
+  checked, also when the branch moved on before the checkout (SC155). Forgejo puts that token into the
   environment of every step as well, and on a push it can write to the
   repository (Forgejo documents it as read-only for pull requests from forks
   only), so every script begins by unsetting it and the build is started with

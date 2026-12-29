@@ -618,6 +618,13 @@ earlier 25.3 releases carry GHSA-g2p2-75pc-2pm6 (upload limits are not
 enforced for requests without a multipart body), GHSA-q4r3-45q2-2846,
 GHSA-hcrc-q55c-m29x and GHSA-4j9p-q6f9-vmwg.
 
+Since 00.87.00 the BOM manages the four fixture modules - `jCustos-test`,
+`jCustos-test-oidc`, `jCustos-events-testkit` and
+`jCustos-persistence-testkit` - with `<scope>test</scope>`, so a declaration
+without a scope keeps their fakes, the stub identity provider and JUnit off the
+runtime class path. A shared test-support module that needs one of them in
+compile scope declares `<scope>compile</scope>` explicitly.
+
 jCustos ships no SLF4J provider: the modules depend on `slf4j-api`
 only, and the logging backend (Log4j 2, Logback, …) is the
 application's to declare. Since 00.87.00 that also holds for what

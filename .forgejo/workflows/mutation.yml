@@ -65,9 +65,28 @@ jobs:
           GIT_CONFIG_KEY_0=http.extraHeader
           GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)"
           export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
-          git fetch -q --depth 1 origin "$GITHUB_REF"
+          # The status of the run belongs to GITHUB_SHA, so that is the commit
+          # to check, not what GITHUB_REF points to by the time of the fetch
+          # (SC155). Fetched by object id; only if the server refuses that,
+          # the ref is fetched, and a ref that has moved since the event fails
+          # the step instead of checking another commit.
+          case "$GITHUB_SHA" in
+          '' | *[!0-9a-f]*)
+            echo "GITHUB_SHA is not an object id: '$GITHUB_SHA'" >&2
+            exit 1
+            ;;
+          esac
+          if ! git fetch -q --depth 1 origin "$GITHUB_SHA"; then
+            echo "fetch of the event commit by object id refused; fetching $GITHUB_REF" >&2
+            git fetch -q --depth 1 origin "$GITHUB_REF"
+          fi
           git checkout -q --detach FETCH_HEAD
-          echo "checked out $(git rev-parse HEAD) for $GITHUB_REF"
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "ref moved: checked out $head for $GITHUB_REF, the event commit is $GITHUB_SHA" >&2
+            exit 1
+          fi
+          echo "checked out event commit $head for $GITHUB_REF"
 
       - name: Mutation testing
         run: |

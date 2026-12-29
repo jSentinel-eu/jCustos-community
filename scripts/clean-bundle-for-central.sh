@@ -9,9 +9,11 @@
 # without signatures. Maven Central is immutable, so the bundle is now tied to
 # the commit it claims to be (security analysis 2026-11-10, SA42):
 #
-#   1. Preconditions: release version, clean working tree, HEAD is the commit
-#      of tag v<version>, the tag is signed with the pinned release key (see
-#      scripts/lib/release-common.sh), the Maven wrapper pins its download,
+#   1. Preconditions: no Maven or JVM options from outside the tag (see
+#      below), release version, clean working tree, HEAD is the commit of tag
+#      v<version>, the tag is signed with the pinned release key (see
+#      scripts/lib/release-common.sh; a JCUSTOS_RELEASE_KEY_FINGERPRINT in the
+#      environment is refused, SC158), the Maven wrapper pins its download,
 #      SECURITY.md has no decision left open and marks the minor line of the
 #      version as the supported one, or, for a critical fix of an older line,
 #      as receiving critical fixes next to one newer supported line
@@ -27,6 +29,24 @@
 #      (target/release-<version>/local-repository), with strict checksums for
 #      everything Maven downloads. Only the library modules are built: the demos
 #      and their npm frontend build are not part of a release.
+#      The build gets an allow-listed environment only (env -i with PATH, HOME,
+#      the locale, TZ, TMPDIR, GNUPGHOME, GPG_TTY and JAVA_HOME, and
+#      MAVEN_SKIP_RC=true, so /usr/local/etc/mavenrc, /etc/mavenrc and
+#      ~/.mavenrc are not read), and a Maven distribution the wrapper downloads
+#      afresh into target/release-<version>/maven-user-home and checks against
+#      distributionSha256Sum (decision SC157-D1). A release is refused while one
+#      of MAVEN_OPTS, MAVEN_ARGS, MAVEN_DEBUG_OPTS, MAVEN_MAIN_CLASS,
+#      MAVEN_CONFIG, JAVA_TOOL_OPTIONS, JDK_JAVA_OPTIONS, JDK_JAVAC_OPTIONS,
+#      _JAVA_OPTIONS, MVNW_REPOURL or MAVEN_USER_HOME is set, with Maven
+#      arguments after "--" (SC157), or while one of ~/.m2/extensions.xml,
+#      ~/.m2/maven-user.properties, ~/.m2/maven.properties,
+#      ~/.m2/maven-system.properties or ~/.m2/toolchains.xml exists, in HOME
+#      and in user.home of the JDK (decision SC157-D2): Maven 4 reads them as
+#      -D-like properties, core extensions (code) and toolchains, and Java
+#      takes user.home from the account database, not from HOME. What the
+#      machine still contributes: ~/.m2/settings.xml (its mirrors, proxies and
+#      profiles apply, and the properties of an active profile act like -D
+#      arguments) and the JDK of JAVA_HOME or PATH.
 #   3. The artefacts are taken from that repository and from nowhere else. Per
 #      module the script requires POM, jar, sources, Javadoc (not empty) and the
 #      CycloneDX SBOM, and for every file a signature that verifies against the
@@ -43,6 +63,9 @@
 #
 # Usage:
 #   scripts/clean-bundle-for-central.sh [--dry-run] [--skip-tests] [<version>] [-- <maven arguments>]
+#
+#   Maven arguments after "--" are refused for a real run; a dry run reports
+#   them as a failed check and passes them on.
 #
 #   --dry-run     Performs every check and the complete build, but neither
 #                 signs nor installs nor writes a bundle. It builds with
@@ -68,6 +91,7 @@ usage() {
 SKIP_TESTS=false
 REQUESTED_VERSION=""
 MAVEN_EXTRA=()
+MAVEN_EXTRA_COUNT=0
 while [ $# -gt 0 ]; do
   case "$1" in
   --dry-run) JC_DRY_RUN=true ;;
@@ -79,6 +103,7 @@ while [ $# -gt 0 ]; do
   --)
     shift
     MAVEN_EXTRA=("$@")
+    MAVEN_EXTRA_COUNT=$#
     break
     ;;
   -*)
@@ -104,6 +129,9 @@ OUTPUT="$JC_REPO_ROOT/target/central-publishing"
 BUNDLE="$OUTPUT/central-bundle.zip"
 MANIFEST="$OUTPUT/central-bundle.manifest.txt"
 [ "$JC_DRY_RUN" = true ] && MANIFEST="$WORK/central-bundle.manifest.dry-run.txt"
+MAVEN_USER_HOME_DIRECTORY="$WORK/maven-user-home"
+
+jc_warn_fingerprint_source
 
 if [ "$JC_DRY_RUN" = true ]; then
   jc_say "DRY RUN: nothing is signed, installed or bundled."
@@ -111,6 +139,7 @@ fi
 
 # --- 1. preconditions -------------------------------------------------------
 jc_say "Preconditions for $JC_GROUP_ID $VERSION"
+jc_check_build_environment "$MAVEN_EXTRA_COUNT"
 if [ -n "$REQUESTED_VERSION" ] && [ "$REQUESTED_VERSION" != "$VERSION" ]; then
   jc_fail "requested version $REQUESTED_VERSION, but pom.xml is at $VERSION"
 fi
@@ -123,6 +152,7 @@ fi
 jc_check_clean_tree
 jc_check_head_is_tag "$TAG"
 jc_check_trust_anchor
+jc_require_tracked_release_key
 jc_check_tag_signature "$TAG"
 jc_check_no_open_decisions
 jc_check_security_policy "$VERSION"
@@ -144,6 +174,7 @@ fi
 # --- 2. clean export and build ---------------------------------------------
 rm -rf "$WORK"
 mkdir -p "$SOURCE" "$LOCAL_REPOSITORY" "$STAGING"
+jc_prepare_release_maven_home "$MAVEN_USER_HOME_DIRECTORY"
 
 if [ "$BOUND_TO_TAG" = true ]; then
   SOURCE_DESCRIPTION="git archive of tag $TAG"
@@ -179,9 +210,10 @@ fi
 MAVEN+=(${MAVEN_EXTRA[@]+"${MAVEN_EXTRA[@]}"})
 
 jc_say "Build:            ${MAVEN[*]}"
+jc_say "Environment:      $(jc_release_environment_description)"
 jc_say "Build log:        $BUILD_LOG"
 BUILD_STARTED=$(date +%s)
-if (cd "$SOURCE" && "${MAVEN[@]}") >"$BUILD_LOG" 2>&1; then
+if (cd "$SOURCE" && jc_release_maven "${MAVEN[@]}") >"$BUILD_LOG" 2>&1; then
   jc_pass "build succeeded in $(($(date +%s) - BUILD_STARTED)) s"
 else
   grep -E '^\[ERROR\]' "$BUILD_LOG" | head -20 || true
@@ -281,11 +313,14 @@ fi
   printf 'tag object:         %s\n' "$(jc_git rev-parse -q --verify "refs/tags/$TAG" 2>/dev/null || printf 'none')"
   printf 'commit:             %s\n' "$(jc_head_commit)"
   printf 'source:             %s\n' "$SOURCE_DESCRIPTION"
-  printf 'release key:        %s\n' "${JCUSTOS_RELEASE_KEY_FINGERPRINT:-not configured}"
+  printf 'release key:        %s\n' "$(jc_release_key_description)"
   printf 'output timestamp:   %s\n' "$(jc_reactor timestamp)"
   printf 'built (UTC):        %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-  printf 'java:               %s\n' "$(java -version 2>&1 | head -1)"
-  printf 'maven:              %s\n' "$(grep -m1 -E '^Apache Maven ' "$BUILD_LOG" || (cd "$SOURCE" && ./mvnw -v 2>/dev/null | grep -m1 -E '^Apache Maven '))"
+  printf 'java:               %s\n' "$(jc_release_java_version)"
+  printf 'java home:          %s\n' "${JAVA_HOME:-not set (java from PATH)}"
+  printf 'maven:              %s\n' "$(grep -m1 -E '^Apache Maven ' "$BUILD_LOG" || (cd "$SOURCE" && jc_release_maven ./mvnw -v 2>/dev/null | grep -m1 -E '^Apache Maven '))"
+  printf 'build environment:  %s\n' "$(jc_release_environment_description)"
+  printf 'build options:      %s\n' "$([ "$MAVEN_EXTRA_COUNT" -eq 0 ] && printf 'no build environment variables, no Maven user configuration files (SC157-D2), no Maven arguments after --' || printf '%s Maven argument(s) after -- (dry run only)' "$MAVEN_EXTRA_COUNT")"
   printf 'maven distribution: sha256 %s\n' "${WRAPPER_SUM:-not pinned}"
   printf 'tests:              %s\n' "$([ "$SKIP_TESTS" = true ] && printf 'skipped' || printf 'run')"
   printf 'modules:            %s\n' "$MODULE_COUNT"
@@ -301,6 +336,7 @@ if [ "$JC_DRY_RUN" = true ]; then
   jc_say "(file list: $MANIFEST)"
   jc_say ""
   jc_say "Dry run finished: $MODULE_COUNT modules, $FILE_COUNT files would be signed and bundled, $JC_CHECK_FAILURES check(s) failed."
+  jc_warn_fingerprint_source
   [ "$JC_CHECK_FAILURES" -eq 0 ] || exit 1
   exit 0
 fi
@@ -311,7 +347,7 @@ cat <<EOF
 Bundle ready:  $BUNDLE
 Manifest:      $MANIFEST
 Staged $FILE_COUNT files of $MODULE_COUNT modules from tag $TAG ($(jc_head_commit)),
-every signature verified against $JCUSTOS_RELEASE_KEY_FINGERPRINT.
+every signature verified against $(jc_release_key_description).
 
 Keep the manifest with the release; it is the record of what was uploaded.
 
@@ -321,9 +357,14 @@ Next steps:
   3. Upload the bundle above
   4. Wait for validation, then publish
 
-  Alternative (curl, user-managed deployment):
-    curl --request POST \\
-      --user "\$CENTRAL_USER:\$CENTRAL_PASSWORD" \\
-      --form bundle=@$BUNDLE \\
-      'https://central.sonatype.com/api/v1/publisher/upload?name=jCustos-V${VERSION}&publishingType=USER_MANAGED'
+  Alternative (curl, user-managed deployment): set CENTRAL_USER and
+  CENTRAL_PASSWORD from the file that holds the user token (do not type the
+  values, they would stay in the shell history), then paste:
+
+$(jc_central_upload_command "$BUNDLE" "$VERSION" | sed 's/^/    /')
+
+  The token reaches curl on standard input, never as an argument that other
+  local users could list. Poll the status of the deployment the same way:
+  the same header, POST to $JC_CENTRAL_PUBLISHER_URL/status?id=<deployment id>.
 EOF
+jc_warn_fingerprint_source

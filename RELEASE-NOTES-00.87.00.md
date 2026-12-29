@@ -3025,6 +3025,54 @@ SC112 describes the defect that SL202 removed: on a filesystem without the `posi
 | Enterprise | `WebhookPublisherConfig` calls `EndpointSecurity.requireHttps`, and the enterprise gate runs the script with `--edition enterprise` (see the enterprise release notes). |
 | Tests | `scripts/tests/test_single_definitions.py` (5 new): a copy behind a scheme constant with the method `requireSecureScheme` is reported under the https rule and the scheme check; the enterprise mode reports that copy and no missing home, passes a tree without copies and tolerates a redirect-URI comparison of the authorisation server; an unknown edition is a usage error. |
 
+### `jCustos-bom` manages the fixture modules in test scope (SC154, completes SA39, CWE-489, CWE-1104)
+
+| Area | Change |
+|---|---|
+| `jCustos-bom` | The entries of `jCustos-test`, `jCustos-test-oidc`, `jCustos-events-testkit` and `jCustos-persistence-testkit` carry `<scope>test</scope>`. Step 2 of SA39 had promised that and was never carried out; a consumer that declared a fixture without a scope received the fake authentication and authorisation services, the token-signing `StubIdentityProvider`, `MockClock` and the JUnit Jupiter API, params and engine on its runtime class path. Every other entry still carries no scope. |
+| Fixture modules | The four community fixtures and the enterprise testkits `jCustos-audit-integrity-testkit` and `jCustos-oauth2-server-testkit` mark themselves with the POM property `jcustos.fixture=true`. `jCustos-test-oidc` declares `junit-jupiter` in test scope: its main code does not use JUnit, and the aggregator without a scope was compile-scoped through the parent's management. |
+| `scripts/lib/reactor.py check-bom` (gate stage `bom`, Central pre-check) | Up to 00.86.00 the check refused every `<scope>` in the BOM and so blocked the correction. Now a module whose POM carries the mark must be managed with `<scope>test</scope>` (`<artifact>: fixture module must be managed with <scope>test</scope>`), any other entry with a scope is refused as before. The fixture set is read from the mark, so a new testkit cannot be missed. New option `--root <dir>` checks a copy of the reactor. |
+| Docs | Comment block of `jCustos-bom/pom.xml`; `README.md` (section on the BOM); `docs/security/credentials/standards/sbom-and-provenance.md` (new section); the JUnit comments of the three fixture POMs. |
+| Tests | `scripts/tests/test_reactor_bom.py` (6): the BOM of the reactor passes with four fixtures in test scope; a fixture without the scope or in compile scope is reported; a scope on `jCustos-core` is reported; a new marked module without the scope is reported; a module that loses its mark may no longer carry a scope. Against the check of 00.86.00 all six fail. |
+
+### The CI checkout is bound to the event commit (SC155, CWE-367, CWE-345)
+
+| Area | Change |
+|---|---|
+| `.forgejo/workflows/verify.yml`, `mutation.yml`, `dependency-updates.yml` (and both workflows of the enterprise edition) | The step "Check out the commit" fetched the tip of `GITHUB_REF`, while Forgejo attaches the status of the run to `GITHUB_SHA`. A branch that moved between the event and the fetch, or a re-run of an old run, had the gate's result of one commit reported for another. The step now fetches `GITHUB_SHA` by its object id, falls back to the ref only when the server refuses that, and fails when the commit it checked out is not the event commit (also for a commit that is gone after a force push, and for a `GITHUB_SHA` that is no object id). |
+| Maintainer TODO | Confirm on `git.jsentinel.eu` that a fetch by object id is allowed and which commit `GITHUB_SHA` names for `pull_request`, before the workflow becomes a required check (SA44-F). |
+| Docs | Header of both `verify.yml`; `docs/security/release-verification.md`. |
+| Tests | `scripts/tests/test_checkout_step.py` (5, identical in both editions): the script of the step is read from every workflow and run with bash against a bare repository behind a `file://` URL - the event commit is checked out although the branch moved on; an event commit the server cannot hand out and a `GITHUB_SHA` that is no object id fail the step; an unmoved branch passes. Against the workflows of 00.86.00 three of these fail. |
+
+### The Central upload recipe keeps the token off the command line (SC156, CWE-214, CWE-522)
+
+| Area | Change |
+|---|---|
+| `scripts/clean-bundle-for-central.sh` | The printed recipe ran `curl --user "$CENTRAL_USER:$CENTRAL_PASSWORD"`, which puts the Central Portal user token into an argument list every local user can read while curl starts, and it left the bundle path unquoted. The new recipe (`jc_central_upload_command` in `scripts/lib/release-common.sh`) builds `Authorization: Bearer <base64 of user:password>`, as the Publisher API documents it, inside the shell and hands it to curl as configuration on standard input (`--config -`); the path is quoted. |
+| `scripts/gate.sh`, stage `preflight` | New check `jc_credentials_on_command_line`: fails when a curl command of `scripts/` passes `--user`, `--proxy-user`, `-u` or `CENTRAL_PASSWORD` as an argument (continuation lines count as one command). |
+| Process | The release runbook (sections 7.6 and 7.7) uploads and polls with a short-lived curl configuration file of mode 600. |
+| Tests | `scripts/tests/test_release_scripts.py`, `CentralUploadRecipeTest` (4): the recipe printed by the library uploads a bundle from a path with a space to a loopback HTTP server through the real curl; a pass-through curl first on the `PATH` records the argument vector, which holds neither the password nor its base64 form nor `--user`; the server receives the bearer header and the bundle. The gate check finds the old recipe and passes the scripts of this repository. |
+
+### Release builds refuse Maven and JVM options from outside the tag (SC157, CWE-15, CWE-426, decisions SC157-D1, SC157-D2)
+
+| Area | Change |
+|---|---|
+| `scripts/deploy-jsentinel.sh` (release versions), `scripts/clean-bundle-for-central.sh` | The signing build took `MAVEN_OPTS`, `JAVA_TOOL_OPTIONS`, `~/.mavenrc` and Maven arguments after `--` along unchecked, so an agent or a stale profiler setting could change the bytes before they were signed; the signature check afterwards cannot see that. A release is now refused, as the first precondition, while one of `MAVEN_OPTS`, `MAVEN_ARGS`, `MAVEN_DEBUG_OPTS`, `MAVEN_MAIN_CLASS`, `MAVEN_CONFIG`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `JDK_JAVAC_OPTIONS`, `_JAVA_OPTIONS`, `MVNW_REPOURL` or `MAVEN_USER_HOME` is set, with Maven arguments after `--`, or while one of `~/.m2/extensions.xml`, `~/.m2/maven-user.properties`, `~/.m2/maven.properties`, `~/.m2/maven-system.properties` or `~/.m2/toolchains.xml` exists - in `HOME` and in `user.home` of the JDK, which Java takes from the account database, not from `HOME` (decision SC157-D2; a dry run reports all of them). Maven 4.0.0-rc-5 reads these files as properties that act like `-D` arguments (`maven.repo.local`, `maven.repo.local.tail`, `gpg.executable`), as core extensions, which are code inside the signing build, and as toolchains; `env -i` does not keep them out. The build itself runs with `env -i` and an allow-list (`PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `TMPDIR`, `GNUPGHOME`, `GPG_TTY`, `JAVA_HOME`), `MAVEN_SKIP_RC=true` and a Maven distribution the wrapper downloads afresh into a private directory and checks against `distributionSha256Sum` (decision SC157-D1; an unpacked distribution under `~/.m2/wrapper/dists` is never checked again). What the machine still contributes is named in both script headers: `~/.m2/settings.xml` (mirrors, proxies, and profiles whose properties act like `-D` arguments), the local repository `~/.m2/repository` for `deploy-jsentinel.sh`, and the JDK of `JAVA_HOME` or `PATH`. Snapshot deploys are unchanged. |
+| `scripts/lib/release-common.sh` | New: `JC_BUILD_ENVIRONMENT`, `JC_RELEASE_ENVIRONMENT`, `JC_USER_CONFIGURATION_FILES`, `jc_check_build_environment`, `jc_release_user_home`, `jc_user_configuration_directories`, `jc_prepare_release_maven_home`, `jc_release_maven`, `jc_release_environment_description`, `jc_release_java_version`. |
+| Manifest | `central-bundle.manifest.txt` records the JDK home, the build environment and that no Maven arguments were passed. |
+| Enterprise | `deploy-sensitive.sh` and `issue-licence.sh` also refuse `MAVEN_DEBUG_OPTS`, `MAVEN_MAIN_CLASS` and `MAVEN_CONFIG` (`deploy-sensitive.sh` also `JDK_JAVAC_OPTIONS`), and the enterprise release build runs with the same allow-list and refuses the same Maven user configuration files (see the enterprise release notes). |
+| Docs | Headers of both scripts; `docs/security/release-verification.md`. |
+| Tests | `scripts/tests/test_release_scripts.py`, `BuildEnvironmentTest` (10): each of the eleven variables and two kinds of `--` arguments stop both scripts before the build; each of the five user configuration files (a malformed `extensions.xml` or `toolchains.xml`, a properties file that would switch `maven.repo.local`) stops both scripts before the build, and a dry run reports all five but not `settings.xml`; the directories checked are `$HOME/.m2` and `.m2` below the home directory of the account even when `HOME` points elsewhere, and a JDK whose `user.home` cannot be read fails the check; a snapshot keeps its `--` arguments; `jc_release_maven` passes the allow-list, `MAVEN_SKIP_RC=true` and the fresh wrapper home and nothing else; with a `~/.mavenrc` that leaves a marker, the Maven 4 launcher writes it when started directly and does not when started through `jc_release_maven`; the documents name what still reaches the build. |
+
+### A release key from the environment is named, warned about and refused for signing (SC158, CWE-15, decision SC158-D1)
+
+| Area | Change |
+|---|---|
+| `scripts/lib/release-common.sh` | `JCUSTOS_RELEASE_KEY_FINGERPRINT` replaced the pinned trust anchor without a word, and every message, the manifest and the closing lines then confirmed the other key as "pinned". The library now records the source (`JC_FINGERPRINT_FROM_ENVIRONMENT`): `jc_check_trust_anchor` marks a value from the environment, `jc_warn_fingerprint_source` prints a warning block on stderr, `jc_release_key_description` names key and source, and `jc_require_tracked_release_key` refuses the variable. `jc_security_policy` compares the published documents with the pinned value instead of the environment. |
+| `deploy-jsentinel.sh` (release), `clean-bundle-for-central.sh`, `build-relocation-bundle.sh` | Refuse the variable, in a dry run as well, and warn at the start and at the end of the run. `deploy-jsentinel.sh --verify-published` still accepts it to check against another key, warns and names the source in its summary. |
+| Docs | Script headers; `docs/security/release-verification.md` (the promise "the release scripts sign with that key" holds again). |
+| Tests | `scripts/tests/test_release_scripts.py`, `TrustAnchorTest` (7), with real gpg and a throw-away Ed25519 key: a foreign signature is accepted only under the warning; the variable is named, warned about and refused by the library, by both release scripts and by the relocation bundle even in a dry run (no `.asc` written); the documents are checked against the pinned key whatever the variable says. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -3258,6 +3306,9 @@ maintainer's confirmation:
 | SC109-D1 (`6a34fecc`) | How are the retired recovery codes of an account and the frequency of new generations bounded? | (a) The recovery-code view keeps one retired generation per account, the other purposes are unchanged; a new attempt type `RECOVERY_CODE_GENERATION` with 3 (delay) / 6 (block) per user name and hour, opted in with `withAbuseDetection` (recommended, proposed) |
 | SC110-D1 (`0b653636`) | Where does the bounded session store take the absolute lifetime from that ends the retention of a revocation? | (a) From the registered session policy at runtime, with five minutes of grace and the 30 days as a fallback; a quota of 64 records per account (recommended, proposed) |
 | SC079-D1 (`184fd7c6`) | Where is the security-version drift of a REST session checked when no `RestJCustosVersionFilter` is in the chain? | (c) In `RestAuthorizationFilter` and `RestAuthenticationFilter` themselves, after revocation and lifetime; the version filter stays optional (recommended, proposed) |
+| SC157-D1 (`a04266c2`) | How is the Maven distribution the wrapper has already unpacked secured for a release build? | (a) The wrapper downloads it afresh into a private directory and checks it against `distributionSha256Sum` (recommended, proposed) |
+| SC157-D2 (`81f7e0b8`) | How is Maven's user configuration below `~/.m2` kept away from the release build? | (a) A release is refused while `extensions.xml`, `maven-user.properties`, `maven.properties`, `maven-system.properties` or `toolchains.xml` exists there, in `HOME` and in `user.home` of the JDK (recommended, proposed) |
+| SC158-D1 (`c7e9bb2d`) | How do the signing community release runs treat a fingerprint from `JCUSTOS_RELEASE_KEY_FINGERPRINT`? | (a) Refused, in a dry run as well; only `--verify-published` accepts it, with a warning (recommended, proposed) |
 
 ## Upgrading
 
@@ -5392,3 +5443,23 @@ deploying, check:
   soon as envelopes have left - otherwise the SSE bridge of the enterprise edition starts a stream
   without `Last-Event-ID` at the wrong position and sends no `replay-gap` frame.
   `InMemoryEnvelopeStore()` stays unbounded; use `InMemoryEnvelopeStore(int)` in production.
+- **`jCustos-bom` and the fixture modules (SC154), dependency change.** The BOM manages
+  `jCustos-test`, `jCustos-test-oidc`, `jCustos-events-testkit` and `jCustos-persistence-testkit`
+  in test scope. A project that declares one of them without a scope now gets it in test scope,
+  which is what the modules are for. A shared test-support module that deliberately depends on a
+  fixture in compile scope, so that its own users receive it, must declare
+  `<scope>compile</scope>` explicitly; otherwise its users lose the fixture. A scope managed by an
+  imported BOM can also apply to transitive occurrences, so check `mvn dependency:tree` of such a
+  module after the upgrade. `jCustos-test-oidc` no longer brings JUnit Jupiter in compile scope;
+  declare `junit-jupiter` in your own test scope as usual.
+- **Release scripts (SC157, SC158), maintainers only.** `deploy-jsentinel.sh` for a release and
+  `clean-bundle-for-central.sh` no longer accept Maven arguments after `--` or any of the Maven
+  and JVM option variables named under SC157 above, and every run that signs refuses
+  `JCUSTOS_RELEASE_KEY_FINGERPRINT`. Both also refuse a release while `~/.m2/extensions.xml`,
+  `~/.m2/maven-user.properties`, `~/.m2/maven.properties`, `~/.m2/maven-system.properties` or
+  `~/.m2/toolchains.xml` exists (SC157-D2), below `HOME` and below the home directory of the
+  account; move such files aside for the release, a dry run lists them.
+  Unset the variables before a release; a new release key is introduced by changing
+  `JC_DEFAULT_RELEASE_KEY_FINGERPRINT` in `scripts/lib/release-common.sh` in a commit. The first
+  release build after the upgrade downloads the Maven distribution (about 10 MB) into its work
+  directory.

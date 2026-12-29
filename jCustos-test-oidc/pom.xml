@@ -25,6 +25,16 @@
   <name>jCustos OIDC Test Infrastructure</name>
   <description>V00.79 opt-in test-helper module: StubIdentityProvider (a JDK HttpServer serving discovery / jwks / token / userinfo and signing real ID tokens), MockClock and OIDC integration-test helpers. Not for the production classpath.</description>
 
+  <properties>
+    <!--
+      Marks a fixture module: test support that must never reach a runtime
+      class path. jCustos-bom manages every module with this mark in test
+      scope, and scripts/lib/reactor.py (gate stage bom) requires that
+      (SC154, completes SA39).
+    -->
+    <jcustos.fixture>true</jcustos.fixture>
+  </properties>
+
   <dependencies>
     <dependency>
       <groupId>eu.jsentinel</groupId>
@@ -51,9 +61,16 @@
       <artifactId>jCustos-propagation-oidc</artifactId>
       <version>${project.version}</version>
     </dependency>
+    <!--
+      Test scope (SC154): the main code of this module does not use JUnit.
+      Without a scope the aggregator was compile-scoped (the parent manages it
+      without one) and brought the Jupiter API, params and engine onto the
+      class path of every consumer.
+    -->
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
     </dependency>
   </dependencies>
 

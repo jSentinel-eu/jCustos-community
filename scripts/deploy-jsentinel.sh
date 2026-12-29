@@ -14,7 +14,28 @@
 #     is the commit of the signed tag v<version>, with the profiles
 #     _release_prepare (sources, Javadoc, SBOM, no snapshot dependencies) and
 #     _release_sign-artifacts, signed with the pinned release key (see
-#     scripts/lib/release-common.sh).
+#     scripts/lib/release-common.sh). A JCUSTOS_RELEASE_KEY_FINGERPRINT in the
+#     environment is refused for a release (SC158); --verify-published accepts
+#     it to check against another key and then warns.
+#   * Options from outside the tag are kept away from the release build
+#     (SC157): a release is refused while one of MAVEN_OPTS, MAVEN_ARGS,
+#     MAVEN_DEBUG_OPTS, MAVEN_MAIN_CLASS, MAVEN_CONFIG, JAVA_TOOL_OPTIONS,
+#     JDK_JAVA_OPTIONS, JDK_JAVAC_OPTIONS, _JAVA_OPTIONS, MVNW_REPOURL or
+#     MAVEN_USER_HOME is set, with Maven arguments after "--", or while one of
+#     ~/.m2/extensions.xml, ~/.m2/maven-user.properties, ~/.m2/maven.properties,
+#     ~/.m2/maven-system.properties or ~/.m2/toolchains.xml exists - in HOME
+#     and in user.home of the JDK, which Java takes from the account database,
+#     not from HOME (decision SC157-D2): Maven 4 reads them as -D-like
+#     properties, core extensions (code) and toolchains. The build runs with an
+#     allow-listed environment (env -i with PATH, HOME, the locale, TZ,
+#     TMPDIR, GNUPGHOME, GPG_TTY and JAVA_HOME) and MAVEN_SKIP_RC=true, so
+#     ~/.mavenrc and /etc/mavenrc are not read, and with a Maven distribution
+#     the wrapper downloads afresh into a private temporary directory and
+#     checks against distributionSha256Sum (decision SC157-D1). What the
+#     machine still contributes: ~/.m2/settings.xml (deploy credentials,
+#     mirrors, proxies, and profiles, whose properties apply like -D
+#     arguments), the local repository ~/.m2/repository this script builds
+#     against, and the JDK of JAVA_HOME or PATH.
 #   * After the upload the log is checked: every uploaded file needs an
 #     uploaded .asc, and no test jar may have left the machine. Then POM, jar
 #     and SBOM of every module are fetched back from the registry and their
@@ -44,7 +65,7 @@
 # a second pass would make the registry answer 409 for a release.
 #
 # Usage:
-#   scripts/deploy-jsentinel.sh [--dry-run] [-- <maven arguments>]
+#   scripts/deploy-jsentinel.sh [--dry-run] [-- <maven arguments, snapshots only>]
 #   scripts/deploy-jsentinel.sh --verify-published [<version>]
 #   scripts/deploy-jsentinel.sh --check-log <maven log>
 #
@@ -58,6 +79,9 @@
 #                       the signatures against the pinned release key.
 #                       JCUSTOS_VERIFY_BASE_URL selects another repository,
 #                       for example https://repo.maven.apache.org/maven2.
+#                       JCUSTOS_RELEASE_KEY_FINGERPRINT checks against another
+#                       key instead of the pinned one, with a warning; only
+#                       this mode accepts it.
 #   --check-log         Uploads nothing. Repeats the check of a deploy log:
 #                       every uploaded file needs an uploaded .asc, and no test
 #                       artefact may have been uploaded.
@@ -77,6 +101,7 @@ MODE=deploy
 REQUESTED_VERSION=""
 CHECK_LOG=""
 MAVEN_EXTRA=()
+MAVEN_EXTRA_COUNT=0
 while [ $# -gt 0 ]; do
   case "$1" in
   --dry-run) JC_DRY_RUN=true ;;
@@ -97,6 +122,7 @@ while [ $# -gt 0 ]; do
   --)
     shift
     MAVEN_EXTRA=("$@")
+    MAVEN_EXTRA_COUNT=$#
     break
     ;;
   -*)
@@ -109,6 +135,7 @@ while [ $# -gt 0 ]; do
 done
 
 jc_require_tools git python3 shasum java
+jc_warn_fingerprint_source
 VERSION=$(jc_reactor version)
 MODULES="$JC_PARENT_ARTIFACT
 $(jc_reactor libraries)"
@@ -177,7 +204,8 @@ verify_published() {
     done
   done
   jc_say ""
-  jc_say "$checked files checked: $missing missing or unsigned, $unverified not verified against the pinned key."
+  jc_say "$checked files checked: $missing missing or unsigned, $unverified not verified against $(jc_release_key_description)."
+  jc_warn_fingerprint_source
 }
 
 # Both read-only modes report every finding instead of stopping at the first.
@@ -213,9 +241,11 @@ jc_say "Commit: $(jc_head_commit)$(jc_tree_is_clean || printf ' (working tree ha
 MAVEN=(./mvnw -B -V -Dmaven.test.skip=true -pl "$(jc_demo_exclusions)")
 if [ "$RELEASE" = true ]; then
   jc_say "Preconditions for a release"
+  jc_check_build_environment "$MAVEN_EXTRA_COUNT"
   jc_check_clean_tree
   jc_check_head_is_tag "v$VERSION"
   jc_check_trust_anchor
+  jc_require_tracked_release_key
   jc_check_tag_signature "v$VERSION"
   jc_check_no_open_decisions
   jc_check_security_policy "$VERSION"
@@ -237,14 +267,26 @@ MAVEN+=(${MAVEN_EXTRA[@]+"${MAVEN_EXTRA[@]}"})
 
 jc_say "Build: ${MAVEN[*]}"
 jc_say "Log:   $LOG"
+LAUNCH=()
+if [ "$RELEASE" = true ]; then
+  # A directory of its own, outside the tree that "clean" empties while Maven runs from it.
+  MAVEN_USER_HOME_DIRECTORY=$(mktemp -d "${TMPDIR:-/tmp}/jcustos-release-maven.XXXXXX")
+  # shellcheck disable=SC2064
+  trap "rm -rf '$MAVEN_USER_HOME_DIRECTORY'" EXIT
+  jc_prepare_release_maven_home "$MAVEN_USER_HOME_DIRECTORY"
+  LAUNCH=(jc_release_maven)
+  jc_say "Environment: $(jc_release_environment_description)"
+fi
 BUILD_STARTED=$(date +%s)
-if (cd "$JC_REPO_ROOT" && "${MAVEN[@]}") >"$LOG" 2>&1; then
+if (cd "$JC_REPO_ROOT" && ${LAUNCH[@]+"${LAUNCH[@]}"} "${MAVEN[@]}") >"$LOG" 2>&1; then
   jc_pass "Maven finished in $(($(date +%s) - BUILD_STARTED)) s"
 else
   grep -E '^\[ERROR\]' "$LOG" | head -20 || true
   JC_DRY_RUN=false
   jc_fail "Maven failed; see $LOG. Check the registry for a partial upload before the next attempt."
 fi
+# Removed here as well: verify_published below sets a trap of its own.
+[ -z "${MAVEN_USER_HOME_DIRECTORY:-}" ] || rm -rf "$MAVEN_USER_HOME_DIRECTORY"
 
 if [ "$JC_DRY_RUN" = true ]; then
   jc_say ""
@@ -266,6 +308,7 @@ if [ "$JC_DRY_RUN" = true ]; then
   done
   jc_say ""
   jc_say "Dry run finished: $MODULE_COUNT modules, $FILE_COUNT files, $JC_CHECK_FAILURES check(s) failed."
+  jc_warn_fingerprint_source
   [ "$JC_CHECK_FAILURES" -eq 0 ] || exit 1
   exit 0
 fi
@@ -277,7 +320,7 @@ if [ "$RELEASE" = true ]; then
   if [ "$JC_CHECK_FAILURES" -ne 0 ]; then
     jc_die "$VERSION is on the registry, but not as a signed release ($JC_CHECK_FAILURES finding(s) above). Remove the version there before the next attempt."
   fi
-  jc_say "Deployed, and what the registry serves verified against $JCUSTOS_RELEASE_KEY_FINGERPRINT."
+  jc_say "Deployed, and what the registry serves verified against $(jc_release_key_description)."
   jc_say "Repeat the check at any time with: scripts/deploy-jsentinel.sh --verify-published $VERSION"
 else
   jc_say "Deployed $(grep -c "Uploaded to $REPOSITORY_ID" "$LOG" || true) files (snapshot, unsigned)."

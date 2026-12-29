@@ -24,6 +24,17 @@
 #   * No third-party action. Checkout is a few git commands, the JDK comes with
 #     the container image. An action is code from another repository that runs
 #     in the job; none is used, so none has to be pinned or reviewed.
+#   * The checkout is bound to the event commit (SC155). Forgejo attaches the
+#     status of a run to GITHUB_SHA, so the step fetches that commit by its
+#     object id and fails when it would check out anything else - when the
+#     server refuses a fetch by object id and the ref has moved since the
+#     event, or when the commit is gone after a force push. A re-run of an old
+#     run checks the old commit again, not the current tip of the branch.
+#     TODO (maintainer): confirm on git.jsentinel.eu that a fetch by object id
+#     is allowed (protocol v2, or uploadpack.allowReachableSHA1InWant), and
+#     which commit GITHUB_SHA names for a pull_request event (the head commit
+#     of the pull request or a merge commit). The comparison holds either
+#     way; a refused fetch only turns into a red run.
 #   * No secret of the repository. The repositories on git.jsentinel.eu are
 #     not readable anonymously (checked 2026-12-25, decision SA44-F-D1), so
 #     the checkout step authenticates with the token Forgejo issues for the
@@ -118,9 +129,28 @@ jobs:
           GIT_CONFIG_KEY_0=http.extraHeader
           GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)"
           export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
-          git fetch -q --depth 1 origin "$GITHUB_REF"
+          # The status of the run belongs to GITHUB_SHA, so that is the commit
+          # to check, not what GITHUB_REF points to by the time of the fetch
+          # (SC155). Fetched by object id; only if the server refuses that,
+          # the ref is fetched, and a ref that has moved since the event fails
+          # the step instead of checking another commit.
+          case "$GITHUB_SHA" in
+          '' | *[!0-9a-f]*)
+            echo "GITHUB_SHA is not an object id: '$GITHUB_SHA'" >&2
+            exit 1
+            ;;
+          esac
+          if ! git fetch -q --depth 1 origin "$GITHUB_SHA"; then
+            echo "fetch of the event commit by object id refused; fetching $GITHUB_REF" >&2
+            git fetch -q --depth 1 origin "$GITHUB_REF"
+          fi
           git checkout -q --detach FETCH_HEAD
-          echo "checked out $(git rev-parse HEAD) for $GITHUB_REF (event commit $GITHUB_SHA)"
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "ref moved: checked out $head for $GITHUB_REF, the event commit is $GITHUB_SHA" >&2
+            exit 1
+          fi
+          echo "checked out event commit $head for $GITHUB_REF"
 
       - name: Verification gate
         run: |
