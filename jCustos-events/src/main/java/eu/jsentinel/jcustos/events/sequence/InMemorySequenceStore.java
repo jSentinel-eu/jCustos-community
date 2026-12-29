@@ -167,11 +167,16 @@ public final class InMemorySequenceStore implements JCustosEventSequenceStore, H
   // R016: consume-side compare-and-advance. ConcurrentHashMap#replace (present)
   // and #putIfAbsent (fresh scope) are atomic per key, so a read-validate-commit
   // that lost a race to a concurrent advance fails the CAS rather than clobbering.
+  // SC104: never lowers - a smaller value is refused before the compare.
   @Override
   public boolean compareAndAdvance(TenantId tenantId, EventProducerId producerId,
       Optional<EventSequence> expectedLast, EventSequence newSequence) {
     Objects.requireNonNull(expectedLast, "expectedLast");
     Objects.requireNonNull(newSequence, "newSequence");
+    if (expectedLast.isPresent() && newSequence.value() < expectedLast.get().value()) {
+      throw new IllegalArgumentException("compareAndAdvance never lowers a sequence: "
+          + newSequence.value() + " is below " + expectedLast.get().value());
+    }
     Scope scope = key(tenantId, producerId);
     if (expectedLast.isPresent()) {
       return sequences.replace(scope, expectedLast.get(), newSequence);
@@ -208,6 +213,20 @@ public final class InMemorySequenceStore implements JCustosEventSequenceStore, H
       EventSequence expectedLast) {
     Objects.requireNonNull(expectedLast, "expectedLast");
     return removed(sequences.remove(key(tenantId, producerId), expectedLast));
+  }
+
+  // SC104/SC028: ConcurrentHashMap#replace(key, old, new) makes the compare and the
+  // write one atomic step.
+  @Override
+  public boolean compareAndSetBack(TenantId tenantId, EventProducerId producerId,
+      EventSequence expectedCurrent, EventSequence restored) {
+    Objects.requireNonNull(expectedCurrent, "expectedCurrent");
+    Objects.requireNonNull(restored, "restored");
+    if (restored.value() > expectedCurrent.value()) {
+      throw new IllegalArgumentException("compareAndSetBack never raises a sequence: "
+          + restored.value() + " is above " + expectedCurrent.value());
+    }
+    return sequences.replace(key(tenantId, producerId), expectedCurrent, restored);
   }
 
   // JS-SEC-105: dropping the entry returns the scope to its fresh state.

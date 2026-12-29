@@ -104,8 +104,9 @@ public record ConsumeCommitFailure(EventEnvelopeId envelopeId, TenantId tenantId
     /**
      * The replay mark was taken back, but the sequence could not be set back —
      * a later envelope of the producer was accepted in the meantime, the
-     * sequence store does not support {@code compareAndClear}, or setting it
-     * back failed. The envelope is lost: a retry is rejected as a sequence
+     * sequence store does not support {@code compareAndClear} (fresh scope) or
+     * {@code compareAndSetBack} (scope with a value, since 00.87.00, SC104), or
+     * setting it back failed. The envelope is lost: a retry is rejected as a sequence
      * violation; later envelopes are accepted.
      */
     SEQUENCE_MOVED_ON

@@ -114,7 +114,10 @@ public final class CanonicalJson {
    * Parses a canonical JSON document into {@link Map} / {@link String} /
    * {@link Long} values. An object that names a key twice is rejected
    * (since 00.84.00): canonical output never contains one, and parsers
-   * disagree on which of the two values counts.
+   * disagree on which of the two values counts. A <code>&#92;u</code> escape
+   * takes exactly four ASCII hex digits and a number ASCII digits only (RFC
+   * 8259, SC107, since 00.87.00); up to 00.86.00 a sign
+   * (<code>&#92;u+049</code>) and other Unicode digits were read as well.
    *
    * @throws PayloadCodecException if the document is malformed, too deeply
    *     nested or names a key twice
@@ -253,14 +256,20 @@ public final class CanonicalJson {
                 throw new PayloadCodecException(
                     "truncated \\u escape in canonical JSON at index " + (pos - 2));
               }
-              String hex = s.substring(pos, pos + 4);
-              pos += 4;
-              try {
-                sb.append((char) Integer.parseInt(hex, 16));
-              } catch (NumberFormatException e) {
-                throw new PayloadCodecException(
-                    "invalid \\u escape '" + hex + "' in canonical JSON", e);
+              // SC107 (sibling of RF11/RF26, SL168): exactly four ASCII hex digits
+              // (RFC 8259 HEXDIG). Integer.parseInt also took a sign ("+049", "-001")
+              // and every Unicode decimal digit. The position only, not the raw value.
+              int code = 0;
+              for (int i = 0; i < 4; i++) {
+                int digit = asciiHexDigit(s.charAt(pos + i));
+                if (digit < 0) {
+                  throw new PayloadCodecException(
+                      "invalid \\u escape in canonical JSON at index " + (pos - 2));
+                }
+                code = (code << 4) | digit;
               }
+              sb.append((char) code);
+              pos += 4;
             }
             default -> throw new PayloadCodecException("invalid escape \\" + esc);
           }
@@ -275,7 +284,9 @@ public final class CanonicalJson {
       if (peek() == '-') {
         pos++;
       }
-      while (pos < s.length() && Character.isDigit(s.charAt(pos))) {
+      // SC107: ASCII digits only - Character.isDigit and Long.parseLong also take
+      // every Unicode decimal digit, which RFC 8259 does not.
+      while (pos < s.length() && isAsciiDigit(s.charAt(pos))) {
         pos++;
       }
       if (pos == start) {
@@ -286,6 +297,23 @@ public final class CanonicalJson {
       } catch (NumberFormatException e) {
         throw new PayloadCodecException("invalid number at index " + start, e);
       }
+    }
+
+    private static int asciiHexDigit(char c) {
+      if (c >= '0' && c <= '9') {
+        return c - '0';
+      }
+      if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+      }
+      if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+      }
+      return -1;
+    }
+
+    private static boolean isAsciiDigit(char c) {
+      return c >= '0' && c <= '9';
     }
 
     char peek() {

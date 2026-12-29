@@ -47,6 +47,7 @@ import eu.jsentinel.jcustos.events.signature.Ed25519SignatureAlgorithm;
 import eu.jsentinel.jcustos.events.signature.SignatureAlgorithms;
 import eu.jsentinel.jcustos.events.types.LoginSucceededEvent;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.events.keys.KeyStoreTestFiles;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -104,12 +105,9 @@ class JdkKeyStoreRevocationTest {
   private final InMemoryReplayStore consumeReplay = new InMemoryReplayStore();
   private final InMemorySequenceStore consumeSequence = new InMemorySequenceStore();
 
+  // SC106: loadPkcs12 and reload read an owner-only file only
   private static Path fixture() {
-    try {
-      return Path.of(JdkKeyStoreRevocationTest.class.getResource(FIXTURE).toURI());
-    } catch (java.net.URISyntaxException e) {
-      throw new IllegalStateException(e);
-    }
+    return KeyStoreTestFiles.ownerOnlyCopy(FIXTURE);
   }
 
   private static JdkKeyStoreKeyManagement load(KeyId currentAlias) {
@@ -128,7 +126,7 @@ class JdkKeyStoreRevocationTest {
     try (OutputStream out = Files.newOutputStream(target)) {
       store.store(out, PASSWORD);
     }
-    return target;
+    return KeyStoreTestFiles.ownerOnly(target);
   }
 
   private static PublishPipeline publisher(JdkKeyStoreKeyManagement keys,
@@ -235,7 +233,8 @@ class JdkKeyStoreRevocationTest {
   @DisplayName("a file that cannot be loaded leaves the old store in use")
   void failedReloadKeepsTheOldStore() throws Exception {
     JdkKeyStoreKeyManagement keys = load(REST_KEY);
-    Path broken = Files.writeString(tempDir.resolve("broken.p12"), "not a key store");
+    Path broken = KeyStoreTestFiles.ownerOnly(
+        Files.writeString(tempDir.resolve("broken.p12"), "not a key store"));
 
     assertThrows(KeyAccessException.class, () -> keys.reload(broken, PASSWORD));
     assertThrows(KeyAccessException.class, () -> keys.reload(fixture(), "wrong".toCharArray()));

@@ -19,9 +19,10 @@ persistence and the REST/SSE bridge are opt-in add-ons at the end.
 ```java
 // Keys: in-memory Ed25519 for local setups (swap for JdkKeyStoreKeyManagement
 // in production — same SPI; see "Compromised key" in section 5 for revoking
-// and reloading it). Since 00.84.00 a key signs only for the producer
-// it is bound to: name the keystore alias after the producer id or declare it
-// with withProducerBinding(...) (JS-SEC-101).
+// and reloading it, and "Key-store file" there for the file rules). Since
+// 00.84.00 a key signs only for the producer it is bound to: name the keystore
+// alias after the producer id or declare it with withProducerBinding(...)
+// (JS-SEC-101).
 var keys = new InMemoryKeyManagement(new Ed25519SignatureAlgorithm(), KeyId.of("eventbus-1"));
 
 // Who is allowed to publish what.
@@ -398,14 +399,17 @@ outcome.fold(
 
 When the sink reports a failure (or throws), the pipeline takes the commit
 back: it forgets the replay mark (`JCustosEventReplayStore.forget`) and sets
-the sequence back with a compare-and-set - to the previous value, or empty
-for a fresh scope (`JCustosEventSequenceStore.compareAndClear`). The shipped
-in-memory and Eclipse-Store stores implement both. **Own stores** keep the
-non-writing defaults (`false`); the undo then stops at the first step it
-cannot take and says so in `ConsumeCommitFailure.rollback()` - implement both
-methods atomically to make store failures retryable. The contracts in
-`jCustos-events-testkit` check them (`supportsForget()` /
-`supportsCompareAndClear()` switch the checks to the defaults). A sink must
+the sequence back with a compare-and-set - to the previous value
+(`JCustosEventSequenceStore.compareAndSetBack`, since 00.87.00, SC104;
+`compareAndAdvance` never lowers a sequence), or empty for a fresh scope
+(`JCustosEventSequenceStore.compareAndClear`). The shipped in-memory and
+Eclipse-Store stores implement all three. **Own stores** keep the non-writing
+defaults (`false`); the undo then stops at the first step it cannot take and
+says so in `ConsumeCommitFailure.rollback()` - implement the three methods
+atomically to make store failures retryable. The contracts in
+`jCustos-events-testkit` check them (`supportsForget()`,
+`supportsCompareAndClear()` and `supportsCompareAndSetBack()` switch the
+checks to the defaults). A sink must
 report a failure only if nothing was kept; broadcast or acknowledge after
 `verifyAndAccept` returned `Valid`, not inside the sink.
 
@@ -474,6 +478,28 @@ call `KeyStore.deleteEntry` on a store you passed in: the key would merely
 become unknown, the revocation would not be recorded, and a later reload of
 the old file would bring it back.
 
+**Key-store file (since 00.87.00, SC106).** `JdkKeyStoreKeyManagement.loadPkcs12`
+and `reload` read the `.p12` file under the rules of the pepper key store, and
+refuse it with a `KeyAccessException` whose message starts with
+`events/keystore-rejected` otherwise: not a symbolic link, a regular file with a
+single name (no hard link), owned by the user the process runs as and granting
+nothing to group or others, at most `MAX_KEYSTORE_FILE_BYTES` (1 MiB). The store
+must carry an integrity MAC (`events/keystore-no-integrity` otherwise) and the
+store password must not be empty: a PKCS12 written without a MAC loads under any
+password, so whoever can replace the file supplies trusted verification keys
+without knowing the password. Up to 00.86.00 all of this was loaded. Set the
+file up like this:
+
+```bash
+chown myapp:myapp /etc/myapp/eventbus.p12 && chmod 600 /etc/myapp/eventbus.p12
+chmod 700 /etc/myapp            # a directory only the owner can write
+```
+
+A store written by `keytool` with its defaults carries the MAC; rewrite a store
+that was written with `-J-Dkeystore.pkcs12.macAlgorithm=NONE`. A `KeyStore` you
+load yourself and pass to the constructor is not checked - the trust in its file
+is then yours.
+
 **Payload digest (since 00.87.00, SL163).** The payload hash an envelope is
 signed over must use an allowed digest:
 `PayloadHashAlgorithm.DEFAULT_ALLOWED` holds SHA-256, SHA-384, SHA-512,
@@ -501,6 +527,19 @@ a duplicate through and the replay store is the only defence. The fallback
 only reads: the pipelines write scoped marks only, so no producer can occupy a
 bare id. A store that overrides `hasSeen(tenant, producer, id)` keeps that
 fallback.
+
+**`ACCEPT_WITH_WARNING` (since 00.87.00, SC104).** The strategy accepts gaps,
+repeats and roll-backs, each with a WARN line `events/sequence-anomaly-accepted`
+and one step of `ConsumePipeline.acceptedSequenceAnomalyCount()`. The stored
+sequence is a high-water mark and does not drop with a repeat or a roll-back;
+up to 00.86.00 it did, so the old envelopes behind the first one passed as in
+order without a warning, and the next genuine envelope was reported as a gap.
+Use the strategy only for transports that reorder, monitor the anomaly count,
+and run it only with a replay store as durable as the sequence store: a
+non-persistent `InMemoryReplayStore` beside a persistent sequence store forgets
+after a restart which envelopes it has seen, and an exact copy of an old
+envelope that is still within its acceptance window is then accepted - with a
+warning, but accepted.
 
 **Dead-letter volume (since 00.87.00, SL158).** A dead-letter store keeps whole
 envelopes, so besides the number of open records (`DEFAULT_CAPACITY`, 1 000)

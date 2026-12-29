@@ -35,8 +35,8 @@ import java.util.Optional;
 
 /**
  * SC028: a store written against an earlier release keeps the {@code default}
- * of {@code compareAndClear}; the contract holds it to "answers false, changes
- * nothing".
+ * of {@code compareAndClear} and {@code compareAndSetBack} (SC104); the contract
+ * holds it to "answers false, changes nothing".
  */
 class SequenceStoreWithoutClearContractTest implements SequenceStoreContract {
 
@@ -81,6 +81,11 @@ class SequenceStoreWithoutClearContractTest implements SequenceStoreContract {
 
   @Override
   public boolean supportsCompareAndClear() {
+    return false;
+  }
+
+  @Override
+  public boolean supportsCompareAndSetBack() {
     return false;
   }
 }

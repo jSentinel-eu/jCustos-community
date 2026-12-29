@@ -42,6 +42,17 @@ public enum SequenceViolationStrategy {
   /** Route the envelope to the dead-letter store. */
   DEAD_LETTER,
 
-  /** Accept the envelope but emit a warning. */
+  /**
+   * Accept the envelope but emit a warning. Gaps, repeats ({@code DUPLICATE})
+   * and roll-backs ({@code ROLLBACK}) are all accepted; the stored high-water
+   * mark does not drop with a repeat or a roll-back (SC104, since 00.87.00),
+   * so each of them is warned about and counted in
+   * {@code ConsumePipeline.acceptedSequenceAnomalyCount()}. An exact replay is
+   * then stopped by the replay store alone: a replay store that loses its
+   * state, or that is less durable than the sequence store it runs beside,
+   * lets old envelopes that are still within their acceptance window in
+   * again. Meant for transports that reorder; monitor the anomaly count, and
+   * pair it with a replay store as durable as the sequence store.
+   */
   ACCEPT_WITH_WARNING
 }

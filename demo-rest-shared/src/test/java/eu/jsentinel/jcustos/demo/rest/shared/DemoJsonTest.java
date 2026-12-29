@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -116,6 +117,32 @@ class DemoJsonTest {
   @DisplayName("malformed input is an IllegalArgumentException")
   void malformedInputIsIllegalArgument(String json) {
     assertThrows(IllegalArgumentException.class, () -> DemoJson.decodeObject(json));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"\\u+061", "\\u-001", "\\u\u0660\u0660\u0666\u0661",
+      "\\u\uFF10\uFF10\uFF16\uFF11", "\\u00g1", "\\u 061"})
+  @DisplayName("SC107: a unicode escape takes four ASCII hex digits - no sign, no other digits")
+  void unicodeEscapeTakesAsciiHexDigitsOnly(String escape) {
+    String json = "{\"username\":\"" + escape + "dmin\"}";
+    IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+        () -> DemoJson.decodeObject(json), "up to 00.86.00 this read as a name like admin");
+    assertFalse(refused.getMessage().contains(escape.substring(2)),
+        "the message does not repeat the value");
+  }
+
+  @Test
+  @DisplayName("SC107: a truncated escape and a trailing backslash are IllegalArgumentException")
+  void truncatedEscapes() {
+    assertThrows(IllegalArgumentException.class, () -> DemoJson.decodeObject("{\"v\":\"\\u00"));
+    assertThrows(IllegalArgumentException.class, () -> DemoJson.decodeObject("{\"v\":\"abc\\"));
+  }
+
+  @Test
+  @DisplayName("SC107: ASCII hex digits of either case decode")
+  void asciiHexDigitsDecode() {
+    assertEquals(Map.of("v", "\u00e9\u00c9A"),
+        DemoJson.decodeObject("{\"v\":\"\\u00e9\\u00C9\\u0041\"}"));
   }
 
   @Test

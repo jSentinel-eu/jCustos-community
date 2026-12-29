@@ -37,6 +37,14 @@ import java.util.Optional;
  * {@code tenantId + producerId}, so a consumer can detect gaps, repeats and
  * roll-backs.
  *
+ * <p>Monotone means (SC104, since 00.87.00): the consume path never lowers the
+ * stored high-water mark — {@link #compareAndAdvance} refuses a
+ * {@code newSequence} below {@code expectedLast}. Only three named operations
+ * may set a scope back: {@link #compareAndSetBack} and {@link #compareAndClear},
+ * which take back a commit the {@code ConsumePipeline} could not complete
+ * (SC028), and the operator paths {@link #updateSequence} and
+ * {@link #resetSequence} (re-synchronisation, JS-SEC-108).</p>
+ *
  * <p>The three mutating operations {@link #reserveNext}, {@link #compareAndAdvance}
  * and {@link #releaseReservation} must each be atomic per scope and have no
  * {@code default}: every implementation states how it makes them indivisible.
@@ -125,16 +133,69 @@ public interface JCustosEventSequenceStore {
    * {@link #updateSequence} does not meet this contract. Abstract since
    * 00.87.00 (ER60), like {@link #reserveNext}.</p>
    *
+   * <p>Never lowers (SC104, since 00.87.00): {@code newSequence} must be greater
+   * than or equal to {@code expectedLast}. A smaller value is a programming
+   * error of the caller; implementations <strong>must</strong> refuse it with
+   * an {@link IllegalArgumentException} before the compare, leaving the scope
+   * unchanged, whatever its current value. Passing {@code expectedLast} itself
+   * is a compare-and-set without a change — the {@code ConsumePipeline} commits
+   * an accepted repeat or roll-back that way, so the commit still loses to a
+   * concurrent advance. Up to 00.86 the stores accepted any value, and an
+   * envelope accepted under {@link SequenceViolationStrategy#ACCEPT_WITH_WARNING}
+   * could lower the high-water mark, so that later repeats passed as in order.
+   * A store of another vendor has to enforce the rule itself;
+   * {@code SequenceStoreContract.compareAndAdvanceNeverLowers} checks it.</p>
+   *
    * @param tenantId the tenant scope
    * @param producerId the producer scope
    * @param expectedLast the last sequence the caller observed ({@code empty} for a fresh scope)
-   * @param newSequence the sequence to advance to
+   * @param newSequence the sequence to advance to; not below {@code expectedLast}
    * @return {@code true} iff the advance was applied atomically
    * @throws NullPointerException if {@code expectedLast} or {@code newSequence} is {@code null}
+   * @throws IllegalArgumentException if {@code newSequence} is below
+   *     {@code expectedLast} (since 00.87.00, SC104)
    * @since 00.76.10
    */
   boolean compareAndAdvance(TenantId tenantId, EventProducerId producerId,
       Optional<EventSequence> expectedLast, EventSequence newSequence);
+
+  /**
+   * Atomically sets the last sequence of the scope back from
+   * {@code expectedCurrent} to {@code restored}, provided the scope still
+   * holds {@code expectedCurrent} (SC104, SC028). If it does, the value is
+   * replaced and {@code true} is returned; otherwise nothing is changed and
+   * {@code false} is returned.
+   *
+   * <p>This is the consume-side undo of a {@link #compareAndAdvance} on an
+   * established scope, which the {@code ConsumePipeline} takes back when the
+   * envelope it has just accepted could not be marked seen or stored; the undo
+   * of the first commit of a fresh scope is {@link #compareAndClear}. It is a
+   * method of its own because {@link #compareAndAdvance} never lowers.
+   *
+   * <p>Implementations <strong>must</strong> perform the compare and the write
+   * as one indivisible step. The {@code default} changes nothing and answers
+   * {@code false} — "not supported" — like {@link #compareAndClear}; with such
+   * a store the pipeline leaves the sequence where the commit moved it, and
+   * the envelope whose storing failed stays lost (it is logged and counted).
+   * There is deliberately no non-atomic {@code default} (ER60). The shipped
+   * stores override it, and {@code SequenceStoreContract} checks it.
+   *
+   * @param tenantId the tenant scope
+   * @param producerId the producer scope
+   * @param expectedCurrent the sequence the scope must still hold
+   * @param restored the sequence to set the scope back to; not above
+   *     {@code expectedCurrent}
+   * @return {@code true} iff the scope was set back
+   * @throws NullPointerException if {@code expectedCurrent} or {@code restored} is {@code null}
+   * @throws IllegalArgumentException if {@code restored} is above
+   *     {@code expectedCurrent}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default boolean compareAndSetBack(TenantId tenantId, EventProducerId producerId,
+      EventSequence expectedCurrent, EventSequence restored) {
+    return false;
+  }
 
   /**
    * Hands a reserved sequence back — the <em>publish-side</em> undo of

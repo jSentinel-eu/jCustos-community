@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -103,5 +104,38 @@ class CanonicalJsonTest {
     Map<?, ?> outer = assertInstanceOf(Map.class, parsed);
     Map<?, ?> inner = assertInstanceOf(Map.class, outer.get("a"));
     assertEquals(1L, inner.get("b"));
+  }
+
+  @Test
+  @DisplayName("SC107: a \\u escape takes four ASCII hex digits - no sign, no other Unicode digits")
+  void unicodeEscapeTakesAsciiHexDigitsOnly() {
+    for (String escape : new String[] {"\\u+049", "\\u-001", "\\u\u0660\u0660\u0664\u0669",
+        "\\u\uFF10\uFF10\uFF14\uFF19"}) {
+      PayloadCodecException refused = assertThrows(PayloadCodecException.class,
+          () -> CanonicalJson.parse("\"" + escape + "\""), escape);
+      assertFalse(refused.getMessage().contains(escape.substring(2)),
+          "the message does not repeat the value: " + refused.getMessage());
+    }
+    assertEquals("\u00e9\u00c9", CanonicalJson.parse("\"\\u00e9\\u00C9\""));
+  }
+
+  @Test
+  @DisplayName("SC107: a number takes ASCII digits only")
+  void numberTakesAsciiDigitsOnly() {
+    assertThrows(PayloadCodecException.class,
+        () -> CanonicalJson.parse("{\"n\":\u0661\u0662}"));
+    assertThrows(PayloadCodecException.class,
+        () -> CanonicalJson.parse("{\"n\":\uFF11}"));
+    assertEquals(Map.of("n", -12L), CanonicalJson.parse("{\"n\":-12}"));
+  }
+
+  @Test
+  @DisplayName("SC107: what the writer escapes still reads back")
+  void writerEscapesStillReadBack() {
+    String text = "tab\tbell\u0007quote\"e\u00e9";
+    StringBuilder written = new StringBuilder();
+    CanonicalJson.write(written, text);
+    assertTrue(written.toString().contains("\\u0007"), "premise: the writer escapes it");
+    assertEquals(text, CanonicalJson.parse(written.toString()));
   }
 }

@@ -243,6 +243,14 @@ public final class DemoJson {
       }
     }
 
+    /**
+     * Reads a JSON string. A {@code u} escape takes exactly four ASCII hex digits (RFC 8259
+     * {@code HEXDIG}, SC107, the sibling of RF11 and RF26): {@code Integer.parseInt(hex, 16)},
+     * used up to 00.86.00, also took a sign and every Unicode decimal digit, so that
+     * {@code "u+061dmin"} after a backslash read as {@code admin} here while a conforming
+     * reader in front of the demo saw something else. Keep the rule when copying this reader.
+     * The messages never repeat the value read.
+     */
     private String readString() {
       expect('"');
       StringBuilder sb = new StringBuilder();
@@ -262,9 +270,14 @@ public final class DemoJson {
             case 'b' -> sb.append('\b');
             case 'f' -> sb.append('\f');
             case 'u' -> {
-              if (i + 4 > s.length()) throw new IllegalArgumentException("Bad escape: \\u");
-              String hex = s.substring(i, i + 4);
-              sb.append((char) Integer.parseInt(hex, 16));
+              if (i + 4 > s.length()) throw new IllegalArgumentException("Truncated unicode escape");
+              int code = 0;
+              for (int k = 0; k < 4; k++) {
+                int digit = hexDigit(s.charAt(i + k));
+                if (digit < 0) throw new IllegalArgumentException("Bad unicode escape");
+                code = (code << 4) | digit;
+              }
+              sb.append((char) code);
               i += 4;
             }
             default -> throw new IllegalArgumentException("Bad escape: \\" + e);
@@ -274,6 +287,14 @@ public final class DemoJson {
         }
       }
       throw new IllegalArgumentException("Unterminated string");
+    }
+
+    /** @return the value of an ASCII hex digit, or -1 for any other character (SC107) */
+    private static int hexDigit(char c) {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+      if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+      return -1;
     }
 
     private Boolean readBool() {

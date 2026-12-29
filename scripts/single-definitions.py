@@ -12,7 +12,9 @@
 """
 Checks that the rules consolidated in 00.84.00 (ER31, JS-SEC-098, CWE-1041)
 keep exactly one definition in the main sources of the library modules
-(jCustos-*/src/main/java; the demos and all test sources are not searched).
+(jCustos-*/src/main/java; the demos and all test sources are not searched),
+and that the hex-escape ban (SC107) holds in the library, the demos and the
+skill templates.
 
 Usage:
   single-definitions.py [--root <directory>]
@@ -48,6 +50,18 @@ checks:
                     without the dev flag), the target normalisation of
                     PostLogoutRedirectValidator and the htu normalisation of
                     DpopHttpUri (default ports per scheme).
+
+One rule is a ban, searched beyond the library modules:
+
+  hex escape        a JSON reader (the mark of the JSON reader rule) parses
+                    hex digits with Integer.parseInt(..., 16) or
+                    Character.digit(..., 16) - both accept every Unicode
+                    decimal digit, parseInt also a sign, where RFC 8259 allows
+                    four ASCII HEXDIG (RF11, RF26, SC107). Searched in
+                    jCustos-*/src/main/java, demo-*/src/main/java and the skill
+                    templates docs/skills/**/*.tmpl, because the copies in
+                    the demos and templates were the ones the earlier
+                    corrections missed. No file is exempt.
 
 Comments and the content of string literals are removed before the search, so
 documentation that names a method does not count as a definition. Two kinds of
@@ -129,6 +143,19 @@ RULES = (
 # The definition every rule needs; the event codec is tolerated, not required.
 REQUIRED = {label: allowed[0] for label, _, allowed, *_ in RULES}
 
+# SC107: the mark of a JSON reader (the JSON reader rule) and a hex parse that is not RFC 8259.
+JSON_READER = RULES[4][1]
+HEX_PARSE = re.compile(
+    r"\b(?:Integer\s*\.\s*parse(?:Unsigned)?Int|Character\s*\.\s*digit)\s*\("
+    r"(?:[^;{}()]|\([^()]*\))*,\s*16\s*\)")
+# (label, the globs searched, explanation)
+BANS = (
+    ("hex escape", ("jCustos-*/src/main/java/**/*.java", "demo-*/src/main/java/**/*.java",
+                    "docs/skills/**/*.tmpl"),
+     "read the four hex digits of a \\u escape with an ASCII-only hexDigit(char), as "
+     "BoundedJson does"),
+)
+
 
 def strip(source):
     """The code of a Java source without comments; string literals keep their quotes only,
@@ -207,6 +234,17 @@ def main(argv):
                       f"{limits[file]} - {hint}")
         if problems == problem_count:
             print(f"{label}: one definition, {REQUIRED[label]}")
+    for label, globs, hint in BANS:
+        searched, problem_count = 0, problems
+        for path in sorted({p for glob in globs for p in root.glob(glob)}):
+            searched += 1
+            code = strip(path.read_text(encoding="utf-8"))
+            hits = len(HEX_PARSE.findall(code))
+            if hits and JSON_READER.search(code):
+                problems += 1
+                print(f"{label}: {path.relative_to(root).as_posix()} ({hits}x) - {hint}")
+        if problems == problem_count:
+            print(f"{label}: none in {searched} source files")
     print(f"{len(sources)} library source files searched, {problems} problem(s)")
     return EXIT_FAIL if problems else EXIT_PASS
 

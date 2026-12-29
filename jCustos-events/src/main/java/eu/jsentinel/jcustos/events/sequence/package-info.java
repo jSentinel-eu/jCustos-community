@@ -41,7 +41,14 @@
  * implementation must run the {@code SequenceStoreContract} of
  * {@code jCustos-events-testkit} in its own tests: implement the contract
  * interface in a test class whose {@code newSequenceStore()} returns a fresh
- * store. The contract checks the atomicity of the reservation under contention.</p>
+ * store. The contract checks the atomicity of the reservation under contention,
+ * and that {@code compareAndAdvance} never lowers a sequence (SC104).</p>
+ *
+ * <p><strong>{@code ACCEPT_WITH_WARNING}.</strong> The strategy accepts
+ * repeats and roll-backs too; the high-water mark does not drop with them, so
+ * each one is warned about and counted, but an exact replay is stopped by the
+ * replay store alone — see
+ * {@link eu.jsentinel.jcustos.events.sequence.SequenceViolationStrategy#ACCEPT_WITH_WARNING}.</p>
  *
  * @since 00.75.00
  */

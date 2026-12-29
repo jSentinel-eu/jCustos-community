@@ -122,6 +122,68 @@ public final class SecretKeyFiles {
   }
 
   /**
+   * Reads a key-bearing file - a PKCS12 key store, say - under the rules the pepper key files
+   * are read by (SC106, CWE-732, CWE-59): the entry at {@code file} must not be a symbolic link
+   * and must be a regular file with a single name (a hard link is refused where the filesystem
+   * reports the link count); on POSIX it must belong to the process user and grant nothing to
+   * group or others ({@code 0400} or {@code 0600}); it is opened without following a link, its
+   * identity and size are compared with the ones the check saw, and at most {@code maxBytes}
+   * bytes are read. On a filesystem without POSIX attributes owner and permissions cannot be
+   * checked; that is logged (JS-SEC-016), and the link and identity checks still apply. The
+   * rules are those of {@link FilePepperService}, not a copy of them, so a later correction
+   * reaches every key source.
+   *
+   * @param file     the file; non-null
+   * @param maxBytes the largest file that is read; positive
+   * @param code     the stable code that starts every failure message; non-blank
+   * @return the content; the caller owns the array and zeroes it after use
+   * @throws IllegalStateException    when the file is refused or cannot be read; the message
+   *                                  names the file and the violated rule, never its content
+   * @throws IllegalArgumentException when {@code maxBytes} is not positive or {@code code} is
+   *                                  blank
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static byte[] readTrustedFile(Path file, int maxBytes, String code) {
+    Objects.requireNonNull(file, "file");
+    requireCode(code);
+    if (maxBytes < 1) {
+      throw new IllegalArgumentException("maxBytes must be positive, was " + maxBytes);
+    }
+    return PepperSourceFiles.readTrusted(file, maxBytes, code);
+  }
+
+  /**
+   * Refuses a PKCS12 key store that carries no integrity MAC (SC106, CWE-345). The JDK checks
+   * the integrity of a PKCS12 file only through its {@code macData}; a file without it loads
+   * under any password, so whoever can replace the file supplies trusted certificates without
+   * knowing the password. The check reads the outer DER structure
+   * {@code PFX ::= SEQUENCE { version INTEGER, authSafe ContentInfo, macData MacData OPTIONAL }}
+   * and requires the {@code macData}; an indefinite length, a truncated or an unreadable
+   * structure is refused as well (fail closed). Run it on the bytes of
+   * {@link #readTrustedFile} before {@code KeyStore.load}, and load with a non-null password -
+   * {@code KeyStore.load(in, null)} skips the MAC.
+   *
+   * @param pfx  the content of the key store file; non-null, not retained, not changed
+   * @param code the stable code that starts the failure message; non-blank
+   * @throws IllegalStateException when the content is not a PKCS12 structure with an integrity
+   *                               MAC; the message names the rule, never the content
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static void requirePkcs12MacData(byte[] pfx, String code) {
+    requireCode(code);
+    Pkcs12Structure.requireMacData(pfx, code);
+  }
+
+  private static void requireCode(String code) {
+    Objects.requireNonNull(code, "code");
+    if (code.isBlank()) {
+      throw new IllegalArgumentException("code must not be blank");
+    }
+  }
+
+  /**
    * Decodes standard Base64 after dropping white space (blank, tab, carriage return, line feed).
    * Neither the content nor the decoder's message - which names the offending character - goes
    * into the exception.

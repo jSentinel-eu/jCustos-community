@@ -50,6 +50,7 @@ import eu.jsentinel.jcustos.events.signature.SignatureAlgorithm;
 import eu.jsentinel.jcustos.events.signature.SignatureAlgorithms;
 import eu.jsentinel.jcustos.events.types.LoginSucceededEvent;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.events.keys.KeyStoreTestFiles;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -95,14 +96,9 @@ class ProducerKeyBindingTest {
   private final InMemorySequenceStore consumeSequence = new InMemorySequenceStore();
 
   private static JdkKeyStoreKeyManagement keyStore(KeyId currentAlias) {
-    try {
-      Path p12 = Path.of(ProducerKeyBindingTest.class
-          .getResource("/test-eventbus-two-producers.p12").toURI());
-      return JdkKeyStoreKeyManagement.loadPkcs12(p12, "changeit".toCharArray(),
-          "changeit".toCharArray(), currentAlias, new Ed25519SignatureAlgorithm());
-    } catch (java.net.URISyntaxException e) {
-      throw new IllegalStateException(e);
-    }
+    Path p12 = KeyStoreTestFiles.ownerOnlyCopy("/test-eventbus-two-producers.p12");
+    return JdkKeyStoreKeyManagement.loadPkcs12(p12, "changeit".toCharArray(),
+        "changeit".toCharArray(), currentAlias, new Ed25519SignatureAlgorithm());
   }
 
   /** A process signs with the key it holds and names itself whatever it likes. */

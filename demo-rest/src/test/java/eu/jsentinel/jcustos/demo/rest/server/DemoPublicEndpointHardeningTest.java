@@ -238,6 +238,20 @@ class DemoPublicEndpointHardeningTest {
     assertTrue(guide.contains(DemoRestServer.INSECURE_RESET_TOKEN_ECHO_PROPERTY));
   }
 
+  @Test
+  @DisplayName("SC107: a login whose name spells admin with a non-RFC unicode escape is 400, no sign-in")
+  void nonRfcUnicodeEscapeInTheNameIsRefused() throws IOException, InterruptedException {
+    for (String escape : List.of("\\u+061", "\\u\uFF10\uFF10\uFF16\uFF11")) {
+      HttpResponse<String> response = post(DemoEndpoints.LOGIN, null,
+          "{\"username\":\"" + escape + "dmin\",\"password\":\"admin\"}");
+      assertEquals(BAD_REQUEST.code(), response.statusCode(),
+          "up to 00.86.00 this signed in as admin under a name a conforming reader did not see");
+      assertFalse(response.body().contains("token"), response.body());
+    }
+    assertEquals(OK.code(), client.login("admin", "admin").statusCode(),
+        "the genuine name signs in");
+  }
+
   private static String genericAnswer(String subjectId) {
     Map<String, Object> answer = new LinkedHashMap<>();
     answer.put("subjectId", subjectId);

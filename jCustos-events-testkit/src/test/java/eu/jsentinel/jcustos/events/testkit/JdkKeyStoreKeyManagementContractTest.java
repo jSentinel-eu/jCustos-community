@@ -31,8 +31,13 @@ import eu.jsentinel.jcustos.events.api.KeyId;
 import eu.jsentinel.jcustos.events.keys.JdkKeyStoreKeyManagement;
 import eu.jsentinel.jcustos.events.signature.Ed25519SignatureAlgorithm;
 
-import java.net.URISyntaxException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Optional;
 
 /**
@@ -50,13 +55,9 @@ class JdkKeyStoreKeyManagementContractTest
 
   @Override
   public JdkKeyStoreKeyManagement newKeyManagement() {
-    try {
-      Path p12 = Path.of(getClass().getResource("/test-eventbus-two-producers.p12").toURI());
-      return JdkKeyStoreKeyManagement.loadPkcs12(p12, "changeit".toCharArray(),
-          "changeit".toCharArray(), REST_KEY, new Ed25519SignatureAlgorithm());
-    } catch (URISyntaxException e) {
-      throw new IllegalStateException(e);
-    }
+    Path p12 = ownerOnlyCopy("/test-eventbus-two-producers.p12");
+    return JdkKeyStoreKeyManagement.loadPkcs12(p12, "changeit".toCharArray(),
+        "changeit".toCharArray(), REST_KEY, new Ed25519SignatureAlgorithm());
   }
 
   @Override
@@ -79,5 +80,23 @@ class JdkKeyStoreKeyManagementContractTest
   public Optional<KeyId> rotateOutKey(JdkKeyStoreKeyManagement km) {
     // every alias of the store besides the current one is still accepted
     return Optional.of(UI_KEY);
+  }
+
+  // SC106: loadPkcs12 reads an owner-only key-store file only; the class-path fixture carries
+  // the mode of the build's umask, so the test loads an owner-only copy of it.
+  private static Path ownerOnlyCopy(String resource) {
+    try (InputStream in = JdkKeyStoreKeyManagementContractTest.class.getResourceAsStream(resource)) {
+      Path directory = Files.createTempDirectory("jcustos-keystore-");
+      Path copy = directory.resolve("store.p12");
+      Files.copy(in, copy);
+      if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+        Files.setPosixFilePermissions(copy, PosixFilePermissions.fromString("rw-------"));
+      }
+      copy.toFile().deleteOnExit();
+      directory.toFile().deleteOnExit();
+      return copy;
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 }

@@ -35,6 +35,11 @@
  * eu.jsentinel.jcustos.events.keys.JdkKeyStoreKeyManagement} (PKCS12
  * reference). HSM / Cloud-KMS can follow later behind the same SPI.
  *
+ * <p>Since 00.87.00 (SC106) {@code JdkKeyStoreKeyManagement.loadPkcs12} reads
+ * the key-store file only under the rules of the pepper key store — owner
+ * only ({@code chmod 600}), no symbolic or hard link, bounded — and refuses a
+ * PKCS12 without an integrity MAC and an empty store password.</p>
+ *
  * @since 00.75.00
  */
 package eu.jsentinel.jcustos.events.keys;

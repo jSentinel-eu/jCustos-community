@@ -130,6 +130,14 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@code ReplayDetected}. {@code ReplayDetected} still names the envelope id
  * of the envelope.
  *
+ * <p>The <em>high-water mark</em> (SC104, CWE-778, since 00.87.00): the
+ * sequence commit writes the larger of the observed and the incoming
+ * sequence, so an envelope accepted as a repeat or a roll-back under
+ * {@link SequenceViolationStrategy#ACCEPT_WITH_WARNING} leaves the stored
+ * sequence where it is. Up to 00.86.00 it lowered it: the old envelopes behind
+ * the first one passed as in order without a warning, and the next genuine
+ * envelope was reported as a gap.
+ *
  * @since 00.75.00
  */
 @ExperimentalJCustosApi
@@ -220,6 +228,13 @@ public final class ConsumePipeline implements HasLogger {
   @ExperimentalJCustosApi
   public static final String REASON_UNSUPPORTED_PAYLOAD_HASH_ALGORITHM =
       "unsupported payload hash algorithm";
+
+  private static final String HINT_LOST_ENVELOPES =
+      "Check the producer and the transport path for lost envelopes.";
+  private static final String HINT_REPEATED_ENVELOPE =
+      "The envelope is a late or repeated one - check the transport path for reordering and"
+          + " for a replay the replay store no longer recognises (a replay store that lost its"
+          + " state, or one less durable than the sequence store).";
 
   private record PayloadCheck(CanonicalJCustosEventPayload payload, String mismatch) {
   }
@@ -348,6 +363,12 @@ public final class ConsumePipeline implements HasLogger {
   }
 
   /**
+   * Under {@link SequenceViolationStrategy#ACCEPT_WITH_WARNING} this count is
+   * the remaining safeguard against repeats and roll-backs, so monitor it
+   * there. Since 00.87.00 (SC104) every accepted repeat or roll-back counts:
+   * the high-water mark no longer drops with it, so a run of old envelopes
+   * cannot pass as in order behind the first one.
+   *
    * @return how many envelopes were accepted although their sequence was not
    *     the next expected one — a gap within the validator's tolerance, or any
    *     violation under {@link SequenceViolationStrategy#ACCEPT_WITH_WARNING}.
@@ -424,7 +445,8 @@ public final class ConsumePipeline implements HasLogger {
     }
     TenantId tenantId = envelope.tenantId();
     EventProducerId producerId = envelope.producerId();
-    if (!sequenceStore.compareAndAdvance(tenantId, producerId, gate.last(), envelope.sequence())) {
+    EventSequence committed = commitTarget(gate.last(), envelope.sequence());
+    if (!sequenceStore.compareAndAdvance(tenantId, producerId, gate.last(), committed)) {
       return new JCustosEventVerificationResult.SequenceViolation(
           tenantId, producerId, expectedAfter(gate.last()), envelope.sequence());
     }
@@ -435,7 +457,7 @@ public final class ConsumePipeline implements HasLogger {
     } catch (RuntimeException | Error markFailure) {
       // SC028: the sequence was advanced for an envelope that is not marked; left as it is,
       // the retry of the envelope would be refused as a sequence violation.
-      rollBackSequence(envelope, gate.last());
+      rollBackSequence(envelope, gate.last(), committed);
       throw markFailure;
     }
     if (!marked) {
@@ -455,23 +477,28 @@ public final class ConsumePipeline implements HasLogger {
    * receives the {@code Valid} result. If it answers with a failure or throws
    * a {@link RuntimeException}, the commit is taken back in reverse order:
    * first the replay mark ({@link JCustosEventReplayStore#forget}), and only
-   * when that succeeded the sequence — to the value observed before the
-   * commit, or to the fresh state of the scope
-   * ({@link JCustosEventSequenceStore#compareAndClear}). A sequence set back
-   * behind a mark that stays would make every later envelope of the producer
-   * a gap; so when the mark cannot be taken back, the sequence stays where it
-   * is. Should the replay store throw while it marks the envelope, only the
-   * sequence is taken back.
+   * when that succeeded the sequence — for a scope that had a value, to the
+   * value observed before the commit
+   * ({@link JCustosEventSequenceStore#compareAndSetBack}, since 00.87.00,
+   * SC104; {@code compareAndAdvance} never lowers a sequence), and for a fresh
+   * scope to its fresh state
+   * ({@link JCustosEventSequenceStore#compareAndClear}). Only what the commit
+   * moved is taken back: a high-water mark the commit left unchanged needs no
+   * undo of the sequence. A sequence set back behind a mark that stays would
+   * make every later envelope of the producer a gap; so when the mark cannot
+   * be taken back, the sequence stays where it is. Should the replay store
+   * throw while it marks the envelope, only the sequence is taken back.
    *
    * <p>The undo is exactly as atomic as each single step of the stores. With
    * the shipped stores it is exact as long as no later envelope of the same
    * producer is committed in between; a caller that verifies envelopes of one
    * producer concurrently serialises them per producer (the REST bridge does)
    * or accepts {@link ConsumeCommitFailure.Rollback#SEQUENCE_MOVED_ON}. A store
-   * of another vendor that does not override {@code forget} or
-   * {@code compareAndClear} leaves the commit in place; the failure then says
-   * so, and the envelope is lost (ER60 explains why neither has a non-atomic
-   * {@code default}).
+   * of another vendor that does not override {@code forget},
+   * {@code compareAndClear} (fresh scope) or {@code compareAndSetBack} (scope
+   * with a value) leaves the commit in place; the failure then says so —
+   * {@code REPLAY_MARK_KEPT} or {@code SEQUENCE_MOVED_ON} — and the envelope is
+   * lost (ER60 explains why none of them has a non-atomic {@code default}).
    *
    * <p>A rejection, and the success, are returned as a
    * {@link JCustosEventVerificationResult} inside a successful {@link Result}:
@@ -499,7 +526,8 @@ public final class ConsumePipeline implements HasLogger {
     }
     TenantId tenantId = envelope.tenantId();
     EventProducerId producerId = envelope.producerId();
-    if (!sequenceStore.compareAndAdvance(tenantId, producerId, gate.last(), envelope.sequence())) {
+    EventSequence committed = commitTarget(gate.last(), envelope.sequence());
+    if (!sequenceStore.compareAndAdvance(tenantId, producerId, gate.last(), committed)) {
       return Result.success(new JCustosEventVerificationResult.SequenceViolation(
           tenantId, producerId, expectedAfter(gate.last()), envelope.sequence()));
     }
@@ -508,12 +536,12 @@ public final class ConsumePipeline implements HasLogger {
       marked = replayStore.markSeen(tenantId, producerId, envelope.envelopeId(),
           envelope.expiresAt());
     } catch (RuntimeException markFailure) {
-      ConsumeCommitFailure.Rollback rollback = rollBackSequence(envelope, gate.last())
+      ConsumeCommitFailure.Rollback rollback = rollBackSequence(envelope, gate.last(), committed)
           ? ConsumeCommitFailure.Rollback.ROLLED_BACK
           : ConsumeCommitFailure.Rollback.SEQUENCE_MOVED_ON;
       return Result.failure(commitFailure(envelope, markFailure.getClass().getName(), rollback));
     } catch (Error markFailure) {
-      rollBackSequence(envelope, gate.last());
+      rollBackSequence(envelope, gate.last(), committed);
       throw markFailure;
     }
     if (!marked) {
@@ -526,11 +554,12 @@ public final class ConsumePipeline implements HasLogger {
     try {
       sinkFailure = handOn(sink, valid);
     } catch (Error sinkError) {
-      rollBack(envelope, gate.last());
+      rollBack(envelope, gate.last(), committed);
       throw sinkError;
     }
     if (sinkFailure != null) {
-      return Result.failure(commitFailure(envelope, sinkFailure, rollBack(envelope, gate.last())));
+      return Result.failure(commitFailure(envelope, sinkFailure,
+          rollBack(envelope, gate.last(), committed)));
     }
     reportIfAnomalous(envelope, gate);
     return Result.success(valid);
@@ -558,7 +587,7 @@ public final class ConsumePipeline implements HasLogger {
 
   /** Takes a commit back: the replay mark first, the sequence only after it. */
   private ConsumeCommitFailure.Rollback rollBack(SignedJCustosEventEnvelope envelope,
-      Optional<EventSequence> last) {
+      Optional<EventSequence> last, EventSequence committed) {
     boolean forgotten;
     try {
       forgotten = replayStore.forget(envelope.tenantId(), envelope.producerId(),
@@ -570,7 +599,7 @@ public final class ConsumePipeline implements HasLogger {
     if (!forgotten) {
       return ConsumeCommitFailure.Rollback.REPLAY_MARK_KEPT;
     }
-    return rollBackSequence(envelope, last)
+    return rollBackSequence(envelope, last, committed)
         ? ConsumeCommitFailure.Rollback.ROLLED_BACK
         : ConsumeCommitFailure.Rollback.SEQUENCE_MOVED_ON;
   }
@@ -578,21 +607,27 @@ public final class ConsumePipeline implements HasLogger {
   /**
    * Sets the sequence of the envelope's scope back to {@code last} — a value
    * the scope held, or its fresh state — provided the scope still holds the
-   * envelope's sequence.
+   * value the commit wrote.
    *
-   * @return {@code true} when the sequence was set back
+   * @param committed the value the commit wrote — {@link #commitTarget}
+   * @return {@code true} when the sequence was set back, or the commit did
+   *     not move it
    */
   private boolean rollBackSequence(SignedJCustosEventEnvelope envelope,
-      Optional<EventSequence> last) {
+      Optional<EventSequence> last, EventSequence committed) {
     TenantId tenantId = envelope.tenantId();
     EventProducerId producerId = envelope.producerId();
+    if (last.isPresent() && last.get().equals(committed)) {
+      // SC104: an accepted repeat or roll-back left the high-water mark where it was.
+      return true;
+    }
     try {
       // SC028-D2: a fresh scope is emptied, never set to 0 - SequenceValidator expects FIRST
       // after a stored 0, but accepts up to maxInitialSequence in a scope without a value.
+      // SC104-D1: compareAndAdvance never lowers, so the undo has an operation of its own.
       return last.isPresent()
-          ? sequenceStore.compareAndAdvance(tenantId, producerId,
-              Optional.of(envelope.sequence()), last.get())
-          : sequenceStore.compareAndClear(tenantId, producerId, envelope.sequence());
+          ? sequenceStore.compareAndSetBack(tenantId, producerId, committed, last.get())
+          : sequenceStore.compareAndClear(tenantId, producerId, committed);
     } catch (RuntimeException sequenceFailure) {
       logRollbackFailure("sequence", sequenceFailure);
       return false;
@@ -796,6 +831,16 @@ public final class ConsumePipeline implements HasLogger {
         || Duration.between(now, envelope.expiresAt()).compareTo(maxAcceptanceWindow) > 0;
   }
 
+  // SC104 (CWE-778, CWE-682): never lower the high-water mark. An envelope accepted as a repeat
+  // or a roll-back (ACCEPT_WITH_WARNING) commits the observed value again - still a
+  // compare-and-set, so it loses to a concurrent advance and is then rejected without being
+  // marked seen (R04, R16). Lowered, the mark let every later repeat pass as in order and
+  // reported the next genuine envelope as a gap.
+  private static EventSequence commitTarget(Optional<EventSequence> last,
+      EventSequence incoming) {
+    return last.filter(previous -> previous.value() >= incoming.value()).orElse(incoming);
+  }
+
   // JS-SEC-105 (CWE-190): EventSequence#next throws at Long.MAX_VALUE, and
   // verify() is documented as total (JS-SEC-054). A stored Long.MAX_VALUE has
   // no successor — report the stored value itself as the expectation.
@@ -859,14 +904,23 @@ public final class ConsumePipeline implements HasLogger {
 
   // JS-SEC-108: an envelope accepted across a gap means envelopes were lost (or
   // withheld) — the stream goes on, but the loss must not go unnoticed.
+  // SC104: a repeat or a roll-back is no loss but a late or repeated envelope -
+  // possibly a replay the replay store no longer recognised; the hint says so.
   private void reportAcceptedAnomaly(SignedJCustosEventEnvelope envelope,
       SequenceDecision decision, EventSequence expected) {
     acceptedSequenceAnomalies.incrementAndGet();
     logger().warn("events/sequence-anomaly-accepted: producer {} (tenant {}) sent sequence {}"
             + " but {} was expected ({}) — the envelope was accepted under the configured"
-            + " tolerance. Check the producer and the transport path for lost envelopes.",
+            + " tolerance. {}",
         LogFieldScrubber.scrub(envelope.producerId().value()),
         LogFieldScrubber.scrub(envelope.tenantId().value()),
-        envelope.sequence().value(), expected.value(), decision.state());
+        envelope.sequence().value(), expected.value(), decision.state(),
+        anomalyHint(decision.state()));
+  }
+
+  private static String anomalyHint(SequenceState state) {
+    return state == SequenceState.GAP
+        ? HINT_LOST_ENVELOPES
+        : HINT_REPEATED_ENVELOPE;
   }
 }

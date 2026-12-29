@@ -49,7 +49,7 @@ class JdkKeyStoreKeyManagementTest {
   private final SignatureAlgorithm algorithm = new Ed25519SignatureAlgorithm();
 
   private JdkKeyStoreKeyManagement load() throws Exception {
-    Path p12 = Path.of(getClass().getResource("/test-eventbus.p12").toURI());
+    Path p12 = KeyStoreTestFiles.ownerOnlyCopy("/test-eventbus.p12");
     return JdkKeyStoreKeyManagement.loadPkcs12(
         p12, "changeit".toCharArray(), "changeit".toCharArray(), ALIAS, algorithm);
   }
@@ -84,7 +84,7 @@ class JdkKeyStoreKeyManagementTest {
         "PKCS12 itself finds eventbus-2026 under EVENTBUS-2026");
     assertTrue(km.resolveVerificationKey(shouted).isEmpty());
 
-    Path p12 = Path.of(getClass().getResource("/test-eventbus.p12").toURI());
+    Path p12 = KeyStoreTestFiles.ownerOnlyCopy("/test-eventbus.p12");
     JdkKeyStoreKeyManagement respelled = JdkKeyStoreKeyManagement.loadPkcs12(
         p12, "changeit".toCharArray(), "changeit".toCharArray(), shouted, algorithm);
     assertThrows(KeyAccessException.class, respelled::currentSigningKey,
@@ -96,7 +96,7 @@ class JdkKeyStoreKeyManagementTest {
   void wrongPasswordFails() {
     Path p12;
     try {
-      p12 = Path.of(getClass().getResource("/test-eventbus.p12").toURI());
+      p12 = KeyStoreTestFiles.ownerOnlyCopy("/test-eventbus.p12");
     } catch (Exception e) {
       throw new RuntimeException(e);
     }

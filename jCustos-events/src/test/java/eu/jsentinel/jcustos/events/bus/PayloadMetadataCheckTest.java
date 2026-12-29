@@ -31,6 +31,7 @@ import eu.jsentinel.jcustos.events.api.SignedJCustosEventEnvelope;
 import eu.jsentinel.jcustos.events.codec.CanonicalJCustosEventPayload;
 import eu.jsentinel.jcustos.events.codec.CanonicalJsonPayloadCodec;
 import eu.jsentinel.jcustos.events.codec.PayloadCodec;
+import eu.jsentinel.jcustos.events.codec.PayloadCodecException;
 import eu.jsentinel.jcustos.events.sequence.SequenceValidator;
 import eu.jsentinel.jcustos.events.sequence.SequenceViolationStrategy;
 import eu.jsentinel.jcustos.events.signature.SignatureAlgorithms;
@@ -222,6 +223,27 @@ class PayloadMetadataCheckTest {
     }
     assertTrue(fx.consumePipeline().verify(resignedWithText(canonical), BusFixtures.T0).isValid(),
         "the canonical spelling itself stays valid");
+  }
+
+  @Test
+  @DisplayName("SC107: an escape with a sign or non-ASCII digits does not even decode, and is rejected")
+  void nonRfcEscapeIsRejected() {
+    String canonical = new String(genuine.canonicalPayload(), StandardCharsets.UTF_8);
+    String tenantKey = "\"tenantId\":";
+    List<String> respelled = List.of(
+        canonical.replace(tenantKey, "\"tenant\\u+049d\":"),
+        canonical.replace(tenantKey, "\"tenant\\u\u0660\u0660\u0664\u0669d\":"),
+        canonical.replace(tenantKey, "\"tenant\\u\uFF10\uFF10\uFF14\uFF19d\":"));
+
+    for (String variant : respelled) {
+      // up to 00.86.00 each one decoded to the genuine payload
+      assertThrows(PayloadCodecException.class, () -> new CanonicalJsonPayloadCodec()
+          .decode(variant.getBytes(StandardCharsets.UTF_8)), variant);
+      JCustosEventVerificationResult.PayloadMetadataMismatch mismatch = assertInstanceOf(
+          JCustosEventVerificationResult.PayloadMetadataMismatch.class,
+          fx.consumePipeline().verify(resignedWithText(variant), BusFixtures.T0), variant);
+      assertEquals(ConsumePipeline.FIELD_PAYLOAD, mismatch.field());
+    }
   }
 
   @Test

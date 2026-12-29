@@ -27,13 +27,14 @@ package eu.jsentinel.jcustos.events.keys;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.password.pepper.KeyStorePepperService;
+import eu.jsentinel.jcustos.credential.password.pepper.SecretKeyFiles;
 import eu.jsentinel.jcustos.events.api.EventProducerId;
 import eu.jsentinel.jcustos.events.api.KeyId;
 import eu.jsentinel.jcustos.events.signature.SignatureAlgorithm;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
@@ -44,6 +45,7 @@ import java.security.cert.Certificate;
 import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.X509Certificate;
+import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.Map;
@@ -113,6 +115,37 @@ public final class JdkKeyStoreKeyManagement
 
   private static final String PKCS12 = "PKCS12";
 
+  /**
+   * Largest key-store file that is read: {@value} bytes (SC106), the limit of
+   * the pepper key store ({@link KeyStorePepperService#MAX_KEYSTORE_FILE_BYTES}).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final int MAX_KEYSTORE_FILE_BYTES =
+      KeyStorePepperService.MAX_KEYSTORE_FILE_BYTES;
+
+  /**
+   * Code that starts the message of a {@link KeyAccessException} for a
+   * key-store file that is refused under the file rules (SC106): a symbolic
+   * link, a file with more than one name, one that is not owned by the process
+   * user or is accessible to group or others, one larger than
+   * {@link #MAX_KEYSTORE_FILE_BYTES}, one replaced while it was checked.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String CODE_REJECTED = "events/keystore-rejected";
+
+  /**
+   * Code that starts the message of a {@link KeyAccessException} for a PKCS12
+   * file without an integrity MAC (SC106).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String CODE_NO_INTEGRITY = "events/keystore-no-integrity";
+
   // SL161: shared by every instance derived from one another, so a reload and a
   // revocation reach all of them. Every method reads the store reference once.
   private final AtomicReference<KeyStore> keyStore;
@@ -123,6 +156,11 @@ public final class JdkKeyStoreKeyManagement
   private final Map<KeyId, Set<EventProducerId>> producerBindings;
 
   /**
+   * Wraps a key store the caller loaded itself. The file rules and the
+   * integrity-MAC check of {@link #loadPkcs12} (SC106) do not apply here: whoever
+   * loads the {@code KeyStore} carries the trust in its file and its integrity —
+   * load it with a non-null password, which is what makes the JDK check the MAC.
+   *
    * @param keyStore an already-loaded key store; do not change it while the
    *     instance is in use, replace it with {@link #reload(Path, char[])}
    * @param keyPassword the password protecting private-key entries
@@ -252,10 +290,11 @@ public final class JdkKeyStoreKeyManagement
    * rejected as {@code UnknownKey} or {@code KeyNotAuthorizedForProducer},
    * and every verification that starts after the swap rejects it.
    *
-   * @param path the new {@code .p12} file
-   * @param storePassword the store password of the new file
-   * @throws KeyAccessException if the file cannot be read or is not a PKCS12
-   *     store for the password
+   * @param path the new {@code .p12} file, under the rules of
+   *     {@link #loadPkcs12} (SC106)
+   * @param storePassword the store password of the new file; not empty
+   * @throws KeyAccessException if the file is refused, cannot be read or is
+   *     not a PKCS12 store with an integrity MAC for the password
    * @since 00.87.00
    */
   @ExperimentalJCustosApi
@@ -269,12 +308,29 @@ public final class JdkKeyStoreKeyManagement
    * Loads a PKCS12 key store from a path. The store password may, in
    * production, be sourced from {@code app.eventbus.keystore.password}.
    *
+   * <p>The file is trusted only under the rules of the pepper key store (SC106,
+   * since 00.87.00): it must not be a symbolic link, must be a regular file with
+   * a single name, on POSIX must belong to the user the process runs as and
+   * grant nothing to group or others ({@code chmod 600}), must not grow or be
+   * replaced while it is read, and must not exceed
+   * {@link #MAX_KEYSTORE_FILE_BYTES}; a refusal starts with
+   * {@value #CODE_REJECTED}. The store must carry an integrity MAC — the
+   * {@code keytool} default; a PKCS12 written without one loads under any
+   * password, so whoever could replace the file would supply trusted
+   * verification keys — refused with {@value #CODE_NO_INTEGRITY}. Up to 00.86.00
+   * a group-writable file, a link, and a store without MAC were all loaded.
+   *
    * @param path the {@code .p12} file
-   * @param storePassword the store password
+   * @param storePassword the store password; not empty — {@code KeyStore.load}
+   *     skips the integrity check without one
    * @param keyPassword the private-key password
    * @param currentAlias the current signing alias
    * @param algorithm the signature algorithm
    * @return a configured key-management instance
+   * @throws KeyAccessException if the file is refused, cannot be read or is
+   *     not a PKCS12 store with an integrity MAC for the password; the message
+   *     names the file and the rule, never its content
+   * @throws IllegalArgumentException if {@code storePassword} is empty
    */
   public static JdkKeyStoreKeyManagement loadPkcs12(Path path, char[] storePassword,
       char[] keyPassword, KeyId currentAlias, SignatureAlgorithm algorithm) {
@@ -282,13 +338,34 @@ public final class JdkKeyStoreKeyManagement
         currentAlias, algorithm);
   }
 
+  // SC106 (CWE-732, CWE-345, CWE-59): the store holds the private signing key and the
+  // certificates whose keys verify, so it is read under the rules of the pepper key store -
+  // owner only, no link, the checked file is the read one, bounded - and it must carry the
+  // integrity MAC: without it the JDK loads a planted store under any password.
   private static KeyStore readPkcs12(Path path, char[] storePassword) {
-    try (InputStream in = Files.newInputStream(path)) {
+    Objects.requireNonNull(path, "path");
+    Objects.requireNonNull(storePassword, "storePassword");
+    if (storePassword.length == 0) {
+      // KeyStore.load checks the MAC only with a password; an empty one guards nothing
+      throw new IllegalArgumentException("storePassword must not be empty");
+    }
+    byte[] content;
+    try {
+      content = SecretKeyFiles.readTrustedFile(path, MAX_KEYSTORE_FILE_BYTES, CODE_REJECTED);
+    } catch (IllegalStateException refused) {
+      throw new KeyAccessException(refused.getMessage(), refused);
+    }
+    try {
+      SecretKeyFiles.requirePkcs12MacData(content, CODE_NO_INTEGRITY);
       KeyStore store = KeyStore.getInstance(PKCS12);
-      store.load(in, storePassword);
+      store.load(new ByteArrayInputStream(content), storePassword);
       return store;
+    } catch (IllegalStateException noIntegrity) {
+      throw new KeyAccessException(noIntegrity.getMessage() + " - " + path, noIntegrity);
     } catch (IOException | GeneralSecurityException e) {
       throw new KeyAccessException("Cannot load PKCS12 key store from " + path, e);
+    } finally {
+      Arrays.fill(content, (byte) 0);
     }
   }
 
