@@ -97,6 +97,19 @@ import java.util.function.Predicate;
  * twice the threshold; {@link AbusePatternSignal#attempts()} is counted per bucket and may include
  * attempts up to one bucket - a 31st of the window - older than the window.</p>
  *
+ * <p>One key per client (since 00.87.00, SL049, RF05, CWE-307, CWE-778): every detector keyed by
+ * or counting clients - {@link AbusePattern#PASSWORD_SPRAYING},
+ * {@link AbusePattern#CREDENTIAL_STUFFING} and {@link AbusePattern#RESET_ABUSE} per client -
+ * counts a client address in its {@link AddressBucket address bucket}: an IPv6 address for its
+ * prefix of {@link Config#clientIpv6PrefixLength()} bits (default
+ * {@link LoginAttemptLimits#DEFAULT_IPV6_PREFIX_LENGTH}, a /64), an IPv4 address exactly, as the
+ * address counters of the login policies and of {@link InMemoryAbuseDetectionService} count it.
+ * Set the prefix to the {@link LoginAttemptLimits.AddressLimit#ipv6PrefixLength()} of the address
+ * throttle. Spellings of one address - {@code ::1} and {@code 0:0:0:0:0:0:0:1} - are one client.
+ * Until RF05 spraying and stuffing used the address text as given: a host that picked a new source
+ * address from its /64 for every attempt sprayed any number of user names without a signal, and
+ * the clients of a stuffing run were counted per spelling.</p>
+ *
  * <p>One key per account (since 00.87.00, SL028, CWE-178): user names pass the
  * {@link SubjectKeyCanonicalizer} the monitor is built with - by default
  * {@link SubjectKeyCanonicalizer#defaults()}, so {@code alice}, {@code ALICE} and the full-width
@@ -206,6 +219,17 @@ public final class AbusePatternMonitor implements HasLogger {
    * @param sprayingFailuresOnly             whether only failed sign-ins count for SPRAYING;
    *                                         {@code false} counts successful ones too (since
    *                                         00.87.00, SL027, decision SL027-D1)
+   * @param clientIpv6PrefixLength           bits of an IPv6 client address that identify the
+   *                                         client of every detector keyed by or counting
+   *                                         clients - SPRAYING, STUFFING and RESET_ABUSE per
+   *                                         client - from
+   *                                         {@link LoginAttemptLimits#MIN_IPV6_PREFIX_LENGTH} to
+   *                                         {@link LoginAttemptLimits#MAX_IPV6_PREFIX_LENGTH};
+   *                                         {@link LoginAttemptLimits#DEFAULT_IPV6_PREFIX_LENGTH}
+   *                                         unless set; use the prefix length of the
+   *                                         {@link LoginAttemptLimits.AddressLimit} of the
+   *                                         address throttle; IPv4 addresses are always
+   *                                         exact (since 00.87.00, RF05)
    */
   public record Config(
       int sprayingDistinctUsers,
@@ -217,7 +241,8 @@ public final class AbusePatternMonitor implements HasLogger {
       int resetAbuseDistinctUsersPerClient,
       Duration resetAbuseClientWindow,
       Duration signalCooldown,
-      boolean sprayingFailuresOnly
+      boolean sprayingFailuresOnly,
+      int clientIpv6PrefixLength
   ) {
 
     /**
@@ -262,6 +287,45 @@ public final class AbusePatternMonitor implements HasLogger {
       if (signalCooldown.isNegative()) {
         throw new IllegalArgumentException("signalCooldown must not be negative");
       }
+      if (clientIpv6PrefixLength < LoginAttemptLimits.MIN_IPV6_PREFIX_LENGTH
+          || clientIpv6PrefixLength > LoginAttemptLimits.MAX_IPV6_PREFIX_LENGTH) {
+        throw new IllegalArgumentException("clientIpv6PrefixLength must be between "
+            + LoginAttemptLimits.MIN_IPV6_PREFIX_LENGTH + " and "
+            + LoginAttemptLimits.MAX_IPV6_PREFIX_LENGTH + ": " + clientIpv6PrefixLength);
+      }
+    }
+
+    /**
+     * The tunables of 00.87.00 before RF05; clients are counted with an IPv6 prefix of
+     * {@link LoginAttemptLimits#DEFAULT_IPV6_PREFIX_LENGTH} bits.
+     *
+     * @param sprayingDistinctUsers            see the record description
+     * @param sprayingWindow                   see the record description
+     * @param stuffingDistinctClients          see the record description
+     * @param stuffingWindow                   see the record description
+     * @param resetAbuseAttempts               see the record description
+     * @param resetAbuseWindow                 see the record description
+     * @param resetAbuseDistinctUsersPerClient see the record description
+     * @param resetAbuseClientWindow           see the record description
+     * @param signalCooldown                   see the record description
+     * @param sprayingFailuresOnly             see the record description
+     * @since 00.87.00
+     */
+    public Config(
+        int sprayingDistinctUsers,
+        Duration sprayingWindow,
+        int stuffingDistinctClients,
+        Duration stuffingWindow,
+        int resetAbuseAttempts,
+        Duration resetAbuseWindow,
+        int resetAbuseDistinctUsersPerClient,
+        Duration resetAbuseClientWindow,
+        Duration signalCooldown,
+        boolean sprayingFailuresOnly) {
+      this(sprayingDistinctUsers, sprayingWindow, stuffingDistinctClients, stuffingWindow,
+          resetAbuseAttempts, resetAbuseWindow, resetAbuseDistinctUsersPerClient,
+          resetAbuseClientWindow, signalCooldown, sprayingFailuresOnly,
+          LoginAttemptLimits.DEFAULT_IPV6_PREFIX_LENGTH);
     }
 
     /**
@@ -322,7 +386,8 @@ public final class AbusePatternMonitor implements HasLogger {
      * SPRAYING; 5 distinct clients per username in 15 min → STUFFING;
      * 5 reset attempts per username in 1 h, or reset requests for 10 distinct
      * usernames from one client in 1 h (since 00.87.00) → RESET_ABUSE; at most one signal per
-     * detector and key a minute, and successful sign-ins count for SPRAYING (since 00.87.00).
+     * detector and key a minute, and successful sign-ins count for SPRAYING (since 00.87.00);
+     * an IPv6 client counted per /64 (since 00.87.00, RF05).
      */
     public static Config defaults() {
       return new Config(
@@ -330,7 +395,7 @@ public final class AbusePatternMonitor implements HasLogger {
           5, Duration.ofMinutes(15),
           5, Duration.ofHours(1),
           DEFAULT_RESET_ABUSE_DISTINCT_USERS_PER_CLIENT, DEFAULT_RESET_ABUSE_CLIENT_WINDOW,
-          DEFAULT_SIGNAL_COOLDOWN, false);
+          DEFAULT_SIGNAL_COOLDOWN, false, LoginAttemptLimits.DEFAULT_IPV6_PREFIX_LENGTH);
     }
 
     /**
@@ -344,7 +409,7 @@ public final class AbusePatternMonitor implements HasLogger {
     public Config withSignalCooldown(Duration cooldown) {
       return new Config(sprayingDistinctUsers, sprayingWindow, stuffingDistinctClients,
           stuffingWindow, resetAbuseAttempts, resetAbuseWindow, resetAbuseDistinctUsersPerClient,
-          resetAbuseClientWindow, cooldown, sprayingFailuresOnly);
+          resetAbuseClientWindow, cooldown, sprayingFailuresOnly, clientIpv6PrefixLength);
     }
 
     /**
@@ -358,7 +423,24 @@ public final class AbusePatternMonitor implements HasLogger {
     public Config withSprayingFailuresOnly(boolean failuresOnly) {
       return new Config(sprayingDistinctUsers, sprayingWindow, stuffingDistinctClients,
           stuffingWindow, resetAbuseAttempts, resetAbuseWindow, resetAbuseDistinctUsersPerClient,
-          resetAbuseClientWindow, signalCooldown, failuresOnly);
+          resetAbuseClientWindow, signalCooldown, failuresOnly, clientIpv6PrefixLength);
+    }
+
+    /**
+     * This configuration with another {@link #clientIpv6PrefixLength()} (RF05).
+     *
+     * @param prefixLength bits of an IPv6 client address that identify the client, from
+     *                     {@link LoginAttemptLimits#MIN_IPV6_PREFIX_LENGTH} to
+     *                     {@link LoginAttemptLimits#MAX_IPV6_PREFIX_LENGTH}
+     * @return the new configuration
+     * @throws IllegalArgumentException when {@code prefixLength} is outside its range
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Config withClientIpv6PrefixLength(int prefixLength) {
+      return new Config(sprayingDistinctUsers, sprayingWindow, stuffingDistinctClients,
+          stuffingWindow, resetAbuseAttempts, resetAbuseWindow, resetAbuseDistinctUsersPerClient,
+          resetAbuseClientWindow, signalCooldown, sprayingFailuresOnly, prefixLength);
     }
   }
 
@@ -509,7 +591,7 @@ public final class AbusePatternMonitor implements HasLogger {
     if (context.clientAddress().isEmpty() || account.isEmpty()) {
       return Optional.empty();
     }
-    return observeDistinct(sprayingByClient, tag('c', context.clientAddress().get()),
+    return observeDistinct(sprayingByClient, tag('c', clientOf(context.clientAddress().get())),
         tag('a', account.get()), context.at(), config.sprayingDistinctUsers(),
         AbusePattern.PASSWORD_SPRAYING);
   }
@@ -523,7 +605,8 @@ public final class AbusePatternMonitor implements HasLogger {
       return Optional.empty();
     }
     return observeDistinct(stuffingByUser, tag('a', account.get()),
-        tag('c', context.clientAddress().get()), context.at(), config.stuffingDistinctClients(),
+        tag('c', clientOf(context.clientAddress().get())), context.at(),
+        config.stuffingDistinctClients(),
         AbusePattern.CREDENTIAL_STUFFING);
   }
 
@@ -568,12 +651,8 @@ public final class AbusePatternMonitor implements HasLogger {
 
   /**
    * SL049 (CWE-778): one client requesting resets for many distinct usernames. The client is
-   * counted in its {@link AddressBucket address bucket} - an IPv6 address for its prefix of
-   * {@link LoginAttemptLimits#DEFAULT_IPV6_PREFIX_LENGTH} bits, as the address counters of the
-   * login policies and of {@link InMemoryAbuseDetectionService} count it - so a host cannot
-   * escape the detector by picking a new source address from its prefix for every request. A
-   * request without a username counts as a target of its own: nothing shows that two of them
-   * aim at the same account.
+   * counted in its address bucket ({@link #clientOf(String)}). A request without a username
+   * counts as a target of its own: nothing shows that two of them aim at the same account.
    */
   private Optional<AbusePatternSignal> observeResetAbuseByClient(AbuseAttemptContext context,
                                                                  Optional<String> account) {
@@ -583,11 +662,23 @@ public final class AbusePatternMonitor implements HasLogger {
     if (context.clientAddress().isEmpty()) {
       return Optional.empty();
     }
-    String client = AddressBucket.of(context.clientAddress().get(),
-        LoginAttemptLimits.DEFAULT_IPV6_PREFIX_LENGTH);
+    String client = clientOf(context.clientAddress().get());
     String target = account.orElseGet(this::nextAnonymousTarget);
     return observeDistinct(resetByClient, tag('c', client), tag('a', target), context.at(),
         config.resetAbuseDistinctUsersPerClient(), AbusePattern.RESET_ABUSE);
+  }
+
+  /**
+   * SL049, RF05 (CWE-307, CWE-778): the client an address counts as in every detector - its
+   * {@link AddressBucket address bucket}, an IPv6 address for its prefix of
+   * {@link Config#clientIpv6PrefixLength()} bits (default
+   * {@link LoginAttemptLimits#DEFAULT_IPV6_PREFIX_LENGTH}), as the address counters of the login
+   * policies and of {@link InMemoryAbuseDetectionService} count it - so a host cannot escape a
+   * detector by picking a new source address from its prefix for every request, and two
+   * spellings of one address ({@code ::1}, {@code 0:0:0:0:0:0:0:1}) are one client.
+   */
+  private String clientOf(String address) {
+    return AddressBucket.of(address, config.clientIpv6PrefixLength());
   }
 
   /**

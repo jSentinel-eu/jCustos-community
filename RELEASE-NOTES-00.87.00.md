@@ -1148,6 +1148,15 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | Docs | Javadoc of `AbusePatternMonitor`, `AbusePattern.RESET_ABUSE` and `AbusePatternSignal.distinctTargets`; `docs/security/credentials/playbooks/reset-abuse.md` ("Trigger": what `distinctTargets` 1 and above 1 mean). |
 | Tests | `AbusePatternMonitorResetByClientTest` (9, new): ten requests from `127.0.0.1` for `u0` to `u9` raise exactly one signal with `distinctTargets` 10; from ten loopback addresses none; ten sources of one /64 count as one client; five requests for `alice` still give `distinctTargets` 1; threshold 0 disables the detector, and nine requests without a user name plus one with it reach the threshold; the window expires; with `maxTrackedKeys` 2 three clients leave two; the six-argument `Config` takes the defaults; over a JDK `HttpServer` on loopback with the real `InMemoryAbuseDetectionService` and `AbuseLimitsPolicy.defaults()`, the tenth reset request for ten names from one client raises the signal while every decision of the address throttle is still `Allow`. Two of them, run against the monitor before the fix, fail. |
 
+### Spraying and stuffing count a client in its address bucket (RF05, completes SL049)
+
+| Area | Change |
+|---|---|
+| `AbusePatternMonitor` (CWE-307, CWE-778), behaviour change | The `PASSWORD_SPRAYING` and `CREDENTIAL_STUFFING` detectors count a client address in its `AddressBucket`, as the per-client reset detector has done since SL049 and the address counters of the login policies and of `InMemoryAbuseDetectionService` do (SL033): an IPv6 address for its prefix of `Config.clientIpv6PrefixLength()` bits, IPv4 exactly. Until now both used the address text as given: a host that picked a new source address from its /64 for every attempt sprayed one password over any number of user names without a signal, two spellings of one address (`::1`, `0:0:0:0:0:0:0:1`) were two clients, and the clients of a stuffing run were counted per address and spelling. |
+| `AbusePatternMonitor.Config` | New component `clientIpv6PrefixLength` (32 to 128, as `LoginAttemptLimits.AddressLimit`; default `LoginAttemptLimits.DEFAULT_IPV6_PREFIX_LENGTH`, 64) and the wither `withClientIpv6PrefixLength(int)`, experimental; it applies to all three detectors keyed by or counting clients. The ten-, eight- and six-argument constructors stay and take the default; `Config.defaults()` contains it; the other withers keep it. |
+| Docs | Javadoc of `AbusePatternMonitor` (class description "One key per client", `Config`); `FEATURES.md`; `docs/security/deployment/cluster.md`. |
+| Tests | `AbusePatternMonitorTest` (+5): eight failed sign-ins for eight names from eight addresses of one /64 raise exactly one `PASSWORD_SPRAYING` signal with `distinctTargets` 8 and one client key; `::1` and `0:0:0:0:0:0:0:1` are one client even with a prefix of 128; five failures for `alice` from five addresses of one /64 raise no `CREDENTIAL_STUFFING`; with a prefix of 128 the same five raise it, and with 48 eight /64s of one /48 spray as one client; the default, the older constructors and the withers keep 64, and 31 and 129 are refused. With the raw address as key, as before RF05, four of them fail. |
+
 ### A block lasts its `blockLen`; `retryAfter` is the exact wait (SL026, decisions SL026-D1 and SL026-D2)
 
 | Area | Change |
@@ -3894,6 +3903,14 @@ deploying, check:
   change.** `Config` takes ten components (`signalCooldown`, `sprayingFailuresOnly`), the signal
   six (`suppressedSinceLast`); the previous constructors remain. Code that deconstructs either in
   a record pattern adds the new components.
+- **`AbusePatternMonitor` counts spraying and stuffing clients per address bucket (RF05),
+  behaviour and source change.** An IPv6 client is counted per /64 by default, as by the address
+  throttles, so rotating sources within one prefix no longer hides spraying, and several hosts of
+  one /64 behind a stuffing run count as one client. Set `Config.withClientIpv6PrefixLength(int)`
+  to the `ipv6PrefixLength` of your `LoginAttemptLimits.AddressLimit`; `128` counts every IPv6
+  address exactly, as before (two spellings of one address are still one client). `Config` takes
+  eleven components; the previous constructors remain. Code that deconstructs it in a record
+  pattern adds `clientIpv6PrefixLength`.
 
 - **`PasswordResetConsumeResult.Succeeded` names the account (SL043, decision SL043-D1), breaking
   change.** `Succeeded` is a record `Succeeded(String username)`; `Succeeded.INSTANCE` is removed.

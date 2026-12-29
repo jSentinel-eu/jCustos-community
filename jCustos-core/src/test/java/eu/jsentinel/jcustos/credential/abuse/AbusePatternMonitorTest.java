@@ -258,4 +258,104 @@ class AbusePatternMonitorTest {
     assertEquals(0,
         monitor.snapshotCardinalities().get(AbusePattern.PASSWORD_SPRAYING));
   }
+
+  // RF05 (CWE-307, CWE-778): spraying and stuffing count a client in its address bucket.
+
+  private static List<AbusePatternSignal> ofPattern(List<AbusePatternSignal> signals,
+                                                    AbusePattern pattern) {
+    return signals.stream().filter(s -> s.pattern() == pattern).toList();
+  }
+
+  @Test
+  @DisplayName("RF05: eight names sprayed from eight addresses of one /64 raise one SPRAYING")
+  void sprayingRotatedWithinOnePrefixIsOneClient() {
+    List<AbusePatternSignal> signals = new ArrayList<>();
+    AbusePatternMonitor monitor = new AbusePatternMonitor(
+        AbusePatternMonitor.Config.defaults(), signals::add);
+    for (int i = 0; i < 8; i++) {
+      monitor.observe(login("user-" + i, "2001:db8:1:2::" + Integer.toHexString(i + 1),
+          T0.plusSeconds(i)), AttemptOutcome.FAILURE);
+    }
+    List<AbusePatternSignal> spraying = ofPattern(signals, AbusePattern.PASSWORD_SPRAYING);
+    assertEquals(1, spraying.size(), "signals: " + signals);
+    assertEquals(8, spraying.get(0).distinctTargets());
+    assertEquals(1,
+        monitor.snapshotCardinalities().get(AbusePattern.PASSWORD_SPRAYING));
+  }
+
+  @Test
+  @DisplayName("RF05: ::1 and 0:0:0:0:0:0:0:1 are one client for SPRAYING")
+  void spellingsOfOneAddressAreOneClient() {
+    List<AbusePatternSignal> signals = new ArrayList<>();
+    AbusePatternMonitor monitor = new AbusePatternMonitor(
+        AbusePatternMonitor.Config.defaults().withClientIpv6PrefixLength(128), signals::add);
+    for (int i = 0; i < 8; i++) {
+      String address = i % 2 == 0 ? "::1" : "0:0:0:0:0:0:0:1";
+      monitor.observe(login("user-" + i, address, T0.plusSeconds(i)), AttemptOutcome.FAILURE);
+    }
+    assertEquals(1, ofPattern(signals, AbusePattern.PASSWORD_SPRAYING).size(),
+        "signals: " + signals);
+    assertEquals(1,
+        monitor.snapshotCardinalities().get(AbusePattern.PASSWORD_SPRAYING));
+  }
+
+  @Test
+  @DisplayName("RF05: five failures for one account from five addresses of one /64 are no STUFFING")
+  void stuffingRotatedWithinOnePrefixIsOneClient() {
+    List<AbusePatternSignal> signals = new ArrayList<>();
+    AbusePatternMonitor monitor = new AbusePatternMonitor(
+        AbusePatternMonitor.Config.defaults(), signals::add);
+    for (int i = 0; i < 5; i++) {
+      monitor.observe(login("alice", "2001:db8:1:2::" + Integer.toHexString(i + 1),
+          T0.plusSeconds(i)), AttemptOutcome.FAILURE);
+    }
+    assertTrue(ofPattern(signals, AbusePattern.CREDENTIAL_STUFFING).isEmpty(),
+        "signals: " + signals);
+  }
+
+  @Test
+  @DisplayName("RF05: the client prefix is configurable - /128 counts every IPv6 address exactly")
+  void clientPrefixIsConfigurable() {
+    List<AbusePatternSignal> signals = new ArrayList<>();
+    AbusePatternMonitor monitor = new AbusePatternMonitor(
+        AbusePatternMonitor.Config.defaults().withClientIpv6PrefixLength(128), signals::add);
+    for (int i = 0; i < 5; i++) {
+      monitor.observe(login("alice", "2001:db8:1:2::" + Integer.toHexString(i + 1),
+          T0.plusSeconds(i)), AttemptOutcome.FAILURE);
+    }
+    assertEquals(1, ofPattern(signals, AbusePattern.CREDENTIAL_STUFFING).size(),
+        "signals: " + signals);
+    assertTrue(ofPattern(signals, AbusePattern.PASSWORD_SPRAYING).isEmpty());
+
+    List<AbusePatternSignal> wide = new ArrayList<>();
+    AbusePatternMonitor perSlash48 = new AbusePatternMonitor(
+        AbusePatternMonitor.Config.defaults().withClientIpv6PrefixLength(48), wide::add);
+    for (int i = 0; i < 8; i++) {
+      perSlash48.observe(login("user-" + i, "2001:db8:1:" + Integer.toHexString(i + 1) + "::1",
+          T0.plusSeconds(i)), AttemptOutcome.FAILURE);
+    }
+    assertEquals(1, ofPattern(wide, AbusePattern.PASSWORD_SPRAYING).size(),
+        "signals: " + wide);
+  }
+
+  @Test
+  @DisplayName("RF05: Config keeps the client prefix through its withers and checks its range")
+  void clientPrefixConfig() {
+    AbusePatternMonitor.Config defaults = AbusePatternMonitor.Config.defaults();
+    assertEquals(64, defaults.clientIpv6PrefixLength());
+    assertEquals(64, new AbusePatternMonitor.Config(
+        8, Duration.ofMinutes(5), 5, Duration.ofMinutes(15), 5, Duration.ofHours(1),
+        10, Duration.ofHours(1), Duration.ofMinutes(1), true).clientIpv6PrefixLength());
+    assertEquals(64, new AbusePatternMonitor.Config(
+        8, Duration.ofMinutes(5), 5, Duration.ofMinutes(15), 5, Duration.ofHours(1))
+        .clientIpv6PrefixLength());
+    AbusePatternMonitor.Config narrow = defaults.withClientIpv6PrefixLength(56);
+    assertEquals(56, narrow.clientIpv6PrefixLength());
+    assertEquals(56, narrow.withSignalCooldown(Duration.ZERO).clientIpv6PrefixLength());
+    assertEquals(56, narrow.withSprayingFailuresOnly(true).clientIpv6PrefixLength());
+    assertEquals(32, defaults.withClientIpv6PrefixLength(32).clientIpv6PrefixLength());
+    assertEquals(128, defaults.withClientIpv6PrefixLength(128).clientIpv6PrefixLength());
+    assertThrows(IllegalArgumentException.class, () -> defaults.withClientIpv6PrefixLength(31));
+    assertThrows(IllegalArgumentException.class, () -> defaults.withClientIpv6PrefixLength(129));
+  }
 }

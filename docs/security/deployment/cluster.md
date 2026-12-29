@@ -334,8 +334,10 @@ this release; their limits therefore add up across the nodes.
   The client-address counters count an IPv6 address for its prefix, /64 by default, like the
   address counters of the login policy (since V00.87.00, SL033); give a custom implementation
   the same bucket (`AddressBucket.of`), or a host that rotates its source address within its
-  prefix escapes the address limits. `AbusePatternMonitor` keeps its pattern tables on the heap
-  of one node as well; call its `purgeIdle(now)` from a retention sweep on every node. Since
+  prefix escapes the address limits. `AbusePatternMonitor` counts its clients in the same
+  bucket (spraying, stuffing and reset abuse per client, since V00.87.00, SL049 and RF05; prefix
+  `Config.clientIpv6PrefixLength()`, /64 by default - set it to the prefix of the address limits).
+  It keeps its pattern tables on the heap of one node as well; call its `purgeIdle(now)` from a retention sweep on every node. Since
   V00.87.00 (SL029) it keeps keyed tags under a key drawn per instance instead of user names and
   addresses, so the tables of two nodes cannot be merged or compared, and each node raises at
   most one signal per detector and key per cool-down (SL027) - an alert sums the signals of all
