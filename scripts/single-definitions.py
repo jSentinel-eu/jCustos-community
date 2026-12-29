@@ -17,15 +17,17 @@ and that the hex-escape ban (SC107) holds in the library, the demos and the
 skill templates.
 
 Usage:
-  single-definitions.py [--root <directory>]
+  single-definitions.py [--root <directory>] [--edition enterprise]
 
 Up to 00.83.00 the https rule existed six times with two different rules, the
 JSON reading three times and the JOSE segment counter three times; every
 hardening had to be applied to each copy, and one copy was always missed. The
 checks:
 
-  https rule        a method named requireHttps*/validateHttps* is declared
-                    once, in EndpointSecurity
+  https rule        a method named requireHttps*/validateHttps*/require*Https*
+                    or *Secure*Scheme* is declared once, in EndpointSecurity
+                    (SC152: the webhook exporter of the enterprise edition kept
+                    a copy named requireSecureScheme)
   loopback rule     a method named isLoopback* is declared once, in
                     EndpointSecurity
   dev flag          the string "jcustos.dev" occurs once in code, in
@@ -40,7 +42,10 @@ checks:
                     the argument of equals/equalsIgnoreCase/startsWith/
                     contentEquals, or one of the literals "http", "https",
                     "http://", "https://" (any case) compared that way or as a
-                    switch label - in EndpointSecurity only. An inline
+                    switch label, or a String constant or variable initialised
+                    with such a literal (SC152: SCHEME_HTTPS.equals(scheme)
+                    compares through a named constant) - in EndpointSecurity
+                    only. An inline
                     "https".equalsIgnoreCase(uri.getScheme()) is a second https
                     rule that a method-name search cannot see (RF28: the DX
                     JWKS check let "https:///jwks" pass). Tolerated, with the
@@ -48,8 +53,17 @@ checks:
                     whose rule is not the transport rule: the RFC 8252
                     redirect-URI check of the DX bootstrap (loopback http
                     without the dev flag), the target normalisation of
-                    PostLogoutRedirectValidator and the htu normalisation of
-                    DpopHttpUri (default ports per scheme).
+                    PostLogoutRedirectValidator, the htu normalisation of
+                    DpopHttpUri (default ports per scheme) and the origin
+                    rules (RFC 6454) of SecurityKeyChecks, RestOriginGuard and
+                    WebAuthnConfiguration.
+
+With --edition enterprise the root is the enterprise repository, which holds
+none of the single definitions: there every match of a rule is a second
+definition, except the scheme comparisons of the authorisation server that
+follow a rule of their own (ENTERPRISE_SCHEME_CHECK_EXCEPTIONS), and a missing
+home is not reported. The enterprise gate (jCustos-enterprise/scripts/gate.sh,
+stage preflight) runs it so (SC152).
 
 One rule is a ban, searched beyond the library modules:
 
@@ -98,6 +112,25 @@ SCHEME_CHECK_EXCEPTIONS = {
     CORE + "oidc/api/PostLogoutRedirectValidator.java": 4,
     # RFC 9449 section 4.3: the default port of the htu claim per scheme (2)
     "jCustos-dpop/src/main/java/eu/jsentinel/jcustos/dpop/DpopHttpUri.java": 2,
+    # SC152, found by the scheme-constant search: origins (RFC 6454), not endpoints jCustos calls.
+    # the default port of a WebAuthn origin in the DX key checks (1 constant)
+    "jCustos-dx/src/main/java/eu/jsentinel/jcustos/dx/internal/SecurityKeyChecks.java": 1,
+    # the origin allowlist of the REST adapters: scheme of an origin, loopback dev origins (2)
+    "jCustos-rest/src/main/java/eu/jsentinel/jcustos/rest/RestOriginGuard.java": 2,
+    # the canonical form of a WebAuthn origin and its default port (2 constants)
+    "jCustos-webauthn/src/main/java/eu/jsentinel/jcustos/webauthn/WebAuthnConfiguration.java": 2,
+}
+# SC152: the same for the enterprise repository (--edition enterprise), whose authorisation
+# server compares schemes under rules that are not the transport rule.
+_OAUTH2 = "jCustos-oauth2-server/src/main/java/eu/jsentinel/jcustos/oauth2/server/"
+ENTERPRISE_SCHEME_CHECK_EXCEPTIONS = {
+    # RFC 8252 section 7.3: loopback redirect URIs of a registered client, and the lower-case
+    # scheme of a redirect URI (4)
+    _OAUTH2 + "AllowedProvider.java": 4,
+    # RFC 8252 / RFC 9700 redirect-URI rules of the authorisation endpoint (2)
+    _OAUTH2 + "AuthorizationEndpoint.java": 2,
+    # client metadata documents: the client id URL and the redirect URIs it lists (2)
+    _OAUTH2 + "ClientMetadataDocuments.java": 2,
 }
 # A literal that names an http(s) scheme; strip() keeps it for the scheme check.
 SCHEME_LITERAL = re.compile(r'"(?i:https?(?:://)?)"')
@@ -112,7 +145,9 @@ SCHEME_CHECK = re.compile(
     # "https".equals(x), x.startsWith("https://"), case "https" ->
     + r"|" + _SCHEME_TEXT + r"\s*" + _COMPARE
     + r"|" + _COMPARE + r"\s*" + _SCHEME_TEXT
-    + r"|\bcase\s+" + _SCHEME_TEXT)
+    + r"|\bcase\s+" + _SCHEME_TEXT
+    # SC152: String SCHEME_HTTPS = "https"; - the comparison then reads the constant
+    + r"|\bString\s+\w+\s*=\s*" + _SCHEME_TEXT)
 
 
 def declaration(name_pattern):
@@ -126,7 +161,8 @@ def declaration(name_pattern):
 # may match once only, explanation, the most matches a tolerated file may have - a file that is
 # not named there may match any number of times)
 RULES = (
-    ("https rule", declaration(r"(?:requireHttps|validateHttps)\w*"), (ENDPOINT_SECURITY,), True,
+    ("https rule", declaration(r"(?:requireHttps|validateHttps|require\w*Https|\w*Secure\w*Scheme)\w*"),
+     (ENDPOINT_SECURITY,), True,
      "declare no https check of your own; call EndpointSecurity.requireHttps(uri, errorCode)", {}),
     ("loopback rule", declaration(r"isLoopback\w*"), (ENDPOINT_SECURITY,), True,
      "recognise loopback hosts with EndpointSecurity.isLoopbackHost(host)", {}),
@@ -191,11 +227,15 @@ def strip(source):
 
 def main(argv):
     root = pathlib.Path(".")
+    enterprise = False
     args = list(argv)
     while args:
         arg = args.pop(0)
         if arg == "--root" and args:
             root = pathlib.Path(args.pop(0))
+        elif arg == "--edition" and args and args[0] == "enterprise":
+            args.pop(0)
+            enterprise = True
         else:
             print(__doc__.split("Usage:")[1].split("\n\n")[0], file=sys.stderr)
             return EXIT_USAGE
@@ -215,10 +255,16 @@ def main(argv):
 
     problems = 0
     for label, _, allowed, once, hint, limits in RULES:
+        if enterprise:
+            # SC152: the homes are in the community edition; here every match is a copy.
+            limits = ENTERPRISE_SCHEME_CHECK_EXCEPTIONS if label == "scheme check" else {}
+            allowed = tuple(limits)
         strays = [(file, hits) for file, hits in found[label] if file not in allowed]
         hits_in_home = sum(hits for file, hits in found[label] if file == REQUIRED[label])
         problem_count = problems
-        if hits_in_home == 0:
+        if enterprise:
+            pass
+        elif hits_in_home == 0:
             problems += 1
             print(f"{label}: the definition in {REQUIRED[label]} is missing")
         elif once and hits_in_home > 1:
@@ -233,7 +279,8 @@ def main(argv):
                 print(f"{label}: {file} matches {hits}x, its own rule accounts for "
                       f"{limits[file]} - {hint}")
         if problems == problem_count:
-            print(f"{label}: one definition, {REQUIRED[label]}")
+            print(f"{label}: no copy, the definition is in the community edition" if enterprise
+                  else f"{label}: one definition, {REQUIRED[label]}")
     for label, globs, hint in BANS:
         searched, problem_count = 0, problems
         for path in sorted({p for glob in globs for p in root.glob(glob)}):

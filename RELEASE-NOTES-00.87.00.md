@@ -3015,6 +3015,16 @@ SC112 describes the defect that SL202 removed: on a filesystem without the `posi
 | Docs | Javadoc of the SPI and of `InMemoryEnvelopeStore`; `docs/dx/5-minute-setup-eventbus.md` section 6. |
 | Tests | `InMemoryEnvelopeStoreTest` (+3): a window of three over five appends keeps 3, 4, 5 with their positions and counts two evictions; a window below one is refused; the head of the unbounded store. `InMemoryEnvelopeStoreContractTest` runs the window case. |
 
+### The search for second definitions sees constants and runs over the enterprise edition (SC152, decision SC152-D1, CWE-1041)
+
+| Area | Change |
+|---|---|
+| `scripts/single-definitions.py` | The webhook exporter of the enterprise edition kept a copy of the transport rule as it was before decision F03, which the check of ER31 (decision F05) could not see: it compared the scheme through a constant (`SCHEME_HTTPS.equals(scheme)`), its method was named `requireSecureScheme`, and the check ran over this repository only. The scheme check now also counts a `String` initialised with `"http"`, `"https"`, `"http://"` or `"https://"`, and the https rule also matches methods named `require*Https*` and `*Secure*Scheme*`. New mode `--edition enterprise` for a repository without the single definitions: every match is a copy, except the redirect-URI rules of the authorisation server. The constant search found three origin rules (RFC 6454) that are not the transport rule; `SecurityKeyChecks`, `RestOriginGuard` and `WebAuthnConfiguration` are tolerated with their number of matches. |
+| `EndpointSecurity` | The Javadoc names the webhook exporter of the enterprise edition among its callers. |
+| Docs | `FEATURES.md` (row `jCustos-events-webhook`): the https rule follows `EndpointSecurity`, loopback `http` only with `jcustos.dev=true`. |
+| Enterprise | `WebhookPublisherConfig` calls `EndpointSecurity.requireHttps`, and the enterprise gate runs the script with `--edition enterprise` (see the enterprise release notes). |
+| Tests | `scripts/tests/test_single_definitions.py` (5 new): a copy behind a scheme constant with the method `requireSecureScheme` is reported under the https rule and the scheme check; the enterprise mode reports that copy and no missing home, passes a tree without copies and tolerates a redirect-URI comparison of the authorisation server; an unknown edition is a usage error. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the

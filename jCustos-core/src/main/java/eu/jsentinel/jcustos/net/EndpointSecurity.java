@@ -25,8 +25,9 @@ import java.util.Objects;
 
 /**
  * The one transport rule for every endpoint jCustos calls on its own: token, PAR, revocation,
- * introspection and device endpoints, discovery and UserInfo, JWKS, the HIBP range API and the
- * token endpoints of the propagation strategies (JS-SEC-098, CWE-319, CWE-1041).
+ * introspection and device endpoints, discovery and UserInfo, JWKS, the HIBP range API, the
+ * token endpoints of the propagation strategies and, since 00.87.00, the webhook exporter of the
+ * Enterprise Edition (JS-SEC-098, CWE-319, CWE-1041).
  *
  * <p>Up to 00.83.00 six copies of this check existed with two different rules: the JWKS client
  * and the HIBP checker accepted plain {@code http} to {@code localhost}, {@code 127.0.0.1} and
