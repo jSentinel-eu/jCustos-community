@@ -20,6 +20,14 @@ Synthetic releases 0.0.1 and 0.0.2 of jCustos-core with all six kinds of file,
 signed with a throw-away key in a temporary GNUPGHOME, served by a real HTTP
 server on the loopback interface; real curl and gpg, no network.
 
+RF01: after the upload the files are compared with what the release build
+installed into its local repository (install:install before deploy:deploy),
+not with the source tree. Maven 4 publishes the consumer POM as <a>-<v>.pom and
+the source POM as <a>-<v>-build.pom; up to RF01 the BOM's POM was compared with
+jCustos-bom/pom.xml and every real release failed after its upload. The
+jCustos-bom cases model that with a consumer POM whose bytes differ from the
+source POM.
+
 Run: python3 -I -B -m unittest discover -s scripts/tests -t scripts/tests
 """
 import hashlib
@@ -40,6 +48,7 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 LIBRARY = REPOSITORY / "scripts" / "lib" / "release-common.sh"
 DEPLOY = REPOSITORY / "scripts" / "deploy-jsentinel.sh"
 MODULE = "jCustos-core"
+BOM = "jCustos-bom"
 GROUP_PATH = "eu/jsentinel"
 SUFFIXES = (".pom", ".jar", "-sources.jar", "-javadoc.jar", "-cyclonedx.json", "-cyclonedx.xml")
 
@@ -79,6 +88,23 @@ def release_files(version, artifact=MODULE, variant=""):
                            f"<metadata><component type=\"library\"><group>eu.jsentinel</group><name>{artifact}</name>"
                            f"<version>{version}</version></component></metadata><!--{variant}--></bom>\n").encode(),
     }
+
+
+def bom_poms(version):
+    """(source POM, consumer POM) of a synthetic jCustos-bom: Maven 4 drops the comments and reformats the root."""
+    entries = ("  <dependencyManagement><dependencies><dependency><groupId>eu.jsentinel</groupId>"
+               f"<artifactId>jCustos-core</artifactId><version>{version}</version></dependency>"
+               "</dependencies></dependencyManagement>\n")
+    source = ('<?xml version="1.0" encoding="UTF-8"?>\n<project xmlns="http://maven.apache.org/POM/4.0.0"\n'
+              '         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n  <modelVersion>4.0.0</modelVersion>\n'
+              "  <!-- This POM deliberately has NO <parent>. -->\n  <groupId>eu.jsentinel</groupId>\n"
+              f"  <artifactId>{BOM}</artifactId>\n  <version>{version}</version>\n  <packaging>pom</packaging>\n"
+              f"{entries}</project>\n").encode()
+    consumer = ('<?xml version="1.0" encoding="UTF-8"?>\n<project xmlns="http://maven.apache.org/POM/4.0.0" '
+                'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n  <modelVersion>4.0.0</modelVersion>\n'
+                f"  <groupId>eu.jsentinel</groupId>\n  <artifactId>{BOM}</artifactId>\n  <version>{version}</version>\n"
+                f"  <packaging>pom</packaging>\n{entries}</project>\n").encode()
+    return source, consumer
 
 
 def serve(directory):
@@ -129,36 +155,44 @@ class VerifyPublishedTest(unittest.TestCase):
                                "--output", "-"], input=data, env=self.environment, capture_output=True, check=True,
                               timeout=60).stdout
 
-    def publish(self, version, files, signatures=None):
+    def publish(self, version, files, signatures=None, module=MODULE):
         """Places files ({suffix: bytes}) with their signatures under the path of version."""
-        target = self.served / GROUP_PATH / MODULE / version
+        target = self.served / GROUP_PATH / module / version
         target.mkdir(parents=True, exist_ok=True)
         signatures = signatures or {}
         for suffix, data in files.items():
-            (target / f"{MODULE}-{version}{suffix}").write_bytes(data)
+            (target / f"{module}-{version}{suffix}").write_bytes(data)
             signature = signatures.get(suffix, self.signature(data))
             if signature is not None:
-                (target / f"{MODULE}-{version}{suffix}.asc").write_bytes(signature)
+                (target / f"{module}-{version}{suffix}.asc").write_bytes(signature)
 
-    def build_output(self, version, files):
-        """A source root whose project-local repository holds files as a release build leaves them."""
-        root = self.directory / "build"
-        target = root / "target" / "project-local-repo" / "eu.jsentinel" / MODULE / version
+    def build_output(self, version, files, module=MODULE, build_pom=None):
+        """The local repository a release build installed files into (install:install, RF01): the
+        consumer POM under <a>-<v>.pom and the source POM beside it as <a>-<v>-build.pom."""
+        repository = self.directory / "local-repository"
+        target = repository / GROUP_PATH / module / version
         target.mkdir(parents=True, exist_ok=True)
         for suffix, data in files.items():
-            name = f"{MODULE}-{version}-consumer.pom" if suffix == ".pom" else f"{MODULE}-{version}{suffix}"
-            (target / name).write_bytes(data)
-        return root
+            (target / f"{module}-{version}{suffix}").write_bytes(data)
+        (target / f"{module}-{version}-build.pom").write_bytes(
+            build_pom if build_pom is not None else b"<project><!-- build POM --></project>\n")
+        return repository
 
-    def verify(self, version, build_root="", manifest=""):
-        snippet = (f'JC_DRY_RUN=true; jc_verify_published "{version}" "{MODULE}" "{build_root}" "{manifest}" ""; '
-                   'printf "failures=%s\\n" "$JC_CHECK_FAILURES"')
+    def shell(self, snippet):
         run = subprocess.run(["bash", "-c", f'. "{LIBRARY}"; {snippet}'], capture_output=True, text=True,
                              timeout=300, env=dict(self.environment, JCUSTOS_VERIFY_BASE_URL=self.base,
                                                    JCUSTOS_RELEASE_KEY_FINGERPRINT=self.pinned))
         failures = re.search(r"failures=(\d+)", run.stdout)
         self.assertIsNotNone(failures, run.stdout + run.stderr)
         return int(failures.group(1)), run.stdout
+
+    def verify(self, version, build_root="", manifest="", module=MODULE):
+        return self.shell(f'JC_DRY_RUN=true; jc_verify_published "{version}" "{module}" "{build_root}" "{manifest}" ""; '
+                          'printf "failures=%s\\n" "$JC_CHECK_FAILURES"')
+
+    def check_comparison_files(self, repository, version, module=MODULE):
+        return self.shell(f'JC_DRY_RUN=true; jc_check_comparison_files "{repository}" "{module}" "{version}"; '
+                          'printf "failures=%s\\n" "$JC_CHECK_FAILURES"')
 
     def test_a_the_signed_files_of_an_older_release_under_a_newer_version_fail(self):
         self.publish("0.0.2", release_files("0.0.1"))
@@ -224,7 +258,7 @@ class VerifyPublishedTest(unittest.TestCase):
         manifest = self.directory / "jsentinel-release.manifest.txt"
         failures, output = self.verify("0.0.2", build_root=self.build_output("0.0.2", files), manifest=manifest)
         self.assertEqual(0, failures, output)
-        self.assertIn("6 of 6 files equal the build output of this run (SHA-256).", output)
+        self.assertIn("6 of 6 files equal the build output of this run (SHA-256, as installed into", output)
         self.assertEqual(12, len(manifest.read_text(encoding="utf-8").splitlines()))
         failures, output = self.verify("0.0.2", manifest=manifest)
         self.assertEqual(0, failures, output)
@@ -235,6 +269,66 @@ class VerifyPublishedTest(unittest.TestCase):
         failures, output = self.verify("0.0.2", manifest=manifest)
         self.assertEqual(1, failures, output)
         self.assertIn("another signature than the release manifest lists: jCustos-core-0.0.2.jar.asc", output)
+
+    def test_f_the_bom_passes_against_the_consumer_pom_maven_installed(self):
+        """RF01: the registry serves the consumer POM, whose bytes differ from jCustos-bom/pom.xml."""
+        source, consumer = bom_poms("0.0.2")
+        self.assertNotEqual(source, consumer)
+        tree = self.directory / "source" / BOM
+        tree.mkdir(parents=True)
+        (tree / "pom.xml").write_bytes(source)
+        self.publish("0.0.2", {".pom": consumer}, module=BOM)
+        repository = self.build_output("0.0.2", {".pom": consumer}, module=BOM, build_pom=source)
+        manifest = self.directory / "jsentinel-release.manifest.txt"
+        failures, output = self.verify("0.0.2", build_root=repository, manifest=manifest, module=BOM)
+        self.assertEqual(0, failures, output)
+        self.assertIn("1 of 1 files equal the build output of this run", output)
+        self.assertEqual(2, len(manifest.read_text(encoding="utf-8").splitlines()))
+        # Compared with the source POM, as up to RF01, the same upload fails.
+        (repository / GROUP_PATH / BOM / "0.0.2" / f"{BOM}-0.0.2.pom").write_bytes(source)
+        manifest.unlink()
+        failures, output = self.verify("0.0.2", build_root=repository, manifest=manifest, module=BOM)
+        self.assertEqual(1, failures, output)
+        self.assertIn("[FAIL] the registry serves other bytes than this run built: jCustos-bom-0.0.2.pom", output)
+        self.assertFalse(manifest.exists())
+
+    def test_g_the_path_to_compare_the_bom_with_is_never_the_source_pom(self):
+        root = self.directory / "source"
+        for module in (BOM, MODULE, "jCustos-community-parent"):
+            name = f"{module}-0.0.2.pom"
+            run = subprocess.run(["bash", "-c", f'. "{LIBRARY}"; jc_published_path "{root}" "{module}" 0.0.2 "{name}"'],
+                                 capture_output=True, text=True, timeout=60, env=self.environment, check=True)
+            self.assertEqual(f"{root}/{GROUP_PATH}/{module}/0.0.2/{name}", run.stdout.strip())
+            self.assertNotIn("pom.xml", run.stdout)
+
+    def test_h_the_dry_run_check_requires_every_file_and_the_consumer_pom(self):
+        source, consumer = bom_poms("0.0.2")
+        repository = self.build_output("0.0.2", {".pom": consumer}, module=BOM, build_pom=source)
+        failures, output = self.check_comparison_files(repository, "0.0.2", module=BOM)
+        self.assertEqual(0, failures, output)
+        # The build POM under the name of the consumer POM.
+        bom_pom = repository / GROUP_PATH / BOM / "0.0.2" / f"{BOM}-0.0.2.pom"
+        bom_pom.write_bytes(source)
+        failures, output = self.check_comparison_files(repository, "0.0.2", module=BOM)
+        self.assertEqual(1, failures, output)
+        self.assertIn("jCustos-bom-0.0.2.pom has the bytes of the build POM", output)
+        # No build POM beside it: not what Maven 4 installs.
+        (repository / GROUP_PATH / BOM / "0.0.2" / f"{BOM}-0.0.2-build.pom").unlink()
+        failures, output = self.check_comparison_files(repository, "0.0.2", module=BOM)
+        self.assertEqual(1, failures, output)
+        self.assertIn("has no build POM beside it", output)
+        # A jar module with a missing Javadoc jar and no POM at all.
+        files = release_files("0.0.2")
+        del files["-javadoc.jar"]
+        del files[".pom"]
+        repository = self.build_output("0.0.2", files)
+        failures, output = self.check_comparison_files(repository, "0.0.2")
+        self.assertEqual(2, failures, output)
+        self.assertIn("nothing installed to compare the published jCustos-core-0.0.2.pom with", output)
+        self.assertIn("nothing installed to compare the published jCustos-core-0.0.2-javadoc.jar with", output)
+        files = release_files("0.0.2")
+        failures, output = self.check_comparison_files(self.build_output("0.0.2", files), "0.0.2")
+        self.assertEqual(0, failures, output)
 
     def test_a_javadoc_jar_of_another_version_fails(self):
         files = release_files("0.0.2")

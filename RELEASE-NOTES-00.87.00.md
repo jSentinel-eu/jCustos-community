@@ -3235,6 +3235,16 @@ The five log lines of `MyLoginView` in `demo-vaadin` and `demo-vaadin-rest-clien
 | Docs | Header and usage of `deploy-jsentinel.sh`; `docs/security/release-verification.md`. |
 | Tests | `scripts/tests/test_verify_published.py` (9), with synthetic releases 0.0.1 and 0.0.2 of `jCustos-core` in all six kinds of file, signed by a throw-away key and served by a loopback HTTP server: the signed 0.0.1 files under 0.0.2 fail with "carries a valid release signature, but is not that artefact" for all six; a POM of another module and a Javadoc jar of another version fail; a sources jar with a foreign signature and a Javadoc jar without one fail; a jar of a second build fails against the build output (and no manifest is written) and against a manifest; the complete release passes without, with the build output (6 of 6, 12 manifest lines) and with the manifest, and a re-signed jar fails against the manifest; `--manifest` needs a file and `--verify-published`, and `JCUSTOS_VERIFY_BASE_URL` is refused outside it. Against the function before this change all six behavioural tests fail. |
 
+### The check after the upload compares with what Maven deployed (RF01, follow-up to SC168)
+
+| Area | Change |
+|---|---|
+| Problem | The check after the upload introduced with SC168 compared the `jCustos-bom-<version>.pom` the registry serves with the source file `jCustos-bom/pom.xml`. Maven 4 publishes a transformed consumer POM as `.pom` and the source POM as `-build.pom` only (locally: `jCustos-bom/pom.xml` and the installed `-build.pom` sha256 `424de637...`, the installed `.pom` `6cf84a7f...`; `repo.jsentinel.eu` serves the consumer POM for 00.85.00). Every real release would therefore have failed after a correct, signed upload and asked the maintainer to remove a valid version from the registry by hand. The dry run never called the check, so nothing showed it before the first upload. Fails closed; not a security weakness. The Central path reads the installed local repository and was not affected. |
+| `scripts/deploy-jsentinel.sh` | The release build runs `clean verify install:install deploy:deploy`: `install:install` writes what `deploy:deploy` uploads - the consumer POMs and the `.asc` files - into the empty local repository of the run, and the check after the upload compares with it. The dry run of a release builds with `clean verify install:install` into its private local repository (nothing is signed or uploaded) and checks, per module, that every file to compare exists and that each POM is the consumer POM. |
+| `scripts/lib/release-common.sh` | New `jc_published_path` (`<local repository>/eu/jsentinel/<module>/<version>/<file>`, as `clean-bundle-for-central.sh` reads it) and `jc_check_comparison_files` (every kind of file of `jc_published_suffixes` present; the POM has a `-build.pom` beside it and other bytes than that one). `jc_verify_published` takes the local repository the release build installed into as its third argument instead of the source root and no longer uses `jc_planned_path`, whose comment now says that it names the source POM for the BOM and serves dry-run listings only. |
+| Docs | Header and usage of `deploy-jsentinel.sh`; `docs/security/release-verification.md`; `FEATURES.md`. |
+| Tests | `scripts/tests/test_verify_published.py` (12, +3): a `jCustos-bom` release whose consumer POM differs from the source POM passes against the installed consumer POM (1 of 1, manifest with 2 lines) and fails, as before RF01, when the comparison file is the source POM; `jc_published_path` never names `pom.xml` for the BOM, a library or the parent; `jc_check_comparison_files` passes a complete set and fails for the build POM under the consumer POM's name, for a POM without `-build.pom` beside it and for a missing POM or Javadoc jar. The existing cases use the installed layout. Against the library before this change the three new tests fail. A manual run of `./mvnw -f <copy of jCustos-bom> -Dmaven.repo.local=<empty directory> clean verify install:install` installed the consumer POM with sha256 `6cf84a7f...` and the build POM with `424de637...`. |
+
 ### The account-takeover playbook removes the second factors the attacker enrolled (SC169, CWE-613, CWE-1059)
 
 | Area | Change |
@@ -5799,7 +5809,10 @@ deploying, check:
   a dry run refuse `JCUSTOS_VERIFY_BASE_URL`; keep a copy of
   `target/registry-release-<version>/jsentinel-release.manifest.txt` and pass it to
   `--verify-published --manifest` for a later check of the bytes. A test dependency on a Guava
-  below 33.7.2 now fails the build.
+  below 33.7.2 now fails the build. The release build of `deploy-jsentinel.sh` runs
+  `install:install` before `deploy:deploy`, and its dry run installs into the private local
+  repository as well; a script calling `jc_verify_published` passes that local repository instead of
+  the source root (RF01).
 - **One account per canonical name in the reference directories (SC113), behaviour change.**
   Projects rendered from the skills take `InMemoryUserDirectory` or `PersistentUserDirectory`
   again. Names are now compared as the login throttle compares them (NFKC, lower case, trimmed):

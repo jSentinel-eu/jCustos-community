@@ -61,9 +61,15 @@
 #     title), and its SHA-256 compared with the build output of this run
 #     (SC168); a signature binds bytes to a key, not to a path, so a signed file
 #     of an older release under the new version would pass the signature check
-#     alone. The script fails otherwise; the version is then on the registry
-#     and has to be removed there by hand, because releases are not
-#     overwritten. A passing run writes the SHA-256 of every file and .asc to
+#     alone. The build output is what Maven deployed: the release build runs
+#     install:install before deploy:deploy into its empty local repository and
+#     the check reads the files there, the consumer POMs included (RF01). Up to
+#     RF01 it compared the BOM's POM with jCustos-bom/pom.xml, which Maven 4
+#     publishes as -build.pom only, and every real release failed after its
+#     upload; the dry run of a release now installs as well and checks that
+#     every file to compare exists and that each POM is the consumer POM.
+#     The script fails otherwise; the version is then on the registry and has
+#     to be removed there by hand, because releases are not overwritten. A passing run writes the SHA-256 of every file and .asc to
 #     target/registry-release-<version>/jsentinel-release.manifest.txt, for a
 #     later --verify-published --manifest.
 #   * A release also requires that every Claude Code skill names the version
@@ -94,8 +100,10 @@
 #   scripts/deploy-jsentinel.sh --check-log <maven log>
 #
 #   --dry-run           Performs every check and the complete build with
-#                       "verify", but neither signs nor uploads. Lists per
-#                       module what would be signed and uploaded, and where to.
+#                       "verify" (a release also with "install:install" into
+#                       its private local repository), but neither signs nor
+#                       uploads. Lists per module what would be signed and
+#                       uploaded, and where to.
 #                       Failed checks are reported and the run goes on.
 #   --verify-published  Uploads nothing. Fetches POM, jar, sources, Javadoc
 #                       and both SBOM formats of every module of <version>
@@ -315,10 +323,14 @@ if [ "$RELEASE" = true ]; then
   jc_say "Local repository: $LOCAL_REPOSITORY (empty)"
   MAVEN=(./mvnw -B -V -C "-Dmaven.repo.local=$LOCAL_REPOSITORY" -Dmaven.test.skip=true -pl "$(jc_demo_exclusions)")
   if [ "$JC_DRY_RUN" = true ]; then
-    MAVEN+=(-P "_release_prepare,_java" clean verify)
+    # install:install as in the release, so that the dry run checks the files the check after
+    # the upload compares with (RF01).
+    MAVEN+=(-P "_release_prepare,_java" clean verify install:install)
   else
     jc_require_tools gpg
-    MAVEN+=(-P "_release_prepare,_release_sign-artifacts,_java,?gpg" "-Dgpg.keyname=$JCUSTOS_RELEASE_KEY_FINGERPRINT" clean verify deploy:deploy)
+    # install:install writes what deploy:deploy uploads - the consumer POMs and the .asc files -
+    # into the empty local repository; the check after the upload compares with it (RF01).
+    MAVEN+=(-P "_release_prepare,_release_sign-artifacts,_java,?gpg" "-Dgpg.keyname=$JCUSTOS_RELEASE_KEY_FINGERPRINT" clean verify install:install deploy:deploy)
   fi
 elif [ "$JC_DRY_RUN" = true ]; then
   MAVEN+=(clean verify)
@@ -356,7 +368,10 @@ if [ "$JC_DRY_RUN" = true ]; then
   for module in $MODULES; do
     MODULE_COUNT=$((MODULE_COUNT + 1))
     files=$(jc_planned_files "$BUILD_ROOT" "$module" "$VERSION")
-    [ "$RELEASE" = false ] || jc_check_module_files "$module" "$VERSION" "$files"
+    if [ "$RELEASE" = true ]; then
+      jc_check_module_files "$module" "$VERSION" "$files"
+      jc_check_comparison_files "$LOCAL_REPOSITORY" "$module" "$VERSION"
+    fi
     for name in $files; do
       FILE_COUNT=$((FILE_COUNT + 1))
       if [ "$RELEASE" = true ]; then
@@ -376,7 +391,10 @@ fi
 if [ "$RELEASE" = true ]; then
   JC_DRY_RUN=true
   check_uploads "$LOG"
-  [ "$JC_CHECK_FAILURES" -eq 0 ] && jc_verify_published "$VERSION" "$MODULES" "$BUILD_ROOT" "$WORK/jsentinel-release.manifest.txt" ""
+  for module in $MODULES; do
+    jc_check_comparison_files "$LOCAL_REPOSITORY" "$module" "$VERSION"
+  done
+  [ "$JC_CHECK_FAILURES" -eq 0 ] && jc_verify_published "$VERSION" "$MODULES" "$LOCAL_REPOSITORY" "$WORK/jsentinel-release.manifest.txt" ""
   if [ "$JC_CHECK_FAILURES" -ne 0 ]; then
     jc_die "$VERSION is on the registry, but not as a signed release ($JC_CHECK_FAILURES finding(s) above). Remove the version there before the next attempt."
   fi

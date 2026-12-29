@@ -348,7 +348,15 @@ check and the whole build without signing, installing or uploading anything.
    the Javadoc title) and its SHA-256 with the build output of the run. A
    signature binds bytes to a key, not to a path: up to 00.86.00 a correctly
    signed file of an older release, served under the new version, passed, and
-   sources, Javadoc and the XML SBOM were not fetched at all (SC168). A
+   sources, Javadoc and the XML SBOM were not fetched at all (SC168). The
+   build output is what Maven deployed: the release build runs
+   `install:install` before `deploy:deploy` into its empty local repository,
+   and every file is compared with the one installed there, the consumer POM
+   that Maven 4 publishes as `<artifactId>-<version>.pom` included - never
+   with a POM of the source tree, which Maven 4 publishes as
+   `<artifactId>-<version>-build.pom` only (RF01). The dry run of a release
+   installs as well and fails when a file to compare is missing or a POM is
+   not the consumer POM. A
    passing run writes the SHA-256 of every file and signature to
    `target/registry-release-<version>/jsentinel-release.manifest.txt`; keep a
    copy with the release.

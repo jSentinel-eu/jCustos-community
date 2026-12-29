@@ -798,7 +798,12 @@ jc_planned_files() {
   done
 }
 
-# Path of a planned file inside the source tree of a dry run.
+# Path of a planned file inside the source tree of a dry run. For the BOM this
+# is the source POM, which is not what Maven 4 publishes: the consumer POM it
+# installs and deploys as <a>-<v>.pom is a transformed copy, and the source POM
+# goes out as <a>-<v>-build.pom. Good enough to list names and sizes in a dry
+# run; never a file to compare published bytes with - jc_published_path is
+# (RF01).
 jc_planned_path() {
   local source_root="$1" module="$2" version="$3" name="$4"
   if [ "$module" = "$JC_BOM_ARTIFACT" ]; then
@@ -809,6 +814,43 @@ jc_planned_path() {
   "$module-$version.pom") name="$module-$version-consumer.pom" ;;
   esac
   printf '%s\n' "$source_root/target/project-local-repo/$JC_GROUP_ID/$module/$version/$name"
+}
+
+# Path of published file $4 of module $2 in version $3 inside the local
+# repository $1 the release build installed into (install:install before
+# deploy:deploy, as clean-bundle-for-central.sh reads it): the bytes Maven
+# deployed, including the consumer POM under <a>-<v>.pom and, where the signing
+# plugin made one, the .asc beside it. Up to RF01 the check after the upload
+# compared the BOM's POM with the source jCustos-bom/pom.xml, which Maven 4
+# publishes as -build.pom only, so every real release failed after its upload.
+jc_published_path() {
+  printf '%s\n' "$1/$JC_GROUP_PATH/$2/$3/$4"
+}
+
+# Checks that every file the check after the upload compares with exists in
+# the local repository $1 for module $2 in version $3, and that the POM there
+# is Maven 4's consumer POM: the build POM lies beside it as <a>-<v>-build.pom
+# and its bytes differ from it. Run by the dry run of a release, which installs
+# into its private local repository as the release does, and before the check
+# after the upload; failures go through jc_fail (RF01).
+jc_check_comparison_files() {
+  local local_repository="$1" module="$2" version="$3" suffix name file build_pom
+  for suffix in $(jc_published_suffixes "$module"); do
+    name="$module-$version$suffix"
+    file=$(jc_published_path "$local_repository" "$module" "$version" "$name")
+    if [ ! -f "$file" ]; then
+      jc_fail "$module: nothing installed to compare the published $name with: $file"
+      continue
+    fi
+    [ "$suffix" = .pom ] || continue
+    build_pom=$(jc_published_path "$local_repository" "$module" "$version" "$module-$version-build.pom")
+    if [ ! -f "$build_pom" ]; then
+      jc_fail "$module: $name has no build POM beside it ($build_pom); it is not the consumer POM Maven 4 installs"
+    elif [ "$(jc_sha256 "$file")" = "$(jc_sha256 "$build_pom")" ]; then
+      jc_fail "$module: $name has the bytes of the build POM, not those of the consumer POM Maven 4 publishes"
+    fi
+  done
+  return 0
 }
 
 # The acceptance checks every release artefact set has to pass, whatever the
@@ -1000,9 +1042,13 @@ jc_manifest_sha256() {
 # pinned key, and for a file whose signature verified the coordinates it
 # declares against its path (jc_coordinates_match): a signature binds bytes to
 # a key, not to a path (SC168). $3, after the upload: the
-# source root of this run's build - every fetched file and, where the build
-# kept one, its .asc are compared by SHA-256 with the build output, and a
-# release manifest is written to $4. $3 empty and $4 set (--manifest): the
+# local repository this run's release build installed into (install:install
+# before deploy:deploy) - every fetched file and, where the build signed it,
+# its .asc are compared by SHA-256 with the file Maven installed there
+# (jc_published_path), the consumer POM included, and a release manifest is
+# written to $4. Up to RF01 $3 was the source root and the BOM's POM was
+# compared with jCustos-bom/pom.xml, which Maven 4 publishes as -build.pom
+# only. $3 empty and $4 set (--manifest): the
 # files and their .asc are compared with the manifest a release run wrote.
 # Neither: signature and coordinates only, and the output says so. $5: the
 # base URL of a second repository whose copies must have the same bytes
@@ -1010,7 +1056,7 @@ jc_manifest_sha256() {
 # signing runs. Failed checks go through jc_fail; the caller sets JC_DRY_RUN
 # to report all of them. Used by deploy-jsentinel.sh.
 jc_verify_published() {
-  local version="$1" modules="$2" build_root="${3:-}" manifest="${4:-}" compare_base="${5:-}"
+  local version="$1" modules="$2" installed="${3:-}" manifest="${4:-}" compare_base="${5:-}"
   local base="${JCUSTOS_VERIFY_BASE_URL:-$JC_RELEASES_URL}"
   local directory module name url suffix missing=0 checked=0 unverified=0 foreign=0 compared=0 bound=0
   local mismatch local_file entry expected written=""
@@ -1023,7 +1069,7 @@ jc_verify_published() {
   trap "rm -rf '$directory'" EXIT
   jc_say "Verifying $JC_GROUP_ID $version on $base"
   jc_check_trust_anchor
-  if [ -n "$build_root" ] && [ -n "$manifest" ]; then
+  if [ -n "$installed" ] && [ -n "$manifest" ]; then
     written="$manifest"
     : >"$written.part"
   fi
@@ -1053,15 +1099,15 @@ jc_verify_published() {
         jc_fail "$name carries a valid release signature, but is not that artefact: $mismatch"
         continue
       fi
-      if [ -n "$build_root" ]; then
-        local_file=$(jc_planned_path "$build_root" "$module" "$version" "$name")
+      if [ -n "$installed" ]; then
+        local_file=$(jc_published_path "$installed" "$module" "$version" "$name")
         if [ ! -f "$local_file" ]; then
-          jc_fail "no build output to compare $name with: $local_file"
+          jc_fail "nothing this run installed to compare $name with: $local_file"
         elif [ "$(jc_sha256 "$directory/$name")" != "$(jc_sha256 "$local_file")" ]; then
           jc_fail "the registry serves other bytes than this run built: $name"
         else
           bound=$((bound + 1))
-          # The build keeps the signature beside the file when the signing plugin attached it there.
+          # The signature lies beside the file when the signing plugin attached it, as in a release.
           if [ -f "$local_file.asc" ] && [ "$(jc_sha256 "$directory/$name.asc")" != "$(jc_sha256 "$local_file.asc")" ]; then
             jc_fail "the registry serves another signature than this run made: $name.asc"
           fi
@@ -1090,8 +1136,8 @@ jc_verify_published() {
   done
   jc_say ""
   jc_say "$checked files checked (POM, jar, sources, Javadoc and SBOMs): $missing missing or unsigned, $unverified not verified against $(jc_release_key_description), $foreign signed but not the artefact of their path."
-  if [ -n "$build_root" ]; then
-    jc_say "$bound of $checked files equal the build output of this run (SHA-256)."
+  if [ -n "$installed" ]; then
+    jc_say "$bound of $checked files equal the build output of this run (SHA-256, as installed into $installed)."
   elif [ -n "$manifest" ]; then
     jc_say "$bound of $checked files and their signatures equal the release manifest $manifest (SHA-256)."
   else
