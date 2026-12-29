@@ -142,12 +142,13 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
   sessions on other nodes are not reached. A session this node restored from a persisted or
   replicated HTTP session after a restart or failover ends at its next checked request here,
   not at once (SC097, since 00.87.00); with session persistence or replication configure
-  `.sessions(s -> s.storeBacked(...))`. The Eclipse-Store session store keeps at most 64
-  records per account, and a revoked record makes room at the bound once its session is past
+  `.sessions(s -> s.storeBacked(...))`. The Eclipse-Store session store and, since RF08,
+  `InMemorySessionStore` keep at most 64 records per account, and a revoked record makes room at the bound once its session is past
   the absolute lifetime of the registered policy (SC110, since 00.87.00): an account that signs
   in very often and then signs out everywhere can refuse only its own new sessions, not the
   sessions of other users; log the `persistence/session-store-subject-quota-exceeded` refusal
-  where the login saves its record. Until 00.84.30 the
+  (`sessions/in-memory-store-subject-quota-exceeded` for the in-memory store) where the login
+  saves its record. Until 00.84.30 the
   scope ended no session and still audited a `LogoutPerformed` with `sessionId = null`; now
   each ended session is audited under its session reference: one `LogoutPerformed`, and for a
   session that was live on this node a `SessionInvalidated` (reason `Revoked` when reached

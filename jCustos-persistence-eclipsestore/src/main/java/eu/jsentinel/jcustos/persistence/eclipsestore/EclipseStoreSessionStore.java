@@ -77,7 +77,8 @@ import static java.util.Objects.requireNonNull;
  * days. A record that is not active - a revocation, an expiry - is never refused by the quota.
  * The records of an account are read from a transient index by account that the table keeps
  * beside its own and rebuilds on open, so a sign-in counts the account's own records and does
- * not walk the store (CWE-400); {@link #findBySubject} reads the same index.</p>
+ * not walk the store (CWE-400); {@link #findBySubject} reads the same index.
+ * {@code InMemorySessionStore} applies the same quota since 00.87.00 (RF08).</p>
  *
  * <p>Records carry no expiry of their own — wrap the store in a
  * {@code SweepingSessionStore} to retire stale and terminal records by

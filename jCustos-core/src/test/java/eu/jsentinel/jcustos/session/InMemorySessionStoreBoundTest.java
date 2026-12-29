@@ -81,7 +81,9 @@ class InMemorySessionStoreBoundTest {
   void boundHolds() {
     InMemorySessionStore store = new InMemorySessionStore(1_000);
     for (int i = 0; i < 200_000; i++) {
-      store.save(record("s-" + i, SessionStatus.ACTIVE, T0));
+      // RF08: one subject per record, so the bound - not the quota per account - is measured
+      store.save(new SessionRecord(SessionId.of("s-" + i), SubjectId.of("user-" + i),
+          TenantId.DEFAULT, T0, T0, JCustosVersion.INITIAL, SessionStatus.ACTIVE));
       if (i % 10_000 == 0) {
         assertTrue(store.findAll().size() <= 1_000, "bound exceeded after " + i);
       }

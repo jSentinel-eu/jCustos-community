@@ -277,7 +277,8 @@ class SessionManagementViewTenantScopeTest extends BrowserlessTest {
   @DisplayName("the grid lists at most MAX_LISTED_SESSIONS records and says so")
   void gridIsCapped() {
     for (int i = 0; i < SessionManagementView.MAX_LISTED_SESSIONS; i++) {
-      store.save(record("sid-acme-extra-" + i, "acme-user", ACME));
+      // RF08: one subject per session, the store holds at most 64 records per account
+      store.save(record("sid-acme-extra-" + i, "acme-user-" + i, ACME));
     }
     SessionManagementView view = view(new ArrayList<>(), SessionManagementScope.currentTenant());
 

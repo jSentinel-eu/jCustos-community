@@ -16,12 +16,20 @@
  */
 package eu.jsentinel.jcustos.session;
 
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.logout.StoreBackedSubjectSessionRegistry;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 
@@ -168,5 +176,180 @@ class InMemorySessionStoreTest {
   @DisplayName("delete rejects null id")
   void deleteRejectsNull() {
     assertThrows(NullPointerException.class, () -> store.delete(null));
+  }
+
+  // ── RF08: quota per account ─────────────────────────────────────
+
+  /**
+   * RF08 (CWE-770, completes SL053 and SC110): one account holds at most
+   * {@code maxRecordsPerSubject} records, so it can neither evict the sessions of other
+   * accounts nor, by signing out everywhere, block their sign-in. Real store, real
+   * {@link StoreBackedSubjectSessionRegistry}, a real {@link TimeoutSessionPolicy} registered at
+   * the resolver and a clock the test moves. No mocks.
+   */
+  @Nested
+  @DisplayName("RF08: quota per account")
+  class QuotaPerAccount {
+
+    private static final Instant T0 = Instant.parse("2026-12-01T10:00:00Z");
+    private static final SubjectId VICTIM = new SubjectId("victim");
+    private static final SubjectId ATTACKER = new SubjectId("attacker");
+
+    private final MovableClock clock = new MovableClock(T0);
+
+    @AfterEach
+    void resetResolver() {
+      JCustosServiceResolver.resetAll();
+    }
+
+    private SessionRecord active(String sid, String subject) {
+      return new SessionRecord(new SessionId(sid), new SubjectId(subject), TenantId.DEFAULT,
+          clock.instant(), clock.instant(), JCustosVersion.INITIAL, SessionStatus.ACTIVE);
+    }
+
+    private List<String> idsOf(InMemorySessionStore quotaStore, SubjectId subject) {
+      return quotaStore.findBySubject(TenantId.DEFAULT, subject).stream()
+          .map(record -> record.sessionId().value())
+          .toList();
+    }
+
+    @Test
+    @DisplayName("one account that signs in 20 times keeps 3 records, cannot evict the victim and,"
+        + " signed out everywhere, refuses only its own new sessions")
+    void floodingAccountCannotEvictOrBlockOthers() {
+      JCustosServiceResolver.resetAll();
+      JCustosServiceResolver.setSessionPolicy(
+          new TimeoutSessionPolicy<>(TimeoutSessionPolicy.Config.defaults(), clock, null));
+      InMemorySessionStore quotaStore = new InMemorySessionStore(10, 3, clock);
+      StoreBackedSubjectSessionRegistry registry =
+          new StoreBackedSubjectSessionRegistry(quotaStore, TenantId.DEFAULT, clock);
+
+      registry.register(VICTIM, "victim-1");
+      for (int i = 0; i < 20; i++) {
+        registry.register(ATTACKER, "attacker-" + i);
+      }
+
+      assertEquals(SessionStatus.ACTIVE, quotaStore.findById(new SessionId("victim-1"))
+          .orElseThrow(() -> new AssertionError("the flood evicted the victim's session"))
+          .status());
+      assertEquals(List.of("attacker-17", "attacker-18", "attacker-19"),
+          idsOf(quotaStore, ATTACKER), "the attacker keeps its three newest records");
+      assertEquals(17, quotaStore.evictionCount());
+
+      // "sign out everywhere": three revocations within their retention and the lifetime
+      assertEquals(3, registry.clearAll(ATTACKER).size());
+
+      registry.register(VICTIM, "victim-2");
+      assertEquals(List.of("victim-1", "victim-2"), idsOf(quotaStore, VICTIM),
+          "the victim still signs in");
+
+      IllegalStateException refused = assertThrows(IllegalStateException.class,
+          () -> registry.register(ATTACKER, "attacker-new"));
+      assertTrue(refused.getMessage().startsWith(InMemorySessionStore.SUBJECT_QUOTA_EXCEEDED_CODE),
+          refused.getMessage());
+      assertFalse(refused.getMessage().contains("attacker"),
+          "the refusal names neither subject nor session");
+      assertFalse(quotaStore.findById(new SessionId("attacker-new")).isPresent());
+      assertEquals(List.of("attacker-17", "attacker-18", "attacker-19"),
+          idsOf(quotaStore, ATTACKER), "no revocation within its retention was given up");
+      quotaStore.findBySubject(TenantId.DEFAULT, ATTACKER).forEach(record ->
+          assertEquals(SessionStatus.REVOKED, record.status()));
+
+      // past the absolute lifetime and the grace the revocations protect nothing any more
+      clock.advance(TimeoutSessionPolicy.Config.defaults().absoluteLifetime()
+          .plus(SessionEvictionOrder.REVOKED_GRACE).plusMinutes(1));
+      registry.register(ATTACKER, "attacker-later");
+      assertEquals(List.of("attacker-18", "attacker-19", "attacker-later"),
+          idsOf(quotaStore, ATTACKER), "the oldest retired revocation made room");
+    }
+
+    @Test
+    @DisplayName("at its quota an account displaces its own oldest active record, never another"
+        + " account's, also when the store is full")
+    void quotaEvictsOwnOldestActive() {
+      InMemorySessionStore quotaStore = new InMemorySessionStore(4, 2, clock);
+      quotaStore.save(active("v-1", "victim"));
+      quotaStore.save(active("v-2", "victim"));
+      quotaStore.save(active("a-1", "attacker"));
+      quotaStore.save(active("a-2", "attacker"));
+      for (int i = 3; i < 50; i++) {
+        quotaStore.save(active("a-" + i, "attacker"));
+      }
+      assertEquals(List.of("v-1", "v-2"), idsOf(quotaStore, VICTIM));
+      assertEquals(List.of("a-48", "a-49"), idsOf(quotaStore, ATTACKER));
+      assertEquals(4, quotaStore.findAll().size());
+    }
+
+    @Test
+    @DisplayName("an update keeps its place, a delete leaves the index, a revocation of a new id"
+        + " is never refused by the quota")
+    void indexFollowsUpdatesAndDeletes() {
+      InMemorySessionStore quotaStore = new InMemorySessionStore(100, 3, clock);
+      quotaStore.save(active("s-1", "alice"));
+      quotaStore.save(active("s-2", "alice"));
+      quotaStore.save(active("s-3", "alice"));
+      quotaStore.save(active("s-1", "alice").withLastActivityAt(T0.plusSeconds(5)));
+      assertEquals(List.of("s-1", "s-2", "s-3"), idsOf(quotaStore, new SubjectId("alice")),
+          "an update of a known session neither evicts nor moves it");
+      assertEquals(0, quotaStore.evictionCount());
+
+      assertTrue(quotaStore.delete(new SessionId("s-2")));
+      assertEquals(List.of("s-1", "s-3"), idsOf(quotaStore, new SubjectId("alice")));
+      quotaStore.save(active("s-4", "alice"));
+      quotaStore.save(active("s-5", "alice"));
+      assertEquals(List.of("s-3", "s-4", "s-5"), idsOf(quotaStore, new SubjectId("alice")),
+          "the quota displaced the oldest active record");
+
+      quotaStore.save(active("s-6", "alice").revokedAt(T0));
+      assertEquals(4, quotaStore.findBySubject(TenantId.DEFAULT, new SubjectId("alice")).size(),
+          "a record that is not active passes the quota");
+    }
+
+    @Test
+    @DisplayName("the quota is per tenant and subject; the default is 64, a quota below 1 is refused")
+    void quotaPerTenantAndDefaults() {
+      InMemorySessionStore quotaStore = new InMemorySessionStore(100, 1, clock);
+      quotaStore.save(active("d-1", "alice"));
+      quotaStore.save(new SessionRecord(new SessionId("acme-1"), new SubjectId("alice"), ACME,
+          T0, T0, JCustosVersion.INITIAL, SessionStatus.ACTIVE));
+      assertEquals(2, quotaStore.findAll().size(), "alice of acme is another account");
+
+      assertEquals(64, InMemorySessionStore.DEFAULT_MAX_RECORDS_PER_SUBJECT);
+      assertEquals(InMemorySessionStore.DEFAULT_MAX_RECORDS_PER_SUBJECT,
+          new InMemorySessionStore().maxRecordsPerSubject());
+      assertEquals(InMemorySessionStore.DEFAULT_MAX_RECORDS_PER_SUBJECT,
+          new InMemorySessionStore(10, clock).maxRecordsPerSubject());
+      assertEquals("sessions/in-memory-store-subject-quota-exceeded",
+          InMemorySessionStore.SUBJECT_QUOTA_EXCEEDED_CODE);
+      assertThrows(IllegalArgumentException.class, () -> new InMemorySessionStore(10, 0, clock));
+    }
+  }
+
+  /** A clock the test moves forward. */
+  private static final class MovableClock extends Clock {
+    private volatile Instant now;
+
+    MovableClock(Instant now) {
+      this.now = now;
+    }
+
+    void advance(Duration by) {
+      now = now.plus(by);
+    }
+
+    @Override
+    public ZoneId getZone() {
+      return ZoneOffset.UTC;
+    }
+
+    @Override
+    public Clock withZone(ZoneId zone) {
+      return this;
+    }
+
+    @Override
+    public Instant instant() {
+      return now;
+    }
   }
 }

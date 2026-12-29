@@ -63,7 +63,10 @@ import java.util.Optional;
  * over for the record's {@code createdAt} and {@link SessionEvictionOrder#REVOKED_GRACE} has
  * passed since the revocation; within the absolute lifetime it never may. The shipped bounded
  * stores apply {@link SessionEvictionOrder#isRetired(SessionRecord, java.time.Instant,
- * SessionPolicy)}; the Eclipse-Store adapter also bounds the records of one account.
+ * SessionPolicy)}; both also bound the records of one account (tenant and subject id) to a
+ * quota of 64 by default - the Eclipse-Store adapter since SC110, {@link InMemorySessionStore}
+ * since RF08 - so that one account can neither evict the sessions of other accounts nor fill
+ * the store with revocations that refuse their sign-in.
  *
  * <p>Implementations must be thread-safe.
  */
