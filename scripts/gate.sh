@@ -35,7 +35,11 @@
 #                    SA45), SECURITY.md, README.md and
 #                    docs/security/release-verification.md name the release
 #                    key pinned in scripts/lib/release-common.sh (the same
-#                    script, SA42), the reverse-proxy guide still shows the nginx
+#                    script, SA42), the operator documents (docs/security,
+#                    SECURITY.md, FEATURES.md) name no jSentinel-era module,
+#                    type or package and only tests, classes, pages and the
+#                    release key that exist (scripts/docs-references.py,
+#                    SC174), the reverse-proxy guide still shows the nginx
 #                    X-Forwarded-For line
 #                    (SB27) and every skill text that recommends
 #                    trustedProxies(...) states the append-or-replace
@@ -276,6 +280,13 @@ else
   open_decisions=0
   jc_say "SECURITY.md is missing"
 fi
+# SC174 (CWE-1059): a checklist or playbook that names a module, test or class that no longer
+# exists is ticked off although nothing was checked - the FIPS checklist searched for
+# jSentinel-crypto-bc while jCustos-crypto-bc was on the classpath.
+if ! python3 -I scripts/docs-references.py >"$GATE_DIR/docs-references.log" 2>&1; then
+  problems=$((problems + 1))
+  cat "$GATE_DIR/docs-references.log"
+fi
 # SB27 (CWE-348): nginx passes a client's X-Forwarded-For on unchanged unless the configuration
 # sets it, and the trusted-proxy resolver then returns the address the client chose. The guide
 # must keep showing the directive, so that a rewrite of the page cannot drop it unnoticed.
@@ -342,7 +353,7 @@ if [ "$ignored_but_tracked" != 0 ]; then
   jc_say "$ignored_but_tracked tracked file(s) are covered by .gitignore:"
   git ls-files -ci --exclude-standard | head -20
 fi
-DETAIL="scripts parse and their tests pass, wrapper checksum set, installed Maven distribution matches its manifest, nothing switches an enforcer rule off, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}, workflows conform, no credential on a curl command line, no fixed temporary name, no ClickUp snapshot"
+DETAIL="scripts parse and their tests pass, wrapper checksum set, installed Maven distribution matches its manifest, nothing switches an enforcer rule off, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, operator documents name existing modules, tests, classes and pages, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}, workflows conform, no credential on a curl command line, no fixed temporary name, no ClickUp snapshot"
 if [ "$problems" != 0 ]; then
   record preflight FAIL "$problems problem(s), see above"
 elif [ "$open_decisions" != 0 ]; then

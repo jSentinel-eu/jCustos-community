@@ -92,6 +92,11 @@ public final class NimbusJwtValidator implements JwtValidator {
     this(allowList, jwksClient, expectations, Instant::now);
   }
 
+  /** Test seam (SC176): the key source the validator was built with. */
+  JwksClient jwksClient() {
+    return jwksClient;
+  }
+
   @Override
   public Result<ValidatedJwt, JwtValidationError> validate(String compactJwt) {
     if (compactJwt == null || compactJwt.isBlank()) {

@@ -96,10 +96,14 @@ public class PermissionDemoCard extends Composite<VerticalLayout> {
         "Same outcome as Pattern C, but assembled through the starter's "
             + "SecuredUi.button(...) fluent builder. No explicit "
             + "Requirement construction, no separate addClickListener call. "
-            + "The trailing button uses .requiresPolicy("
-            + "BootstrapServiceInitListener.POLICY_ADMIN_OR_EDIT) to "
-            + "demonstrate the V00.73 PolicyRegistry path — the policy is "
-            + "registered in BootstrapServiceInitListener via "
+            + "SecuredUi.button(...) shapes only what the user sees: its "
+            + "onClick listener is not checked again when the click arrives. "
+            + "The trailing button is therefore bound with SecuredUi.action(...)"
+            + ".requiresPolicy(BootstrapServiceInitListener.POLICY_ADMIN_OR_EDIT), "
+            + "which evaluates the policy again at the click, refuses it and "
+            + "audits ACTION_DENIED - use that for buttons that trigger a "
+            + "privileged action. The policy is registered in "
+            + "BootstrapServiceInitListener via "
             + "JCustosPolicies.anyRoleOrPermission(...)."));
     root.add(buildSecuredUiButtonRow());
 
@@ -149,12 +153,13 @@ public class PermissionDemoCard extends Composite<VerticalLayout> {
     row.add(buildSecuredUiButton(DemoPermission.DEMO_VIEW, "View something"));
     row.add(buildSecuredUiButton(DemoPermission.DEMO_EDIT, "Edit something"));
     row.add(buildSecuredUiButton(DemoPermission.DEMO_ADMIN, "Admin operation"));
-    Button policyButton = SecuredUi.button(
-            "Policy — " + BootstrapServiceInitListener.POLICY_ADMIN_OR_EDIT)
+    // SC175: a button that performs an action checks the click itself.
+    Button policyButton = SecuredUi.action(
+            new Button("Policy — " + BootstrapServiceInitListener.POLICY_ADMIN_OR_EDIT),
+            event -> policySuccess())
         .requiresPolicy(BootstrapServiceInitListener.POLICY_ADMIN_OR_EDIT)
         .disableWhenDenied()
-        .onClick(event -> policySuccess())
-        .build();
+        .bind();
     policyButton.addThemeVariants(ButtonVariant.LUMO_CONTRAST, ButtonVariant.LUMO_SMALL);
     row.add(policyButton);
     return row;

@@ -320,6 +320,17 @@ public final class SecuredUi {
       this.label = Objects.requireNonNull(label, "label");
     }
 
+    /**
+     * Attaches the click listener of the button. The requirement decides only what the button
+     * shows; the listener runs whenever Vaadin delivers the click and is <em>not</em> checked
+     * again - also after the permission was withdrawn while the page stayed open. Bind a
+     * button that performs a privileged operation with
+     * {@link SecuredUi#action(Component, ComponentEventListener)}, or check in the listener
+     * ({@code PermissionGuard.require*}, a secured service) (SC175).
+     *
+     * @param listener what a click does; non-null
+     * @return this builder
+     */
     public SecuredButtonBuilder onClick(ComponentEventListener<ClickEvent<Button>> listener) {
       this.clickListener = Objects.requireNonNull(listener, "listener");
       return this;
@@ -392,6 +403,15 @@ public final class SecuredUi {
       this.label = Objects.requireNonNull(label, "label");
     }
 
+    /**
+     * Attaches the click listener of the menu item. As for
+     * {@link SecuredButtonBuilder#onClick(ComponentEventListener)}, the listener is <em>not</em>
+     * checked again when the click arrives; bind a menu item that performs a privileged
+     * operation with {@link SecuredUi#action(Component, ComponentEventListener)} (SC175).
+     *
+     * @param listener what a click does; non-null
+     * @return this builder
+     */
     public SecuredMenuItemBuilder onClick(ComponentEventListener<ClickEvent<MenuItem>> listener) {
       this.clickListener = Objects.requireNonNull(listener, "listener");
       return this;

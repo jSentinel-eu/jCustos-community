@@ -51,15 +51,15 @@ SL117). Such a row is no implemented control; `gaps.md` names it under
 | PWH-D2 | Argon2id (BouncyCastle)                           | ✅ | `jCustos-crypto-bc` `Argon2idPasswordHashProvider`       | `Argon2idPasswordHashProviderTest`                   | ASVS 2.4.1, 2.4.2     | CWE-916   |
 | PWH-D3 | bcrypt (BouncyCastle)                             | ✅ | `jCustos-crypto-bc` `BcryptPasswordHashProvider`         | `BcryptPasswordHashProviderTest`                     | ASVS 2.4.1, 2.4.2, 2.4.4 | CWE-916   |
 | PWH-D4 | scrypt (BouncyCastle)                             | ✅ | `jCustos-crypto-bc` `ScryptPasswordHashProvider`         | `ScryptPasswordHashProviderTest`                     | ASVS 2.4.1, 2.4.2     | CWE-916   |
-| PWH-D5 | Modern profile factory                            | ✅ | `BouncyCastleHashingServices.modern()`                    | `CrossProviderTest`                                  | —                    | —         |
+| PWH-D5 | Modern profile factory                            | ✅ | `BouncyCastleHashingServices.modern()`                    | `ModernProfileIntegrationTest`                       | —                    | —         |
 | PWH-D7 | PKCS#11 / HSM pepper key (docs only)              | 📄 | `docs/.../pkcs11-hsm-pepper-key.md`                       | n/a                                                  | ASVS 2.4.5; NIST 5.1.1.2 | CWE-320   |
 
 ## E — Pepper
 
 | ID    | Feature                                          | Status | Code                                                      | Tests                                                | Standards            | CWE       |
 |-------|--------------------------------------------------|:------:|-----------------------------------------------------------|------------------------------------------------------|----------------------|-----------|
-| PWH-E1 | `PepperService` SPI + InMemory impl               | ✅ | `credential.password.pepper.*`                            | `PepperServiceTest`                                  | ASVS 2.4.5            | CWE-522   |
-| PWH-E2 | Pepper rotation `RehashReason.PEPPER_KEY_ROTATED` | ✅ | `RehashDecisionEngine`                                    | `RehashDecisionEngineTest`, `PepperCompromisePlaybookTest` | —                    | CWE-916   |
+| PWH-E1 | `PepperService` SPI + InMemory impl               | ✅ | `credential.password.pepper.*`                            | `InMemoryPepperServiceTest`, `FilePepperServiceTest`, `KeyStorePepperServiceTest`, `PepperIntegrationTest` | ASVS 2.4.5            | CWE-522   |
+| PWH-E2 | Pepper rotation `RehashReason.PEPPER_KEY_ROTATED`; stock scan for the old key id | ✅ | `RehashDecisionEngine`, `PepperKeyUsageScan` | `RehashDecisionEngineTest`, `PepperCompromisePlaybookTest`, `PepperKeyUsageScanTest` | —                    | CWE-916, CWE-778 |
 
 ## F — Compromised passwords
 

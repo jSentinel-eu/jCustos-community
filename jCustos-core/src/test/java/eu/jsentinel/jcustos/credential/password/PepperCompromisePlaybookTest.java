@@ -32,6 +32,7 @@ import eu.jsentinel.jcustos.credential.change.PasswordChangeResult;
 import eu.jsentinel.jcustos.credential.change.PasswordChangeService;
 import eu.jsentinel.jcustos.credential.emergency.EmergencyPolicyOverride;
 import eu.jsentinel.jcustos.credential.emergency.MassCredentialStatusChange;
+import eu.jsentinel.jcustos.credential.emergency.PepperKeyUsageScan;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleDecision;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate;
@@ -53,6 +54,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -147,16 +152,11 @@ class PepperCompromisePlaybookTest {
 
   /**
    * Step 4 of the playbook: over the same user names the mass change receives, the accounts
-   * whose stored envelope still carries {@code keyId}.
+   * whose stored envelope still carries {@code keyId} - since 00.87.00 through the helper the
+   * playbook names (SC178).
    */
   private List<String> storeScan(List<String> usernames, String keyId) {
-    return usernames.stream()
-        .filter(name -> kit.credentials.findByUsername(name)
-            .map(CredentialRecord::encodedHash)
-            .flatMap(PepperCompromisePlaybookTest::pepperKeyIdOf)
-            .filter(keyId::equals)
-            .isPresent())
-        .toList();
+    return new PepperKeyUsageScan(kit.credentials).scan(usernames, keyId).accountsOnKey();
   }
 
   private PasswordChangeService changeService(PasswordHashingService hashing) {
@@ -362,6 +362,41 @@ class PepperCompromisePlaybookTest {
       assertInstanceOf(CredentialVerificationResult.Verified.class,
           removed.verify(PASSWORD.toCharArray(), after.encodedHash()),
           "the possibly leaked password is in use again, now under the new key");
+    }
+  }
+
+  @Nested
+  @DisplayName("SC178 - the playbook text: stock scan, no key id in the audit stream")
+  class PlaybookText {
+
+    private String read(String relative) throws IOException {
+      Path repository = Path.of("..").toAbsolutePath().normalize();
+      return Files.readString(repository.resolve(relative), StandardCharsets.UTF_8);
+    }
+
+    @Test
+    @DisplayName("pepper-compromise.md decides the decommission by PepperKeyUsageScan, not by audit")
+    void playbookUsesTheScan() throws IOException {
+      String playbook = read("docs/security/credentials/playbooks/pepper-compromise.md");
+
+      assertTrue(playbook.contains("new PepperKeyUsageScan(credentialStore).scan(usernames, \"pepper-old\")"));
+      assertTrue(playbook.contains("report.clean()"));
+      assertFalse(playbook.contains("no further verifications using the old pepper key id"));
+      assertFalse(playbook.contains("carry `pepperKeyIdPresent=true` with the new id"),
+          "no credential audit event carries a key id");
+      assertFalse(playbook.contains("so the scan stops at the first one"),
+          "the helper counts an undecodable record and goes on");
+      assertTrue(playbook.contains("`PEPPER_KEY_ROTATED` last"),
+          "the rehash reason has the lowest priority");
+    }
+
+    @Test
+    @DisplayName("the audit checklist and the PKCS#11 guide point to the scan")
+    void siblingsPointToTheScan() throws IOException {
+      assertTrue(read("docs/security/credentials/playbooks/audit-review-checklist.md")
+          .contains("`PEPPER_KEY_ROTATED` has the lowest priority"));
+      assertTrue(read("docs/security/credentials/standards/pkcs11-hsm-pepper-key.md")
+          .contains("`PepperKeyUsageScan`"));
     }
   }
 

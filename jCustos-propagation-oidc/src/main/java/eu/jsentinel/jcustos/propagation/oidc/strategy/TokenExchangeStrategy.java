@@ -101,6 +101,11 @@ public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLo
    * Convenience: the default HTTP client (connect timeout, no redirects) and an
    * {@link InMemoryTokenExchangeCache}.
    *
+   * <p>The default client negotiates TLS 1.3 or TLS 1.2 (the JDK default) and is therefore not
+   * the client of the FIPS profile, which admits TLS 1.3 only for the token endpoint: there pass
+   * {@code Tls13HttpClients.newClient()} (or {@code MutualTls.httpClient(...)}) to the
+   * constructor that takes an {@code HttpClient} (SC176).
+   *
    * @param tokenEndpoint        the token endpoint; https, or loopback http with
    *                             {@code -Djcustos.dev=true}
    * @param clientAuthentication how the client authenticates to the token endpoint, for

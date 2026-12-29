@@ -65,7 +65,7 @@ such a route is a probe with an oversized request path. The WARN line
 |------------------------------------|---------------------------------------------------------|
 | `CredentialVerificationSucceeded`  | Volume by algorithm + policy version; rehash trend.    |
 | `CredentialVerificationFailed`     | Spike by `internalAuditEventType`; unknown user (`VERIFICATION_DUMMY_PATH`) vs malformed envelope (`VERIFICATION_FAILED_DECODE_ERROR`) vs limiter rejection (`VERIFICATION_REJECTED_KDF_LIMIT`). |
-| `CredentialRehashed`               | Rehash reason distribution: `ALGORITHM_DEPRECATED`, `PARAMETERS_OUTDATED`, `POLICY_VERSION_OUTDATED`, `PEPPER_KEY_ROTATED`. |
+| `CredentialRehashed`               | Rehash reason distribution: `ALGORITHM_DEPRECATED`, `PARAMETERS_OUTDATED`, `POLICY_VERSION_OUTDATED`, `PEPPER_KEY_ROTATED`. Each event names one dominant reason, and `PEPPER_KEY_ROTATED` has the lowest priority: a rehash due for another reason as well is reported under that one. A count of `PEPPER_KEY_ROTATED` therefore understates the progress of a pepper rotation; measure that with `PepperKeyUsageScan` (`pepper-compromise.md`, step 4, SC178). No credential event carries a pepper key id. |
 | `CredentialStatusChanged`          | Bulk transitions; presence of an incident id in `reason` field. |
 | `CredentialMassStatusChanged`      | Since V00.87.00 (SL037): one summary per emergency mass status change. `authorisedBy=` names the operator who authorised the override (a value the caller declared, not an authenticated identity); `effectiveFrom=` / `effectiveTo=` its window, `ts=` the run - it lies inside the window, as runs outside it are refused. `changed=` must match the number of `CredentialStatusChanged` lines with the same `reason` prefix; `auditFailures=` greater than zero means per-account lines are missing. The line carries no `subject=`. |
 | `PasswordResetRequested` / `PasswordResetCompleted` | Volume; per-user cardinality. |
@@ -122,7 +122,7 @@ The review must **not** rely on:
 - secret-shaped fields in `toString()` output.
 
 Any event whose `toString()` exposes such data is a defect in the
-event record — file it as a bug against `jSentinel-core` rather
+event record — file it as a bug against `jCustos-core` rather
 than working around it in the review tooling.
 
 ## Reporting

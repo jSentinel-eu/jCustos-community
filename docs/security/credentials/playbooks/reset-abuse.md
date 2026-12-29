@@ -64,8 +64,12 @@ from that version on.
 
 ## Pre-conditions
 
-- The deployment uses `PasswordResetService` from
-  `jSentinel-core` (V00.71.00 selector/verifier model).
+- The deployment uses
+  `eu.jsentinel.jcustos.credential.reset.PasswordResetService` from
+  `jCustos-core` (V00.71.00 selector/verifier model). The older
+  `eu.jsentinel.jcustos.accountlifecycle.PasswordResetService` is
+  deprecated since 00.86.00 (ER07-B-1) but still maintained; the
+  steps of this playbook cover it in the same way.
 - `AbuseDetectionService` and `AbusePatternMonitor` are wired
   into the reset flow. Either the adapter admits the request
   through the throttle before it calls `PasswordResetService.issue`,

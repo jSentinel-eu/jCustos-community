@@ -109,7 +109,8 @@ final class BoundedTokenHttp {
    * {@link OAuth2FormPost} bounds the exchange, but a connection attempt to an unreachable token
    * endpoint was left to the operating system. This client gives up connecting after
    * {@link OAuth2FormPost#TIMEOUT} and never follows a redirect, so the client secret of a
-   * {@code client_secret_post} form cannot be replayed to another host.
+   * {@code client_secret_post} form cannot be replayed to another host. It negotiates TLS 1.3 or
+   * TLS 1.2; the FIPS profile needs a client from {@code Tls13HttpClients} instead (SC176).
    *
    * @return a new client with a connect timeout and redirects off
    */

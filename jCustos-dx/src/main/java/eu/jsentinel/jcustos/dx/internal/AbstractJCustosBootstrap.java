@@ -995,8 +995,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     }
     eu.jsentinel.jcustos.jwt.api.JwtValidator validator;
     try {
+      // SC176 (CWE-757): the FIPS profile admits TLS 1.3 only for the JWKS endpoint; the
+      // factory pins its client then instead of the JDK default, which also offers TLS 1.2.
+      boolean tls13Only = jwt.profile() == eu.jsentinel.jcustos.jwt.api.AlgorithmProfile.FIPS_140_3;
       validator = factory.create(new eu.jsentinel.jcustos.jwt.api.JwtValidatorSpec(
-          jwt.jwksUri(), allowList, expectations));
+          jwt.jwksUri(), allowList, expectations, tls13Only));
     } catch (LinkageError unbuildable) {
       // SC100: the factory loaded, but a class it needs to build the validator did not - the
       // case of jCustos-jwt on the class path without its JOSE library.

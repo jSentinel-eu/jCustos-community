@@ -42,7 +42,7 @@ release that closed them.
 | Decision item S4b-D3 | Global start limit of WebAuthn ceremonies above the ceremony store's capacity | Open: requests from about a hundred client addresses can fill the store (10 000 per node) within the 2-minute challenge lifetime; new ceremonies are then refused (denial of service, nothing granted). Recommendation (c): a capacity budget of its own | Decision with the maintainer; operator mitigation in `docs/operations/second-factors.md` |
 | Konzept V00.71 §10 | Optional foreign hash import for brownfield migration            | Deferred | V00.71 Prompt 036 (still open) |
 | Konzept V00.71 §3 | Password strength estimator implementation (zxcvbn-style)         | Deferred | TBD — no committed version |
-| V00.74 Framework Feedback §1 | App-side persistence has no extension slot in `EclipseStoreJSentinelStorage`; consumers run a parallel `EmbeddedStorageManager` with hand-managed lifecycle (or, in current skill scaffolding, fall back to JDK `ObjectOutputStream` on a `.ser` file — the latter is rejected by `serialization-policy.md`) | Deferred | V00.74.20 — Storage-Pair (Option B), see `Konzept-V00.74.20.md` |
+| V00.74 Framework Feedback §1 | App-side persistence has no extension slot in `EclipseStoreJCustosStorage`; consumers run a parallel `EmbeddedStorageManager` with hand-managed lifecycle (or, in current skill scaffolding, fall back to JDK `ObjectOutputStream` on a `.ser` file — the latter is rejected by `serialization-policy.md`) | Deferred | V00.74.20 — Storage-Pair (Option B), see `Konzept-V00.74.20.md` |
 | JS-SEC-009 (V00.79.30) | Mixed-algorithm timing side channel — during a lazy KDF migration the anti-enumeration dummy KDF runs the *preferred* algorithm, so a wrong-password attempt against an existing-but-unmigrated user can be timing-distinguishable (leaks "existing & unmigrated"). | Mitigated in V00.84.30 (SB18): every evaluated verification is padded to a calibrated `VerificationCostFloor` covering other algorithms, other providers and older parameters. The V00.82.00 fix (BL05) was incomplete — it added a second KDF run instead of equalising the cost. Residual: stored parameters above the policy defaults overrun the floor (`credential/verification-floor-exceeded`). A slow pepper source (network HSM, KMS) whose round trip exceeded the ten per cent margin made existing accounts slower than unknown ones and answered them differently during an outage; since V00.87.00 (SC006) the dummy path asks the pepper source too and the floor is calibrated with its round trip | Operator: raise the floor via `VerificationCostFloor.of(Duration)` if warned; force the rehash of dormant accounts where enumeration matters |
 
 ## Operator-only items
@@ -69,7 +69,7 @@ operator is responsible.
 
 ## Out of scope
 
-These items will not be implemented inside `jSentinel`
+These items will not be implemented inside `jCustos`
 regardless of release. The framework is not the right place.
 
 - Audit log retention enforcement (the audit sink decides).

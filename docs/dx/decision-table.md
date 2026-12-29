@@ -1,11 +1,12 @@
-# Decision table — V00.73 DX
+# Decision table — DX
 
 | Situation | Recommended path |
 |---|---|
 | Interface available, want runtime proxy | `SecuredProxy.wrap(...)` |
 | Concrete class without interface | `@Secured` + generated `<Type>Secured` wrapper (jCustos-processor) |
-| Vaadin button / link / menu | `SecuredUi.button(...) / .link() / .menuItem(...)` |
-| Vaadin policy-guarded button / link / menu | `SecuredUi.button(...).requiresPolicy("...")` (V00.73 real evaluation) |
+| Vaadin: button / menu item that triggers a privileged action (role, permission or policy) | `SecuredUi.action(component, onClick).requiresRole(...)` / `.requiresPermission(...)` / `.requiresPolicy("...")` then `.bind()` - checks again when the click arrives, refuses it and audits `ActionDenied` (00.84.00, JS-SEC-168); with `requiresPolicy` and a `StepUpGuard` it offers the step-up (00.86.00) |
+| Vaadin: show / hide / disable a button, menu item or any component | `SecuredUi.button(...)` / `.menuItem(...)` / `.component(...)` - shapes what the user sees only; the click is not checked again |
+| Vaadin: navigation link | `SecuredUi.link()` - the target route is checked by the route guard (`@SecureRoute`, `.denyByDefault(true)`) |
 | ServiceLoader configuration | `@JCustosAutoService` |
 | Bootstrap-side wiring | `VaadinSecurity.bootstrap()` / `RestSecurity.bootstrap()` / `StandaloneSecurity.bootstrap()` |
 | Real audit / session / policy / role / credential config | V00.73 sub-builders `.audit(...)` / `.sessions(...)` / `.policies(...)` / `.roles(...)` / `.credentials(...)` |
@@ -34,6 +35,17 @@
 - **`SecuredUi.*`** — declarative Vaadin UI. Hides / disables on a
   denied subject without imperative `if`-trees. V00.73 makes
   `.requiresPolicy(...)` real (lookup through `PolicyRegistry`).
+  `button(...)` and `menuItem(...)` evaluate the requirement when the
+  component is attached and on `SecuredVisibility.refreshAll(UI)`, but run
+  their `onClick` listener whenever Vaadin delivers the click - also after
+  the permission was withdrawn while the page stayed open. (`link()` has no
+  `onClick`; it is a navigation, and the route guard checks its target.) A
+  listener
+  that performs a privileged operation must either be bound with
+  `SecuredUi.action(...)` or call `PermissionGuard.require*` / a secured
+  service itself; see
+  [`5-minute-setup-vaadin.md`](5-minute-setup-vaadin.md#guard-the-click-not-only-the-button-008400),
+  section "Guard the click, not only the button".
 - **`@JCustosAutoService`** — drops the burden of hand-written
   `META-INF/services` files for every SPI implementation.
 - **Adapter facades** — typed fluent bootstrap; same `CommonJCustosBootstrap<B>`
@@ -55,6 +67,9 @@
 
 - Don't use `SecuredProxy` if you can use `@Secured`: the compile-time
   path is always faster and clearer.
+- Don't put a privileged operation into `SecuredUi.button(...).onClick(...)`
+  or `SecuredUi.menuItem(...)` and rely on the component being disabled —
+  use `SecuredUi.action(...)`, which checks the click itself.
 - Don't use `@JCustosAutoService` for SPIs you intentionally want to
   *not* register globally (e.g. test doubles).
 - Don't put `PasswordHashingService` through

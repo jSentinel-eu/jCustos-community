@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory;
 import eu.jsentinel.jcustos.jwt.api.JwtValidatorSpec;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * SC076 test factory: a real {@link JwtValidatorFactory} that counts how often it builds a
@@ -34,9 +35,13 @@ public class CountingJwtValidatorFactory implements JwtValidatorFactory {
   /** How often any factory of this family was asked for a validator. */
   public static final AtomicInteger CREATED = new AtomicInteger();
 
+  /** SC176: the spec the bootstrap handed over last. */
+  public static final AtomicReference<JwtValidatorSpec> LAST_SPEC = new AtomicReference<>();
+
   @Override
   public JwtValidator create(JwtValidatorSpec spec) {
     CREATED.incrementAndGet();
+    LAST_SPEC.set(spec);
     return compactJwt -> Result.failure(new JwtValidationError.MalformedJwt("counting factory"));
   }
 

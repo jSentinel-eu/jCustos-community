@@ -3265,6 +3265,45 @@ The five log lines of `MyLoginView` in `demo-vaadin` and `demo-vaadin-rest-clien
 | `README.md` | The listener adds `.denyByDefault(true)` and `.logout(logoutService(authn))`, as the skill renders it; the paragraph below names the template and says that without the call every unannotated route is public and that `DEVELOPMENT` reports that only as the INFO `authorization/allow-by-omission` (SL120). |
 | Tests | `ReadmeBootstrapSnippetTest` (3, `demo-jcustos-vaadin`): the layer-1 listener of the README turns deny-by-default on, and so does every Java block with `developmentDefaults()` in `README.md`, `docs/**/*.md` and the skill templates. |
 
+### The credential security documentation names the jCustos modules, types and tests; a gate check keeps it so (SC174, CWE-1059)
+
+| Area | Change |
+|---|---|
+| Problem | The playbooks and standards below `docs/security/credentials` still named the jSentinel coordinates, packages and types of releases before 00.81.10 (`com.svenruppert.jsentinel`, `jSentinel-*`, `JSentinel*`), cited tests that do not exist (`CrossProviderTest`, `PepperServiceTest`, `JcaProviderOrderInvariantTest`), and the FIPS operator checklist searched for the old artefact ids, so a dependency on `eu.jsentinel:jCustos-crypto-bc` was never found. `serialization-policy.md` called its table the complete list of serialisation hooks and gave a recipe over directories that no longer exist; `sbom-and-provenance.md` said the release key fingerprint was "not decided yet". |
+| Docs | `playbooks/{reset-abuse,algorithm-compromise,provider-compromise,audit-review-checklist}.md` and `standards/{mtls-setup,gaps,serialization-policy,nist-800-63b-mapping,jdk-distribution-trust,fips-profile}.md` use the jCustos names; a migration note names the old coordinates where a reader still meets them. The FIPS checklist searches for `eu.jsentinel:jCustos-crypto-bc` and `jCustos-credentials-hibp` and, for old builds, the relocation POMs. `traceability-matrix.md` cites `ModernProfileIntegrationTest` (PWH-D5) and the four pepper service tests (PWH-E1). `serialization-policy.md` states what is reviewed and that the review of the Vaadin classes is open, with a recipe that runs today (102 matching lines in 48 files). `sbom-and-provenance.md` points to the published fingerprint (`SECURITY.md`, `release-verification.md`). `reset-abuse.md` names `credential.reset.PasswordResetService` and the deprecated `accountlifecycle` variant. |
+| `scripts/docs-references.py` (new) | Checks `docs/security/**/*.md` (without the dated audit reports), `SECURITY.md` and `FEATURES.md`: no jSentinel name outside a migration or history section, every cited `*Test` exists below `*/src/test/java` (enterprise tests only with `--enterprise`), every `` `eu.jsentinel.jcustos…` `` name resolves to a file, member or package, every relative link exists, every 40-digit fingerprint equals `JC_DEFAULT_RELEASE_KEY_FINGERPRINT`, and no key or fingerprint is "not decided yet". Exit codes 0, 1, 64; standard library only. The preflight stage of `scripts/gate.sh` runs it. |
+| Tests | `scripts/tests/test_docs_references.py` (9): a page with each defect is reported, its corrected form is not; members, packages and ArchUnit rules resolve; a migration section may name the old coordinates, a later section may not; enterprise tests count only with `--enterprise`; audit reports are skipped. Against the documentation before this change (`docs-references.py --root` over a `git archive` of the tree before it) the check reports 47 problems. |
+
+### The decision table separates showing a button from guarding its click (SC175, CWE-862, CWE-602)
+
+| Area | Change |
+|---|---|
+| Problem | `docs/dx/decision-table.md` recommended `SecuredUi.button(...)` and `SecuredUi.menuItem(...)` for privileged actions. Both shape visibility only: the requirement is evaluated when the component is attached and on `SecuredVisibility.refreshAll(UI)`, and the `onClick` listener runs without a second check. Vaadin itself drops the click events of a disabled or invisible component, so a button that was denied when it was rendered is not affected; the gap is the stale UI. When the role, permission or policy is withdrawn while the page stays open and neither `refreshAll` nor a re-attach follows, the button stays enabled and its unchecked `onClick` performs the privileged action. The demos and the Vaadin skill used the same pattern for their policy buttons. |
+| `docs/dx/decision-table.md` | Three rows: a privileged action goes through `SecuredUi.action(component, onClick).requires…(…).bind()` (re-checked on the server, `ActionDenied` audited, step-up since 00.86.00); show, hide or disable only through `button`/`menuItem`/`component`; navigation through `SecuredUi.link()` with the route guard. "When to use" and "When NOT to use" say that the builders' `onClick` is not checked again. |
+| Javadoc, skill, demos | `SecuredButtonBuilder.onClick` and `SecuredMenuItemBuilder.onClick` say the same and point to `SecuredUi.action`. The skill `jcustos-vaadin` gains the section "Guard the click, not only the button". `PermissionDemoCard` of `demo-vaadin` and `demo-vaadin-rest-client` binds its policy button through `SecuredUi.action(...).disableWhenDenied().bind()`. |
+| Tests | `SecuredUiActionBrowserlessTest` (2 new, `jCustos-vaadin-starter`): the click of a `SecuredUi.button` runs despite a denying policy, the same click through `SecuredUi.action` is refused and audited; a menu item bound through `action` refuses its click (`MenuBarTester`). `DecisionTableActionGuidanceTest` (5): the table, its "When to use" text and the skill name `SecuredUi.action` for privileged actions and no longer recommend the builders for them. |
+
+### The FIPS profile's TLS 1.3 holds where jCustos builds the client; pinned clients for the rest (SC176, CWE-757, decision SC176-D1)
+
+| Area | Change |
+|---|---|
+| Problem | `fips-profile.md` promised "TLS 1.3 only" for mTLS and for the discovery, JWKS, UserInfo and token endpoints and said that `MutualTls.sslContext(...)` "never negotiates down". A context created as `TLSv1.3` still enables TLS 1.2 by default; only `SSLParameters.setProtocols("TLSv1.3")` on the `HttpClient` forbids the fallback. No client jCustos builds set it, the documented recipes (`5-minute-setup-oidc.md`, the `jcustos-vaadin-oidc-hardening` skill) built clients that negotiate TLS 1.2 with a peer or proxy that offers nothing newer, and the DX bootstrap with `FIPS_140_3` fetched the JWKS with the JDK default client. |
+| `Tls13HttpClients` (new, experimental, `jCustos-core`, `eu.jsentinel.jcustos.net`) | `tls13Parameters()` and `newClient()`, `newClient(Duration)`, `newClient(SSLContext, Duration)`: clients whose only protocol is `TLSv1.3`. |
+| `MutualTls` | New `httpClient(MutualTlsClientConfig, KeyStore)`: client key, trust anchors and TLS 1.3 only in one call; new `tls13Parameters()`. The Javadoc of the class and of `sslContext` states that the context alone allows TLS 1.2. |
+| `JwtValidatorSpec`, `NimbusJwtValidatorFactory`, DX bootstrap | `JwtValidatorSpec` gains the component `tls13Only` (the three-argument constructor keeps `false`). With `tls13Only` the factory builds the JWKS client from `Tls13HttpClients.newClient()`; the bootstrap sets it for `AlgorithmProfile.FIPS_140_3` (decision SC176-D1, option (b)). The other profiles keep the JDK default. |
+| Javadoc | `HttpJwksClient(URI)`, `ClientCredentialsStrategy.forClient(...)`, `TokenExchangeStrategy(URI, …)` and the default client of the propagation strategies say that they negotiate TLS 1.2 as well and are not the client of the FIPS profile; `HttpOidcDiscoveryClient`, `HttpUserInfoClient`, `HttpTokenEndpointClient` and `HttpPushedAuthorizationRequestClient` name the pinned clients. |
+| Docs | `fips-profile.md`: the TLS rows hold "when the `HttpClient` pins `TLSv1.3`", the allow-list guarantee is restricted to the JOSE rows, a new paragraph on the pinned clients and the JWKS client of the bootstrap, a checklist item for every `HttpClient` handed to jCustos. `mtls-setup.md`, `5-minute-setup-oidc.md` and the skill `jcustos-vaadin-oidc-hardening` build the mTLS client with `MutualTls.httpClient(...)`. |
+| Tests | `MutualTlsProtocolPinningTest` (5, `jCustos-oauth2`, two JDK `HttpsServer`s on loopback with client authentication, one TLS 1.2 only, one TLS 1.3 only, keytool keystores): the pinned client is refused by the TLS 1.2 server and completes the exchange over TLS 1.3; a client from `sslContext(...)` alone negotiates TLS 1.2. `JwksTls13PinningTest` (3, `jCustos-jwt`): the factory pins the JWKS client only for `tls13Only`; a pinned `HttpJwksClient` fetches no key from a TLS 1.2 endpoint and the key from a TLS 1.3 endpoint, a client with a `TLSv1.3` context but no pinned parameters fetches from the TLS 1.2 endpoint. `Tls13HttpClientsTest` (4, `jCustos-core`). `JwtBootstrapTest` (1 new, `jCustos-dx`): `FIPS_140_3` hands `tls13Only` to the factory, `STRICT_MODERN` does not. `FipsTlsDocumentationTest` (2, `jCustos-oauth2`): the documentation names the pinned clients and no longer claims that the context never negotiates down. |
+
+### A stock scan decides when an old pepper key can go (SC178, CWE-778, CWE-1059, decision SC178-D1)
+
+| Area | Change |
+|---|---|
+| Problem | No credential audit event carries a pepper key id (`CredentialVerificationSucceeded` records `pepperKeyIdPresent` only), so the rotation of a pepper key cannot be followed in the audit stream, and dormant accounts never sign in at all. A count of `CredentialRehashed` with `PEPPER_KEY_ROTATED` undercounts, because `RehashDecisionEngine` reports that reason last. The store scan that SC034 put into the playbook was a stream that stopped at the first undecodable record; nothing in jCustos performed it. |
+| `PepperKeyUsageScan` (new, experimental, `jCustos-core`, `credential.emergency`) | `scan(usernames, pepperKeyId)` reads each record and decodes the key id of its envelope; the `Report` counts `onKey`, `onOtherKey`, `unpeppered`, `notFound`, `undecodable`, lists `accountsOnKey()` and `accountsUndecodable()`, and `clean()` holds when no record is on the key and none is undecodable. An undecodable record does not stop the run; a failure of the store is not caught. `toString()` and the INFO line `credential/pepper-key-usage-scan` carry the counts only. The events stay as they are (decision SC178-D1, option (a)). |
+| Docs | `pepper-compromise.md`: step 2 and the checklist verify the rotation by `PepperService.activeKeyId()` and a scan of freshly signed-in accounts instead of a key id the audit does not carry; step 4 uses the helper and explains why progress is not read from rehash reasons; "What the framework does not do" says no event carries a key id. `audit-review-checklist.md` (`CredentialRehashed` row) and `pkcs11-hsm-pepper-key.md` (Rotation) point to the scan. `FEATURES.md`, `traceability-matrix.md` (PWH-E2). |
+| Tests | `PepperKeyUsageScanTest` (6, `jCustos-core`, real `InMemoryPepperService`, PBKDF2 pipeline and `InMemoryCredentialStore`): three accounts under the old key, one without pepper, one undecodable, one missing; a sign-in that re-encodes `alice` under the new key moves it off the old key; `clean()`, duplicate and blank names, argument checks, and a `toString()` without names or hashes. `PepperCompromisePlaybookTest` runs its store scan through the helper and checks the playbook text and its two siblings (2 new). |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -3510,6 +3549,8 @@ maintainer's confirmation:
 | SC170-D3 (`ef567289`) | Do the mappings keep ASVS 4.0.3 or move to ASVS 5.0? | (a) Keep 4.0.3 and re-derive the rows from its text |
 | SC170-D4 (`9495edc2`) | Is the Unicode normalisation wired or the documentation corrected? | Wired by SL045 (NFKC before hashing and verifying); the mappings state that |
 | SC171-D1 (`c46ab18d`) | Does the DX bootstrap report a pipeline without a pepper? | (a) Yes, `credentials/no-pepper` as PRODUCTION_NOTICE; an explicit `NoOpPepperService` stays silent |
+| SC176-D1 (`d3972714`) | How does the JWKS fetch of the DX bootstrap keep to TLS 1.3 in the FIPS profile? | (b) `FIPS_140_3` sets `JwtValidatorSpec.tls13Only`, and the factory builds the JWKS client from `Tls13HttpClients`; an injectable `HttpClient` in the bootstrap is left for later (recommended, proposed) |
+| SC178-D1 (`2c29c3ac`) | Do the credential audit events gain the pepper key id? | (a) No; the rotation is measured by the stock scan `PepperKeyUsageScan`, the events and the promise of `CredentialVerificationSucceeded` stay as they are (recommended, proposed) |
 
 ## Upgrading
 
@@ -5734,3 +5775,21 @@ deploying, check:
 - **Bootstrap listener copied from the README (SC173).** A listener taken from the previous
   README lacks `.denyByDefault(true)`: every route without a security annotation is public. Add
   the call and mark the public views with `@PublicRoute`; add `.logout(...)` as well.
+- **FIPS profile and TLS 1.3 (SC176), behaviour change.** With
+  `.jwt(j -> j.algorithmProfile(AlgorithmProfile.FIPS_140_3))` the bootstrap fetches the JWKS
+  over TLS 1.3 only. A JWKS endpoint - or a TLS-terminating proxy in front of it - that offers no
+  more than TLS 1.2 is now refused at the handshake, no key is found and every token fails to
+  validate; enable TLS 1.3 there before you upgrade. For every other client of a FIPS deployment
+  (mTLS, token, PAR, discovery, UserInfo, propagation strategies) use `MutualTls.httpClient(...)`
+  or `Tls13HttpClients.newClient(...)` and the constructor that takes an `HttpClient`; a client
+  built from `MutualTls.sslContext(...)` alone still negotiates TLS 1.2.
+- **`JwtValidatorSpec` gains a component (SC176), API change.** The record has a fourth
+  component `tls13Only`. The three-argument constructor stays and sets `false`; code that
+  deconstructs the record with a record pattern, or a `JwtValidatorFactory` of your own that
+  should honour the FIPS pinning, has to take the new component into account.
+- **Privileged Vaadin buttons (SC175).** A button or menu item built with `SecuredUi.button(...)`
+  or `SecuredUi.menuItem(...)` whose `onClick` performs a privileged action is not guarded by its
+  visibility: bind it with `SecuredUi.action(component, onClick).requires…(…).bind()` instead.
+- **Pepper rotation (SC178).** Replace a hand-written store scan from the playbook of 00.87.00
+  pre-releases by `PepperKeyUsageScan`; remove an old pepper key only when its report is
+  `clean()`.

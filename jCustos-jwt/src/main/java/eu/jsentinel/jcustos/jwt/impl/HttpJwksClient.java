@@ -152,6 +152,14 @@ public final class HttpJwksClient implements JwksClient, HasLogger {
   private volatile State state = new State(Map.of(), Instant.EPOCH, Instant.EPOCH, Instant.EPOCH);
   private CompletableFuture<JwksRefreshResult> inFlight;
 
+  /**
+   * A client with the JDK's default {@link HttpClient}, which negotiates TLS 1.3 or TLS 1.2. Not
+   * for the FIPS profile, which admits TLS 1.3 only for the JWKS endpoint: there pass a client
+   * from {@code Tls13HttpClients.newClient(...)} to
+   * {@link #HttpJwksClient(URI, HttpClient, Supplier)} (SC176).
+   *
+   * @param jwksUri the JWKS endpoint (https, or http on loopback with {@code -Djcustos.dev=true})
+   */
   public HttpJwksClient(URI jwksUri) {
     this(jwksUri, HttpClient.newBuilder().connectTimeout(HTTP_TIMEOUT).build(), Instant::now);
   }
@@ -186,6 +194,11 @@ public final class HttpJwksClient implements JwksClient, HasLogger {
       throw new IllegalArgumentException("jwks/max-stale-not-positive: maxStale must be positive");
     }
     this.followerWait = Objects.requireNonNull(followerWait, "followerWait");
+  }
+
+  /** Test seam (SC176): the client the keys are fetched with. */
+  HttpClient httpClient() {
+    return httpClient;
   }
 
   @Override

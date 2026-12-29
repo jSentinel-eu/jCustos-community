@@ -29,7 +29,9 @@ import eu.jsentinel.jcustos.autoservice.api.JCustosAutoService;
 import eu.jsentinel.jcustos.jwt.api.JwtValidator;
 import eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory;
 import eu.jsentinel.jcustos.jwt.api.JwtValidatorSpec;
+import eu.jsentinel.jcustos.net.Tls13HttpClients;
 
+import java.time.Instant;
 import java.util.Objects;
 
 /**
@@ -37,6 +39,12 @@ import java.util.Objects;
  * {@code @JCustosAutoService} so {@code jCustos-dx} can discover it through
  * {@link java.util.ServiceLoader} and assemble a validator from a
  * {@link JwtValidatorSpec} without ever compiling against a JOSE type.
+ *
+ * <p>With {@link JwtValidatorSpec#tls13Only()} the keys are fetched through a client that
+ * negotiates TLS 1.3 only ({@link Tls13HttpClients}); a JWKS endpoint that offers no more than
+ * TLS 1.2 is refused at the handshake and the key lookup fails (SC176, since 00.87.00). The DX
+ * bootstrap asks for it with {@code .algorithmProfile(AlgorithmProfile.FIPS_140_3)}. Without it
+ * the JDK default client is used (TLS 1.3 and TLS 1.2).
  *
  * @since 00.76.00
  */
@@ -50,7 +58,9 @@ public final class NimbusJwtValidatorFactory implements JwtValidatorFactory {
   @Override
   public JwtValidator create(JwtValidatorSpec spec) {
     Objects.requireNonNull(spec, "spec");
-    return new NimbusJwtValidator(
-        spec.allowList(), new HttpJwksClient(spec.jwksUri()), spec.expectations());
+    HttpJwksClient keys = spec.tls13Only()
+        ? new HttpJwksClient(spec.jwksUri(), Tls13HttpClients.newClient(), Instant::now)
+        : new HttpJwksClient(spec.jwksUri());
+    return new NimbusJwtValidator(spec.allowList(), keys, spec.expectations());
   }
 }

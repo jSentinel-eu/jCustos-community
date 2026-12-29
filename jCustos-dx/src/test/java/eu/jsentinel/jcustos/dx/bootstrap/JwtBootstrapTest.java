@@ -625,6 +625,36 @@ class JwtBootstrapTest {
     }
   }
 
+  @Test
+  @DisplayName("SC176: the FIPS profile asks the factory for a JWKS client pinned to TLS 1.3; other profiles do not")
+  void fipsProfilePinsTheJwksTransport() throws IOException {
+    assertTrue(specFor(AlgorithmProfile.FIPS_140_3).tls13Only(),
+        "FIPS_140_3 admits TLS 1.3 only for the JWKS endpoint");
+    assertFalse(specFor(AlgorithmProfile.STRICT_MODERN).tls13Only(),
+        "the other profiles keep the JDK default protocols");
+  }
+
+  /** The spec the bootstrap hands to the single registered factory for {@code profile}. */
+  private static eu.jsentinel.jcustos.jwt.api.JwtValidatorSpec specFor(AlgorithmProfile profile)
+      throws IOException {
+    CountingJwtValidatorFactory.LAST_SPEC.set(null);
+    Path dir = serviceDirectory(CountingJwtValidatorFactory.class.getName());
+    Thread thread = Thread.currentThread();
+    ClassLoader previous = thread.getContextClassLoader();
+    try (URLClassLoader loader = new URLClassLoader(new URL[]{dir.toUri().toURL()},
+        JwtBootstrapTest.class.getClassLoader())) {
+      thread.setContextClassLoader(loader);
+      new TestBootstrap()
+          .jwt(j -> j.jwksUri(URI.create("https://idp.example/jwks"))
+              .algorithmProfile(profile).issuer("https://idp.example/"))
+          .applyJwt();
+    } finally {
+      thread.setContextClassLoader(previous);
+    }
+    return java.util.Objects.requireNonNull(CountingJwtValidatorFactory.LAST_SPEC.get(),
+        "the factory was not asked");
+  }
+
   /** Writes a {@code META-INF/services} file for {@code providers} into a fresh directory. */
   private static Path serviceDirectory(String... providers) throws IOException {
     return serviceDirectoryIn(Files.createTempDirectory("sc076-factories"), providers);

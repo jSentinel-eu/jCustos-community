@@ -33,6 +33,9 @@ import com.vaadin.browserless.ViewPackages;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.html.Div;
+import com.vaadin.flow.component.menubar.MenuBar;
+import com.vaadin.flow.component.menubar.MenuBarTester;
+import com.vaadin.flow.component.contextmenu.MenuItem;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -207,6 +210,66 @@ class SecuredUiActionBrowserlessTest extends BrowserlessTest {
     assertTrue(panel.isVisible(), "precondition: the panel was not re-evaluated yet");
     SecuredVisibility.refreshAll(UI.getCurrent());
     assertFalse(panel.isVisible(), "the policy binding of SecuredUi.component is refreshed as well");
+  }
+
+  @Test
+  @DisplayName("SC175: SecuredUi.button(...).onClick does not check the click; SecuredUi.action(...) does")
+  void buttonBuilderDoesNotGuardTheClick_actionDoes() {
+    AtomicBoolean releaseAllowed = new AtomicBoolean(true);
+    InMemoryPolicyRegistry policies = new InMemoryPolicyRegistry();
+    policies.register(Policy.named("payments.release").allowIf(context -> releaseAllowed.get()).build());
+    JCustosServiceResolver.setPolicyRegistry(policies);
+    AtomicInteger tableRuns = new AtomicInteger();
+    Button shapedOnly = SecuredUi.button("Release")
+        .requiresPolicy("payments.release")
+        .onClick(click -> tableRuns.incrementAndGet())
+        .build();
+    Button guarded = SecuredUi.action(new Button("Release"), click -> deletions.incrementAndGet())
+        .requiresPolicy("payments.release")
+        .bind();
+    UI.getCurrent().add(shapedOnly, guarded);
+    assertTrue(shapedOnly.isEnabled());
+    assertTrue(guarded.isEnabled());
+    releaseAllowed.set(false);
+    assertTrue(shapedOnly.isEnabled(), "precondition: nothing re-rendered the buttons");
+    assertTrue(guarded.isEnabled(), "precondition: nothing re-rendered the buttons");
+
+    test(shapedOnly).click();
+
+    assertEquals(1, tableRuns.get(), "the builder hands the click to the listener unchecked");
+    assertTrue(shapedOnly.isEnabled());
+    assertTrue(audit.all(ActionDenied.class).isEmpty(), "and nothing records the withdrawn policy");
+
+    test(guarded).click();
+
+    assertEquals(0, deletions.get(), "SecuredUi.action refuses the click");
+    assertFalse(guarded.isEnabled());
+    assertEquals("requiresPolicy(payments.release)", audit.single(ActionDenied.class).action());
+  }
+
+  @Test
+  @DisplayName("SC175: SecuredUi.action guards a menu item; SecuredUi.menuItem(...).onClick does not")
+  void menuItemAction_refusesTheClick() {
+    MenuBar menu = new MenuBar();
+    AtomicInteger shapedRuns = new AtomicInteger();
+    SecuredUi.menuItem(menu, "Export").requiresPermission("doc:delete")
+        .onClick(click -> shapedRuns.incrementAndGet())
+        .build();
+    MenuItem delete = SecuredUi.action(menu.addItem("Delete"), click -> deletions.incrementAndGet())
+        .requiresPermission("doc:delete")
+        .bind();
+    UI.getCurrent().add(menu);
+    assertTrue(delete.isEnabled());
+    authorization.putPermissions("alice", Set.of());
+
+    MenuBarTester<MenuBar> menuTester = new MenuBarTester<>(menu);
+    menuTester.clickItem("Export");
+    menuTester.clickItem("Delete");
+
+    assertEquals(1, shapedRuns.get(), "the menu-item builder hands the click on unchecked");
+    assertEquals(0, deletions.get(), "the bound action refuses it");
+    assertFalse(delete.isEnabled());
+    assertEquals("requiresPermission(doc:delete)", audit.single(ActionDenied.class).action());
   }
 
   @Test

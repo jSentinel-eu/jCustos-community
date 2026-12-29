@@ -7,7 +7,7 @@ CWE: CWE-937 (Use of Components with Known Vulnerabilities), CWE-693
 ## What this document is
 
 This is **not** a certification statement. It is a description of the
-choices an operator deploying `jSentinel` must make
+choices an operator deploying `jCustos` must make
 explicitly, and the boundaries between what the framework can
 guarantee and what it cannot.
 
@@ -21,9 +21,9 @@ The credential pipeline uses the following JCA primitives:
 | `Mac.HmacSHA256`      | post-KDF pepper application                      | JDK-only |
 | `MessageDigest.SHA-256` | token digest (selector/verifier), refresh tokens | JDK-only |
 | `SecureRandom` (`NativePRNGNonBlocking` / `Windows-PRNG` / `DRBG`) | salt + token generation | platform default |
-| `MessageDigest.SHA-1` | **only** in `jSentinel-credentials-hibp` for k-anonymity prefix lookup, **not** for storage | protocol requirement |
+| `MessageDigest.SHA-1` | **only** in `jCustos-credentials-hibp` for k-anonymity prefix lookup, **not** for storage | protocol requirement |
 
-Algorithms from `jSentinel-crypto-bc` (Argon2id, bcrypt, scrypt) use
+Algorithms from `jCustos-crypto-bc` (Argon2id, bcrypt, scrypt) use
 the BouncyCastle **low-level crypto APIs** — they do not register
 `BouncyCastleProvider` with the JCA, so the global provider order is
 never altered.
@@ -53,10 +53,10 @@ never altered.
    every implementation prompt.
 
 4. **Optional providers.**
-   - `jSentinel-crypto-bc` adds BouncyCastle for Argon2id / bcrypt /
+   - `jCustos-crypto-bc` adds BouncyCastle for Argon2id / bcrypt /
      scrypt — pulled in only when the module is on the runtime
      classpath. The BC provider is **not** registered with the JCA.
-   - `jSentinel-credentials-hibp` adds a HaveIBeenPwned-style
+   - `jCustos-credentials-hibp` adds a HaveIBeenPwned-style
      compromised-password lookup — uses JDK `HttpClient` only.
 
 ## Separation of concerns
@@ -68,7 +68,7 @@ The four trust questions are independent:
 | Algorithm safety                        | NIST / IETF / operator policy |
 | Provider implementation correctness     | JDK vendor           |
 | JVM distribution integrity              | Operator (checksum + signature) |
-| Application-level policy enforcement    | `jSentinel`  |
+| Application-level policy enforcement    | `jCustos`  |
 
 A FIPS-validated provider does **not** make a deployment FIPS-
 certified — see `fips-profile.md`. An SBOM-listed dependency does
@@ -90,5 +90,5 @@ certified — see `fips-profile.md`. An SBOM-listed dependency does
 
 This document is regenerated for each minor release. When the
 algorithm table changes, the corresponding test in
-`jSentinel-core/src/test/java/.../standards/JcaProviderOrderInvariantTest.java`
+`jCustos-core/src/test/java/eu/jsentinel/jcustos/credential/standards/FipsProfileAndProviderOrderTest.java`
 must be updated.

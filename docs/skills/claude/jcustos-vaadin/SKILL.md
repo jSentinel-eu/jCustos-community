@@ -613,6 +613,30 @@ SecuredUi.component(adminPanel).requiresRole("ADMIN").bind();
 A custom `SecuredVisibility.Target` now receives `setEnabled(false)`
 on a hide denial (before: `setEnabled(true)`).
 
+### Guard the click, not only the button
+
+`SecuredUi.button(...)` and `SecuredUi.menuItem(...)` decide what the
+user *sees*: the requirement is evaluated when the component is attached
+and on `SecuredVisibility.refreshAll(UI)`. Their `onClick` listener runs whenever Vaadin delivers the click and is not
+checked again - a button rendered enabled stays clickable after the role
+was withdrawn while the page is open. A button or menu item that triggers a
+privileged action is bound with `SecuredUi.action(...)` (since 00.84.00,
+JS-SEC-168), which evaluates the requirement again when the click arrives,
+refuses it, disables the control and audits `ActionDenied` (SC175):
+
+```java
+Button release = SecuredUi.action(new Button("Release payment"),
+        e -> payments.release(id))
+    .requiresPolicy("payments.release")
+    .bind();
+```
+
+`MenuItem` is a `ClickNotifier` too, so `SecuredUi.action(item, onClick)`
+works for menu entries. Alternatively the listener checks itself
+(`PermissionGuard.require*` or a secured service). A `SecuredUi.link()` is
+a navigation; the route guard (`@SecureRoute`, `.denyByDefault(true)`)
+checks its target.
+
 ### Demo accounts with known passwords
 
 `InMemoryUserDirectory` creates `admin / admin` and `user / user` only

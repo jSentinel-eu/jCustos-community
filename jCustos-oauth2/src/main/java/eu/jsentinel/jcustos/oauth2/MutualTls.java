@@ -43,9 +43,11 @@ package eu.jsentinel.jcustos.oauth2;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.net.EndpointSecurity;
+import eu.jsentinel.jcustos.net.Tls13HttpClients;
 
 import java.net.Socket;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.security.GeneralSecurityException;
 import java.security.Key;
 import java.security.KeyStore;
@@ -63,6 +65,7 @@ import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLParameters;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509ExtendedKeyManager;
 
@@ -74,9 +77,14 @@ import javax.net.ssl.X509ExtendedKeyManager;
  * and that client to {@code HttpTokenEndpointClient}.
  *
  * <p><strong>Protocol pinning:</strong> the context is created with {@code "TLSv1.3"} so
- * TLS 1.3 is negotiated, but an {@code SSLContext} alone does not disable a 1.2 fallback —
- * to forbid downgrade entirely, pin {@code SSLParameters.setProtocols("TLSv1.3")} on the
- * {@code HttpClient} ({@code .sslParameters(...)}) / socket. See {@code mtls-setup.md}.
+ * TLS 1.3 is preferred, but an {@code SSLContext} alone does not disable a 1.2 fallback: its
+ * default parameters enable TLS 1.3 and TLS 1.2, and a peer that offers only TLS 1.2 gets a
+ * TLS 1.2 connection. {@link #httpClient(MutualTlsClientConfig, KeyStore)} builds the client
+ * with {@link #tls13Parameters()} and forbids the fallback; it is the way the FIPS profile
+ * requires (since 00.87.00, SC176). Whoever builds the {@code HttpClient} from
+ * {@link #sslContext(MutualTlsClientConfig, KeyStore)} pins
+ * {@code SSLParameters.setProtocols("TLSv1.3")} ({@code .sslParameters(...)}) themselves. See
+ * {@code mtls-setup.md}.
  *
  * <p><strong>Only the configured alias is presented (SL187, since 00.87.00):</strong> the
  * context offers the TLS layer the key entry under {@link MutualTlsClientConfig#alias()} and
@@ -96,6 +104,37 @@ public final class MutualTls {
   private MutualTls() {
   }
 
+  /**
+   * {@link SSLParameters} that enable TLS 1.3 only - pass them to
+   * {@code HttpClient.newBuilder().sslParameters(...)} or to an {@code SSLSocket} built from
+   * {@link #sslContext(MutualTlsClientConfig, KeyStore)} to forbid a TLS 1.2 fallback.
+   *
+   * @return new parameters whose only protocol is {@code TLSv1.3}
+   * @since 00.87.00
+   */
+  public static SSLParameters tls13Parameters() {
+    return Tls13HttpClients.tls13Parameters();
+  }
+
+  /**
+   * An {@link HttpClient} that presents the client key from {@code config}, trusts
+   * {@code trustStore} (or the JVM default when {@code null}) and negotiates TLS 1.3 only, with a
+   * connect timeout of {@link Tls13HttpClients#DEFAULT_CONNECT_TIMEOUT}. A peer that does not offer
+   * TLS 1.3 is refused with {@code SSLHandshakeException} ({@code protocol_version}). This is the
+   * recommended way to build the client for {@code HttpTokenEndpointClient} and the other
+   * endpoint clients in mutual TLS, and the one the FIPS profile requires (SC176).
+   *
+   * @param config     the client key; non-null
+   * @param trustStore the trust anchors of the endpoints, or {@code null} for the JVM default
+   * @return the client
+   * @throws IllegalStateException as {@link #sslContext(MutualTlsClientConfig, KeyStore)}
+   * @since 00.87.00
+   */
+  public static HttpClient httpClient(MutualTlsClientConfig config, KeyStore trustStore) {
+    return Tls13HttpClients.newClient(sslContext(config, trustStore),
+        Tls13HttpClients.DEFAULT_CONNECT_TIMEOUT);
+  }
+
   /** {@link SSLContext} (TLS 1.3) presenting the client key, trusting the JVM default trust store. */
   public static SSLContext sslContext(MutualTlsClientConfig config) {
     return sslContext(config, null);
@@ -103,8 +142,10 @@ public final class MutualTls {
 
   /**
    * {@link SSLContext} (TLS 1.3) presenting the client key from {@code config} and trusting
-   * {@code trustStore} (or the JVM default when {@code null}). Pin {@code enabledProtocols}
-   * to {@code TLSv1.3} on the socket / {@code HttpClient} to forbid a 1.2 downgrade.
+   * {@code trustStore} (or the JVM default when {@code null}). The context alone still allows
+   * TLS 1.2: pin {@code enabledProtocols} to {@code TLSv1.3} on the socket / {@code HttpClient}
+   * ({@link #tls13Parameters()}) to forbid a 1.2 downgrade, or use
+   * {@link #httpClient(MutualTlsClientConfig, KeyStore)}, which does both.
    *
    * <p>Only the key entry under {@code config.alias()} is ever presented (SL187); the other
    * entries of the keystore are invisible to the handshake.</p>

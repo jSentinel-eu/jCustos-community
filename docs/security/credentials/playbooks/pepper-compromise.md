@@ -1,6 +1,6 @@
 # Playbook — Pepper Compromise
 
-Status: revised — V00.87.00 (SC034, SL051; first draft V00.71.00)
+Status: revised — V00.87.00 (SC034, SL051, SC178; first draft V00.71.00)
 CWE: CWE-320 (Key Management Errors), CWE-522 (Insufficiently
 Protected Credentials), CWE-778 (Insufficient Logging)
 
@@ -163,9 +163,14 @@ product.
   old key answers its accounts as described at the top of this section.
 - Check that verifications still succeed
   (`CredentialVerificationSucceeded` with `pepperKeyIdPresent=true`;
-  the audit event names no key id) and that a freshly written envelope
-  carries the new key id (`pepperKeyId()`, read as in the scan of
-  step 4).
+  no credential audit event names a key id, so the audit stream cannot
+  show which key a verification used) and that the rotation took
+  effect: `PepperService.activeKeyId()` reports the new id on every
+  node, and a `PepperKeyUsageScan` over a few accounts that signed in
+  after the restart lists them under the new id
+  (`scan(recentlySignedIn, "pepper-new").accountsOnKey()`, see step 4).
+  `rehashRequired=true` in `CredentialVerificationSucceeded` shows that
+  re-encoding is under way; it says nothing about which key.
 - **Emergency PUK (since 00.87.00, SC003).** The PUK of the
   break-glass access (`jcustos-admin emergency-enrolment`) is hashed
   by the same pipeline but used only in an emergency, so it is never
@@ -238,31 +243,39 @@ user base, idle accounts):
 ### 4. Decommission the old key (after the store scan is clean)
 
 - **Criterion: a scan of the credential store, not the audit stream.**
-  "No further verifications with the old key id" is never reliably
-  reached for dormant accounts. Over the same list of user names the
-  mass change receives, read each record and check the key id of its
-  envelope:
+  No credential audit event carries a pepper key id, and "no further
+  verifications with the old key id" would be reached too early anyway:
+  dormant accounts never sign in and stay under the old key. Since
+  00.87.00 (SC178) `PepperKeyUsageScan` reads the record of every user
+  name - the same list the mass change receives - and decodes the key
+  id of its envelope:
 
   ```java
-  List<String> stillOld = usernames.stream()
-      .filter(name -> credentialStore.findByUsername(name)
-          .map(record -> PasswordHashCodec.DEFAULT.decode(record.encodedHash()))
-          .flatMap(decoded -> decoded.envelope().pepperKeyId())
-          .filter("pepper-old"::equals)
-          .isPresent())
-      .toList();
+  PepperKeyUsageScan.Report report =
+      new PepperKeyUsageScan(credentialStore).scan(usernames, "pepper-old");
+  // report.toString(): counts only - onKey, onOtherKey, unpeppered, notFound, undecodable
   ```
 
-  `decode` throws `PasswordHashFormatException` on a malformed or
-  legacy record, so the scan stops at the first one. Count every such
-  record as "still old" and deal with it - reset, or re-enrolment -
-  before the key is removed; do not skip it to get the scan through.
-  Remove the old key only when `stillOld` is empty, or when every
-  account left in it has deliberately been sent to the reset flow and
-  its owner notified. Do not count with `needsRehash`: it reports
-  earlier reasons (`ALGORITHM_DEPRECATED`, `POLICY_VERSION_OUTDATED` and
-  others) before `PEPPER_KEY_ROTATED`, so it does not tell which key a
-  hash carries.
+  `report.accountsOnKey()` lists the accounts still under the old key;
+  hand exactly these to `forceAllToStatus(...)` (`MUST_CHANGE` in branch
+  (a), the reset in branch (b)). A malformed or legacy record does not
+  stop the scan: it is counted in `undecodable()` and listed in
+  `accountsUndecodable()`. Treat each such record as "still old" and
+  deal with it - reset, or re-enrolment - before the key is removed.
+  Remove the old key only when `report.clean()` holds (no record on the
+  key, none undecodable), or when every account left has deliberately
+  been sent to the reset flow and its owner notified. The scan only
+  reads; a failure of the store is not caught, so an interrupted scan
+  never looks clean.
+- **Do not count progress by rehash reason.** Neither `needsRehash` nor
+  the `CredentialRehashed` events tell which key a hash carries:
+  `RehashDecisionEngine` reports one dominant reason and checks
+  `PEPPER_KEY_ROTATED` last, after `ALGORITHM_DEPRECATED`,
+  `POLICY_VERSION_OUTDATED`, `PARAMETERS_OUTDATED` and the provider
+  hint. A rehash that was due for one of those reasons as well moved the
+  account off the old key but is reported under the other reason, so a
+  count of `PEPPER_KEY_ROTATED` events understates the progress. Measure
+  it with the scan.
 - The emergency PUK and unused recovery codes are not in the
   credential store: replace them first (step 2). A PUK left under a
   removed key is refused as `emergency/puk-unverifiable` (exit code 5,
@@ -407,9 +420,10 @@ the new active key. What follows depends on the branch of step 1:
       `InMemoryPepperService`); restart every node with the same key
       set. Do **not** remove the old key yet.
 - [ ] Verify that new verifications carry `pepperKeyIdPresent=true`
-      (`CredentialVerificationSucceeded` audit) and that a freshly
-      written envelope carries the new key id (`pepperKeyId()`, as in
-      the scan of step 4).
+      (`CredentialVerificationSucceeded` audit - it names no key id),
+      that `PepperService.activeKeyId()` reports the new id on every
+      node, and that `PepperKeyUsageScan` lists a sample of accounts
+      signed in after the restart under the new id (step 2).
 - [ ] Replace the emergency PUK of every tenant and let holders
       regenerate their recovery codes while the old key is still
       readable.
@@ -417,8 +431,10 @@ the new active key. What follows depends on the branch of step 1:
       `MassCredentialStatusChange` helper.
       (b) Start the resets of the accounts shut right after the
       decision.
-- [ ] Scan the credential store for envelopes that still carry the old
-      key id (step 4).
+- [ ] Scan the credential store with `PepperKeyUsageScan` for envelopes
+      that still carry the old key id; follow up `accountsOnKey()` and
+      `accountsUndecodable()` until `clean()` holds (step 4). Do not
+      read the progress from `CredentialRehashed` reasons.
 - [ ] With `withPasswordHistory(...)`: scan the password-history store
       for entries under the old key id and purge them (step 4); they
       are never re-encoded and otherwise block password change and
@@ -435,7 +451,10 @@ the new active key. What follows depends on the branch of step 1:
   audit-pipeline concern.
 - It does **not** automatically force MUST_CHANGE or COMPROMISED — the
   operator invokes the mass-change helper explicitly.
-- It does **not** scan the credential store for the old key id — the
-  operator runs the scan of step 4.
+- It does **not** scan the credential store on its own — the operator
+  runs `PepperKeyUsageScan` (step 4) over the user names, which the
+  `CredentialStore` contract cannot enumerate.
+- It does **not** record a pepper key id in any audit event —
+  `CredentialVerificationSucceeded` carries `pepperKeyIdPresent` only.
 - It does **not** notify users — notification belongs in the
   consuming application.

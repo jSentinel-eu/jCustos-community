@@ -83,6 +83,11 @@ import java.util.Set;
  * makes {@link #discover(URI)} return {@link OAuth2Error.MalformedResponse} naming the member;
  * until 00.86.00 the former escaped as an {@link IllegalArgumentException} and the latter was
  * accepted. The failure message names the member only, never its value.
+ *
+ * <p>The client takes the {@code HttpClient} from its caller and sets no TLS protocol itself.
+ * The FIPS profile admits TLS 1.3 only for this endpoint: pass a client from
+ * {@code eu.jsentinel.jcustos.net.Tls13HttpClients} (or {@code MutualTls.httpClient(...)} for
+ * mutual TLS), whose parameters forbid the TLS 1.2 fallback (SC176).
  */
 public final class HttpOidcDiscoveryClient implements OidcDiscoveryClient {
 

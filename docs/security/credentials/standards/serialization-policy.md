@@ -8,11 +8,15 @@ Resources)
 
 ## Position statement
 
-`jSentinel` (jSentinel) **does not use Java serialization as
-an active data path**. No code in the framework calls
-`ObjectOutputStream`, `ObjectInputStream`, `writeObject`,
-`readObject`, `readObjectNoData`, `readResolve`, `writeReplace` or
-the `Externalizable` lifecycle methods. The classes that do declare
+`jCustos` **does not use Java serialization as an active data path**.
+No code in the framework opens an `ObjectOutputStream` or an
+`ObjectInputStream`, and none implements `readObjectNoData`,
+`readResolve`, `writeReplace` or the `Externalizable` lifecycle methods.
+The only `writeObject` / `readObject` methods are the private
+serialisation hooks of the Vaadin listeners listed in the survey below
+(00.87.00, ER42); they run only when the servlet container serialises a
+Vaadin session, on the stream the container hands them, and restore
+`transient` collaborators. The classes that do declare
 `implements Serializable` carry the marker for one of two strictly
 limited reasons — Vaadin lifecycle integration and Java's mandatory
 `Throwable` heritage — and no untrusted byte stream is ever fed
@@ -44,7 +48,7 @@ distinguishes them strictly:
    serialization. Vaadin therefore demands that any object reachable
    from a `VaadinSession` attribute implement `Serializable`. This is
    a *contract requirement at the API boundary*, not an active code
-   path inside jSentinel.
+   path inside jCustos.
 3. **Generic "object serialization"** — meaning any conversion of an
    object graph to a byte sequence and back. The framework uses
    exactly two such conversions, and both are JOSE/JSON-based or
@@ -60,10 +64,10 @@ The CVE classes the policy explicitly avoids:
 | Class | Example CVEs | How we sidestep |
 |---|---|---|
 | Gadget-chain RCE on untrusted `readObject` input | CVE-2015-4852 (commons-collections), CVE-2017-9805 (Struts2), CVE-2021-44832, the WebLogic T3 chain (CVE-2015-4852 / 2018-2628 / 2020-2883 / etc.) | No `ObjectInputStream` in the framework; consumers control whether their session container replicates state |
-| Deserialization in HTTP body / RPC payload | Many vendor-specific endpoint vulns | jSentinel speaks JSON over HTTP for token-exchange (V00.74) and JOSE-Compact for JWT (V00.76); never `application/x-java-serialized-object` |
+| Deserialization in HTTP body / RPC payload | Many vendor-specific endpoint vulns | jCustos speaks JSON over HTTP for token-exchange (V00.74) and JOSE-Compact for JWT (V00.76); never `application/x-java-serialized-object` |
 | Deserialization in cache / queue / broker | Various Redis-backed and JMS-backed exploits | The Eclipse-Store persistence module uses Eclipse's own binary codec, not Java serialization. The V00.75 EventBus envelopes are signed Canonical JSON or Eclipse Serializer — both forbid `Serializable` round-trips |
-| Deserialization in distributed session replication | Tomcat / Wildfly / WebLogic session-replication CVEs | jSentinel does not orchestrate session replication. If a deployment uses container-level session replication, the gadget surface is the container's, not the framework's. Operators avoiding the risk should use sticky sessions or Vaadin's stateless mode |
-| `readObject` side-effect attacks via `serialPersistentFields` | Various tool-chain vulnerabilities | No class in the framework declares `serialPersistentFields`, custom `writeObject` or custom `readObject` |
+| Deserialization in distributed session replication | Tomcat / Wildfly / WebLogic session-replication CVEs | jCustos does not orchestrate session replication. If a deployment uses container-level session replication, the gadget surface is the container's, not the framework's. Operators avoiding the risk should use sticky sessions or Vaadin's stateless mode |
+| `readObject` side-effect attacks via `serialPersistentFields` | Various tool-chain vulnerabilities | No class in the framework declares `serialPersistentFields`; the custom `writeObject` / `readObject` hooks of the Vaadin listeners in the survey below only restore `transient` collaborators (00.87.00, ER42) |
 | Look-Ahead Deserialization bypass | Various filter-bypass CVEs | We don't deserialize, so a filter bypass has nothing to bypass |
 
 ## Current state — full survey
@@ -97,18 +101,18 @@ are `Serializable` only by inheriting from Vaadin's listener interfaces.
 | `jCustos-vaadin/.../VaadinJCustosVersionChangeBridge.java`, nested `Tracker` (00.87.00) | `private static final long serialVersionUID` (via Vaadin's `AfterNavigationListener` and `ComponentEventListener`) | The per-UI tracker that `track(UI)` attaches instead of a lambda that captured the bridge, which holds the enforcer and the tracked UIs (ER42). Holds the bridge only `transient`; after deserialisation it finds the bridges registered on the current `VaadinService` and the UI is tracked again from its next navigation. No `writeObject` / `readObject` override. |
 | `jCustos-vaadin-starter/.../StepUpGuard.java` (00.86.00) | `implements …, Serializable; private static final long serialVersionUID` | Installed on a UI as before-leave, before-enter and after-navigation listener. Challenger, registrations, resolver, context factory and pending step-up are `transient`; after deserialisation the challenger registered with `installForEveryUi` on the service is used, otherwise the guard opens nothing and the `AuthorizationListener` reroutes. |
 | `jCustos-identity-oidc-vaadin/.../FederatedStepUpGuard.java` (00.86.00) | `implements …, Serializable; private static final long serialVersionUID; readObject` | Same shape as `StepUpGuard` for the federated step-up; its configuration is `transient` and taken from the service after deserialisation. |
-| `jSentinel-dx/.../JSentinelBootstrapException.java` | `private static final long serialVersionUID` | Inherits from `RuntimeException → Exception → Throwable`. `Throwable` is mandatorily `Serializable` per JLS. The `serialVersionUID` is the canonical declaration that suppresses the compiler warning. No custom serialization behaviour. |
-| `jSentinel-propagation-oidc/.../JSentinelPropagationException.java` | `private static final long serialVersionUID` | Same `Throwable` inheritance. Same canonical declaration. |
+| `jCustos-dx/.../JCustosBootstrapException.java` | `private static final long serialVersionUID` | Inherits from `RuntimeException → Exception → Throwable`. `Throwable` is mandatorily `Serializable` per JLS. The `serialVersionUID` is the canonical declaration that suppresses the compiler warning. No custom serialization behaviour. |
+| `jCustos-propagation-oidc/.../JCustosPropagationException.java` | `private static final long serialVersionUID` | Same `Throwable` inheritance. Same canonical declaration. |
 | `jCustos-identity-oidc-vaadin/.../VaadinSessionRegistryCleanup.java` (00.84.00) | `private static final long serialVersionUID` (via Vaadin's `SessionDestroyListener`) | Vaadin lifecycle listener, Shape 1. Its only field, the `SessionRegistry`, is `transient`. No `writeObject` / `readObject` override. |
 | `jCustos-identity-oidc-vaadin/.../AbstractOidcLogoutView.java`, nested `PendingLogoutTokens` (00.84.00) | `implements Serializable; private static final long serialVersionUID` | `VaadinSession` attribute holding the unused single-use logout tokens of one session (JS-SEC-147), bounded in number. Vaadin requires the marker for session attributes. The tokens are session-bound proofs of intent, not credentials; a replicated session carries them like the rest of its state. No `writeObject` / `readObject` override. |
 
-That is the complete list. The remaining sixteen library modules
-(`jSentinel-core`, `-rest`, `-standalone`, `-test`, `-processor`,
-`-persistence-eclipsestore`, `-persistence-testkit`, `-crypto-bc`,
-`-credentials-hibp`, `-propagation`, `-propagation-processor`,
-`-autoservice-annotations`, `-autoservice-processor`,
-`-vaadin-starter`, `-dx-vaadin`, `-dx-rest`, `-dx-standalone`)
-contain **zero** `Serializable`-related declarations.
+The table lists the classes reviewed so far; it is **not** the complete
+result of the search any more. The verification recipe below reports, for
+00.87.00, more classes than the table: further exceptions (`Throwable`
+heritage), JSON writers whose method happens to be called `writeObject`,
+and further Vaadin components, views and session-held records (see the
+recipe for the groups). Those that the table does not list have not been
+reviewed against this policy yet; their review is open (SC174).
 
 ### Demo modules — five `PersistentUserDirectory` instances
 
@@ -134,7 +138,7 @@ records carry the marker because:
 
 The framework's deliberately-non-`Serializable` types include:
 
-- `JSentinelSubject` — identity record, must not flow across a
+- `JCustosSubject` — identity record, must not flow across a
   serialization boundary the framework does not control.
 - `SecuritySubject` — its V00.70 predecessor, same rationale.
 - `TokenCredential` and every sealed subtype (`BearerToken`,
@@ -150,8 +154,8 @@ The framework's deliberately-non-`Serializable` types include:
   `PepperReference` — credential-related; their `toString()` and
   `AutoCloseable` machinery is the security boundary, and a
   `Serializable` marker would invite operator code that bypasses it.
-- `JSentinelRuntime`, `RegisteredJSentinelService`,
-  `JSentinelBootstrapWarning`, `HealthStatus` (V00.74.10) — runtime
+- `JCustosRuntime`, `RegisteredJCustosService`,
+  `JCustosBootstrapWarning`, `HealthStatus` (V00.74.10) — runtime
   diagnostics; their JSON serialization in V00.74.10 is opt-in via
   `runtime.toJson()`, never via the Java mechanism.
 
@@ -198,7 +202,7 @@ decision ER42-D2 and a separate item.
 
 A `serialVersionUID` is declared explicitly to fix the binary class
 identity. The literal value is meaningful only when the same JVM
-serializes and deserializes — for jSentinel's purposes the UID is a
+serializes and deserializes — for jCustos's purposes the UID is a
 suppression of the `MissingSerialVersionUID` compiler warning, not a
 versioning commitment.
 
@@ -212,7 +216,7 @@ that. Java exception serialization is used by:
   boundaries.
 - Some application servers' error-page handlers.
 
-`JSentinelBootstrapException` and `JSentinelPropagationException`
+`JCustosBootstrapException` and `JCustosPropagationException`
 declare `serialVersionUID = 1L` to suppress the compiler warning.
 Neither overrides `writeObject` / `readObject`; neither carries any
 sensitive payload (no tokens, no credentials, no pepper material).
@@ -225,7 +229,7 @@ convention, free of secrets.
 The framework needs to convert object graphs to bytes in two
 contexts; both consciously avoid the Java mechanism:
 
-### Persistence — `jSentinel-persistence-eclipsestore`
+### Persistence — `jCustos-persistence-eclipsestore`
 
 Eclipse Store uses its own binary codec (`PersistenceTypeHandler`,
 `BinaryHandler*`). It does **not** call `ObjectInputStream`; it
@@ -241,8 +245,8 @@ the rollback semantics.
 
 V00.74.20 closes the V00.74.10-documented gap that prevented
 consumer-side persistence from coexisting with the framework stores
-under one directory. `JSentinelStorageFactory.openAt(...)` returns a
-`JSentinelStoragePair` with a linked-lifecycle framework storage and
+under one directory. `JCustosStorageFactory.openAt(...)` returns a
+`JCustosStoragePair` with a linked-lifecycle framework storage and
 an application-side `EmbeddedStorageManager`. Both use the
 Eclipse-Store binary codec; the JDK `ObjectOutputStream` fallback
 that some consumer code resorted to in V00.74.10 (when a parallel
@@ -273,7 +277,7 @@ takes place. Java's `Serializable` is not in the codec set.
 The V00.74 `TokenExchangeStrategy` and `ClientCredentialsStrategy`
 talk to OAuth2 token endpoints. The request body is
 `application/x-www-form-urlencoded`. The response body is
-`application/json`. Parsing is done by jSentinel's own small JSON
+`application/json`. Parsing is done by jCustos's own small JSON
 reader, not by Jackson. No `ObjectInputStream`, no `application/x-java-
 serialized-object` content type ever appears on the wire.
 
@@ -347,7 +351,7 @@ For operators deploying the framework:
 - [ ] `application/x-java-serialized-object` is rejected at the
       ingress / API gateway.
 - [ ] Custom HTTP handlers do not accept Java-serialized request
-      bodies. (REST adapters in jSentinel speak JSON only — but
+      bodies. (REST adapters in jCustos speak JSON only — but
       consumers may add their own handlers.)
 - [ ] Deployment SBOM (`sbom-and-provenance.md`) records the
       transitive presence of any library that historically appeared
@@ -356,26 +360,43 @@ For operators deploying the framework:
 
 ## Verification recipe
 
-A repeatable check that the policy holds:
+A repeatable check that the policy holds. It searches every library module
+by pattern, so that a new module cannot drop out of the list:
 
 ```bash
-# Total Java-serialization-related markers across the reactor:
+# Total Java-serialization-related markers across the library modules:
 grep -rn 'implements Serializable\|extends Serializable\|java\.io\.Serializable\|ObjectOutputStream\|ObjectInputStream\|writeObject\|readObject\|Externalizable\|serialVersionUID' \
   --include='*.java' \
-  jSentinel-core jSentinel-vaadin jSentinel-rest jSentinel-standalone \
-  jSentinel-test jSentinel-processor jSentinel-persistence-eclipsestore \
-  jSentinel-persistence-testkit jSentinel-crypto-bc jSentinel-credentials-hibp \
-  jSentinel-dx jSentinel-dx-vaadin jSentinel-dx-rest jSentinel-dx-standalone \
-  jSentinel-autoservice-annotations jSentinel-autoservice-processor \
-  jSentinel-vaadin-starter jSentinel-propagation jSentinel-propagation-processor \
-  jSentinel-propagation-oidc
+  jCustos-*/src/main/java
 ```
 
-Expected output across the library modules: exactly four matches —
-the two Vaadin listeners plus the two exception classes. Since
-00.84.00 `jCustos-identity-oidc-vaadin` adds two reviewed classes
-(`VaadinSessionRegistryCleanup`, `AbstractOidcLogoutView.PendingLogoutTokens`,
-see the survey above). Anything more triggers a documented review.
+Expected output for 00.87.00 (community edition): 102 matching lines in 48
+files, in three groups.
+
+1. **Exceptions** (`Throwable` heritage, `serialVersionUID` only), 7 files:
+   `PasswordNotRepresentableException`, `PostLogoutRedirectRefusedException`
+   (`jCustos-core`), `JCustosBootstrapException` (`jCustos-dx`),
+   `JCustosPropagationException` (`jCustos-propagation-oidc`),
+   `CredentialCheckDeferredException` (`jCustos-standalone`),
+   `DeniedErrorNavigationException` and `NavigationCheckFailedException`
+   (`jCustos-vaadin`).
+2. **JSON writers** whose private method is named `writeObject` — no Java
+   serialisation, 4 files: `JsonEncoder` (`jCustos-dx`), `CanonicalJson`,
+   `WireJson` and `EnvelopeWireCodec` (`jCustos-events`).
+3. **Vaadin integration**, 37 files in `jCustos-vaadin`,
+   `jCustos-vaadin-starter`, `jCustos-identity-oidc-vaadin`,
+   `jCustos-oauth2-vaadin` and `jCustos-webauthn-vaadin` (21, 5, 3, 1 and
+   9 files, less the two `jCustos-vaadin` exceptions of group 1): components,
+   views and listeners that are `Serializable` through Vaadin and declare a
+   `serialVersionUID`, the records and holders they keep in the Vaadin
+   session, and the serialisation hooks of the table above. Only the
+   classes of the table above are reviewed.
+
+A file outside these groups, a new `ObjectInputStream` or
+`ObjectOutputStream` outside the serialisation hooks of the table, or a
+count that grows without a matching entry above triggers a documented
+review. The numbers are a snapshot; when they change, the survey and this
+expectation are updated in the same commit.
 
 An ArchUnit rule that codifies the policy is appropriate as
 project-level test infrastructure (not yet shipped):
@@ -384,7 +405,7 @@ project-level test infrastructure (not yet shipped):
 @Test
 void noSerializableExceptOnAllowList() {
   ArchRuleDefinition.classes()
-      .that().resideInAPackage("com.svenruppert.jsentinel..")
+      .that().resideInAPackage("eu.jsentinel.jcustos..")
       .and().areNotAssignableTo(Throwable.class)
       .and().doNotImplement(VaadinServiceInitListener.class)
       .and().doNotImplement(UIInitListener.class)
@@ -400,13 +421,13 @@ domain types carry credentials or tokens.
 
 | Statement |
 |-----------|
-| No framework code calls `ObjectInputStream.readObject` or `ObjectOutputStream.writeObject`. |
+| No framework code opens an `ObjectInputStream` or `ObjectOutputStream`; `readObject` / `writeObject` are called only inside the serialisation hooks of the Vaadin listeners in the survey, on the stream the servlet container passes in. |
 | No framework class implements `Externalizable`. |
-| No framework class declares `writeObject`, `readObject`, `readResolve`, `writeReplace` or `readObjectNoData`. |
+| No framework class declares `readResolve`, `writeReplace` or `readObjectNoData`; `writeObject` / `readObject` hooks exist only in the Vaadin listeners of the survey (00.87.00, ER42). |
 | No framework class declares `serialPersistentFields`. |
 | No framework persistence path uses Java serialization (Eclipse Store ships its own binary codec). |
 | No framework HTTP path accepts or produces `application/x-java-serialized-object`. |
-| `TokenCredential`, `JSentinelSubject`, `PasswordHash`, `SecretValue`, `PepperReference` are not `Serializable`. |
+| `TokenCredential`, `JCustosSubject`, `PasswordHash`, `SecretValue`, `PepperReference` are not `Serializable`. |
 | Sensitive fields are masked by `toString()` and not exposed through any framework-controlled serialization mechanism. |
 
 ## What this framework does not claim
@@ -423,7 +444,7 @@ domain types carry credentials or tokens.
   `jdk.includeInExceptions` are configured.
 - It does **not** prevent a misconfigured RMI / JMX / IIOP / T3
   endpoint on the host JVM from exposing a gadget chain.
-- It does **not** sandbox consumer-supplied `JSentinelEventListener`
+- It does **not** sandbox consumer-supplied `JCustosEventListener`
   implementations against malicious behaviour. The Event Bus
   signature check (V00.75) is the operative defence; consumer
   listeners run with the host JVM's privileges.
@@ -434,7 +455,7 @@ domain types carry credentials or tokens.
   or Eclipse Serializer; never Java serialization. The Replay-Schutz
   and the per-producer sequence guarantees rely on signature
   verification, not on a deserialization-time filter.
-- **V00.76 (jSentinel-jwt)** preserves the policy: JOSE compact
+- **V00.76 (jCustos-jwt)** preserves the policy: JOSE compact
   format via Nimbus, no `ObjectInputStream`.
 - **V00.77 (OAuth2 RP flows)** preserves the policy: form-encoded
   request bodies, JSON response bodies, no Java serialization on the

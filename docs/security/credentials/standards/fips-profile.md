@@ -6,7 +6,7 @@ Errors)
 
 ## Position statement
 
-`jSentinel` is **not** FIPS-certified.
+`jCustos` is **not** FIPS-certified.
 
 The codebase is FIPS-**compatible** under specific conditions — those
 conditions are described below. Treating "the library is FIPS" and
@@ -36,13 +36,13 @@ this framework "in FIPS mode" the operator must:
 | Default pepper Mac       | HMAC-SHA-256 — FIPS-acceptable per FIPS 198-1. |
 | Default token digest     | SHA-256 — FIPS-acceptable per FIPS 180-4. |
 | Salt / token RNG         | Java `SecureRandom`. **FIPS-acceptable only if the underlying provider's DRBG is.** |
-| Argon2id / bcrypt / scrypt (`jSentinel-crypto-bc`) | **Not FIPS-acceptable**. Argon2 has no FIPS approval; bcrypt and scrypt have none. Operators in FIPS mode must keep this module off the classpath. |
-| SHA-1 in `jSentinel-credentials-hibp` | Used only for the HIBP k-anonymity protocol prefix, never for credential storage. SHA-1 for hashing is **deprecated** in FIPS 180-4 §6 but the *use site* is not a credential store. Operators in strict-FIPS deployments should disable this module. |
+| Argon2id / bcrypt / scrypt (`jCustos-crypto-bc`) | **Not FIPS-acceptable**. Argon2 has no FIPS approval; bcrypt and scrypt have none. Operators in FIPS mode must keep this module off the classpath. |
+| SHA-1 in `jCustos-credentials-hibp` | Used only for the HIBP k-anonymity protocol prefix, never for credential storage. SHA-1 for hashing is **deprecated** in FIPS 180-4 §6 but the *use site* is not a credential store. Operators in strict-FIPS deployments should disable this module. |
 | Global JCA provider order | Never modified by the framework. Operator decision. |
 
 ## FIPS profile skeleton
 
-The `com.svenruppert.jsentinel.credential.standards.FipsProfile`
+The `eu.jsentinel.jcustos.credential.standards.FipsProfile`
 record is a typed configuration switch that operators set explicitly:
 
 ```java
@@ -71,9 +71,9 @@ constructed. Its purpose is to be:
 - It does **not** verify the `java.security` configuration of the
   host JVM.
 
-## JWT signature algorithms (V00.76, `jSentinel-jwt`)
+## JWT signature algorithms (V00.76, `jCustos-jwt`)
 
-The V00.76 JWT validator (`jSentinel-jwt`, Nimbus-backed) enforces a mandatory
+The V00.76 JWT validator (`jCustos-jwt`, Nimbus-backed) enforces a mandatory
 algorithm allow-list — there is no implicit "accept whatever the header says".
 Three curated profiles ship (`AlgorithmProfile`); the FIPS profile is:
 
@@ -97,7 +97,7 @@ Rationale for the FIPS set:
   asymmetric-only, which is also the first line of the algorithm-confusion
   defence.
 
-Provider posture: `jSentinel-jwt` performs RSA/EC signature verification through
+Provider posture: `jCustos-jwt` performs RSA/EC signature verification through
 Nimbus, which delegates to the JVM's JCA provider; EdDSA verification uses the
 JDK's native `Signature("Ed25519")` (no Google Tink). In a FIPS deployment the
 validated provider therefore governs the JWT crypto exactly as it governs the
@@ -127,15 +127,38 @@ permits.
 | **JWE key-management** (`alg`) — `JweAlgorithmAllowList.fips()` | `RSA-OAEP-256` | `RSA-OAEP`, `RSA1_5`, `dir`, ECDH-ES\* |
 | **JWE content-encryption** (`enc`) — `JweAlgorithmAllowList.fips()` | `A256GCM` | `A128GCM`, `A128CBC-HS256`, `A192*` |
 | **DPoP proof key** (RFC 9449) | RSA-2048+ or P-256 (ES256) | Ed25519, P-521-only estates |
-| **mTLS** (RFC 8705) — `MutualTls.sslContext` | TLS 1.3 only | TLS ≤ 1.2 |
-| **Discovery / JWKS / UserInfo / token endpoints** | TLS 1.3 only | plaintext, TLS ≤ 1.2 |
+| **mTLS** (RFC 8705) — `MutualTls.httpClient` | TLS 1.3 only — when the `HttpClient` pins `SSLParameters.setProtocols("TLSv1.3")` (see below) | TLS ≤ 1.2 |
+| **Discovery / JWKS / UserInfo / token endpoints** | TLS 1.3 only — when the `HttpClient` pins `SSLParameters.setProtocols("TLSv1.3")`; the DX bootstrap does it for JWKS with `FIPS_140_3` (see below) | plaintext, TLS ≤ 1.2 |
 
 Notes:
 
-- **`MutualTls.sslContext(...)` builds a `TLSv1.3` `SSLContext`** explicitly — it
-  never negotiates down. The presented client certificate's key must itself be an
+- **TLS 1.3 needs the pinned client, not only the context.**
+  `MutualTls.sslContext(...)` creates the context with the algorithm `TLSv1.3`, but its
+  default parameters still enable TLS 1.2: a client built from it negotiates TLS 1.2
+  with a peer — or a TLS-terminating proxy on the path — that offers nothing newer.
+  Only `SSLParameters.setProtocols("TLSv1.3")` on the `HttpClient` forbids that
+  fallback. Since 00.87.00 (SC176) the framework builds such clients:
+
+  ```java
+  // mutual TLS: client key, trust anchors, TLS 1.3 only
+  HttpClient mtlsHttp = MutualTls.httpClient(mtlsConfig, trustStore);
+  // no client certificate: discovery, UserInfo, token, PAR, propagation strategies
+  HttpClient http = Tls13HttpClients.newClient();
+  ```
+
+  Hand them to the constructors that take an `HttpClient` (`HttpTokenEndpointClient`,
+  `HttpPushedAuthorizationRequestClient`, `HttpOidcDiscoveryClient`,
+  `HttpUserInfoClient`, `HttpJwksClient`, `ClientCredentialsStrategy`,
+  `TokenExchangeStrategy`). The presented client certificate's key must itself be an
   approved type (RSA-2048+ / P-256); it is always the entry under the configured alias,
   never another entry of the same keystore (since 00.87.00).
+- **JWKS in the DX bootstrap:** with `.algorithmProfile(AlgorithmProfile.FIPS_140_3)`
+  the bootstrap fetches the keys through a client pinned to TLS 1.3 (since 00.87.00,
+  SC176); a JWKS endpoint that offers no more than TLS 1.2 is refused at the handshake,
+  and no key is found. The other profiles keep the JDK default (TLS 1.3 and TLS 1.2).
+  The bootstrap takes no `HttpClient` of its own; for a proxy or a separate trust store
+  pass `.validator(new NimbusJwtValidator(allowList, new HttpJwksClient(uri,
+  Tls13HttpClients.newClient(sslContext, timeout), Instant::now), expectations))`.
 - **JWE downgrade defence**: `NimbusJweDecoder` enforces the `alg`/`enc`
   allow-list *before* decryption, so a `RSA1_5` / `dir` header is rejected without
   touching the ciphertext. Pass `JweAlgorithmAllowList.fips()` for the FIPS subset:
@@ -150,20 +173,44 @@ Notes:
   token, so the JWS row above governs them; select `AlgorithmProfile.FIPS_140_3`
   for the validators and an RSA-2048+/P-256 `JwtSigningKey` for the signers.
 - **Operationally**, mTLS material (the client `KeyStore`) is supplied by the
-  operator — see [`mtls-setup.md`](mtls-setup.md). jSentinel never loads it from a
+  operator — see [`mtls-setup.md`](mtls-setup.md). jCustos never loads it from a
   hardware token / OS keychain itself.
 
-As with the JWT row, these are *allow-list* guarantees: the framework refuses
-anything outside the set. It still does not attest that the host JVM's JCA
-provider is the FIPS-validated one — that remains the operator checklist below.
+The JOSE rows (JWS, JWE `alg` / `enc`, DPoP proof key) are *allow-list*
+guarantees, as with the JWT row: the framework refuses anything outside the set.
+The two TLS rows are not enforced by the framework on every path: they hold for
+`MutualTls.httpClient(...)`, for clients from `Tls13HttpClients` and for the JWKS
+client of the DX bootstrap with `FIPS_140_3`. Every other `HttpClient` an
+application hands to jCustos is the operator's duty (checklist below), and the
+convenience constructors that build their own client (`HttpJwksClient(URI)`,
+`ClientCredentialsStrategy.forClient(...)`, `TokenExchangeStrategy(URI, …)`) use
+the JDK default, which allows TLS 1.2. The framework still does not attest that
+the host JVM's JCA provider is the FIPS-validated one — that remains the operator
+checklist below.
 
 ## Operator checklist (when FIPS is required)
 
 - [ ] JDK is a vendor distribution with a FIPS-validated provider.
 - [ ] `java.security` lists the validated provider first.
-- [ ] `jSentinel-crypto-bc` is **not** on the runtime classpath.
-- [ ] `jSentinel-credentials-hibp` is either off the classpath or
+- [ ] `eu.jsentinel:jCustos-crypto-bc` is **not** on the runtime classpath
+      (also check that `org.bouncycastle:bcprov-jdk18on` does not arrive
+      transitively).
+- [ ] `eu.jsentinel:jCustos-credentials-hibp` is either off the classpath or
       replaced by an offline blocklist.
+- [ ] The two checks above also search for the coordinates of the releases
+      before 00.81.10 (`com.svenruppert.jsentinel:jSentinel-crypto-bc`,
+      `com.svenruppert.jsentinel:jSentinel-credentials-hibp`): a dependency
+      on the old coordinates arrives as a relocation POM that points to the
+      new ones, so search the resolved tree (`mvn dependency:tree`, the
+      archived SBOM) for both spellings.
+- [ ] Every `HttpClient` handed to jCustos (mTLS, token, PAR, discovery, JWKS,
+      UserInfo, `ClientCredentialsStrategy`, `TokenExchangeStrategy`) pins
+      `TLSv1.3` — `MutualTls.httpClient(...)` or `Tls13HttpClients.newClient(...)` —
+      and is passed through the constructor that takes it; the convenience
+      constructors `HttpJwksClient(URI)`, `ClientCredentialsStrategy.forClient(...)`
+      and `TokenExchangeStrategy(URI, …)` are not used. A JWT bootstrap uses
+      `.algorithmProfile(AlgorithmProfile.FIPS_140_3)` (pins the JWKS client) or a
+      `.validator(...)` built on such a client.
 - [ ] Pepper material is stored in a FIPS-validated HSM (see
       `pkcs11-hsm-pepper-key.md`).
 - [ ] Build-time SBOM (`sbom-and-provenance.md`) is archived per

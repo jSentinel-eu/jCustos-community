@@ -10,26 +10,33 @@ operator-facing companion to the `MutualTls` / `MutualTlsClientConfig` API.
 mTLS operates at the **TLS handshake**, not as a token-endpoint form parameter, so
 it is **not** a `ClientAuthentication` variant (that sealed type stays the five
 secret/JWT-assertion methods). Instead the operator supplies a `KeyStore` and
-jSentinel turns it into the `SSLContext` the `HttpClient` presents:
+jCustos turns it into the `SSLContext` the `HttpClient` presents:
 
 ```java
 MutualTlsClientConfig mtls = new MutualTlsClientConfig(keyStore, password, "client");
-SSLContext ctx = MutualTls.sslContext(mtls);              // context protocol = TLS 1.3
-
-// Pin enabledProtocols to forbid a TLS 1.2 downgrade (an SSLContext alone does not):
-SSLParameters params = new SSLParameters();
-params.setProtocols(new String[] {"TLSv1.3"});
-HttpClient http = HttpClient.newBuilder().sslContext(ctx).sslParameters(params).build();
+// Since 00.87.00: the client key, the trust anchors and TLS 1.3 only, in one call.
+HttpClient http = MutualTls.httpClient(mtls, trustStore);   // trustStore null = JVM default
 
 TokenEndpointClient tokens = new HttpTokenEndpointClient(tokenEndpoint, clientAuth, http);
 ```
 
-> **No-downgrade:** `MutualTls.sslContext(...)` builds the context with `"TLSv1.3"`, but a
-> bare `SSLContext` still permits a 1.2 negotiation. Pinning
-> `SSLParameters.setProtocols("TLSv1.3")` on the `HttpClient` (above) is what actually
-> forbids the downgrade — required for the FIPS profile.
+Building the client yourself from the context needs the protocol pinned as well:
 
-jSentinel never loads the client key from a hardware token or OS keychain — the
+```java
+SSLContext ctx = MutualTls.sslContext(mtls, trustStore);    // context protocol = TLS 1.3
+HttpClient http = HttpClient.newBuilder()
+    .sslContext(ctx)
+    .sslParameters(MutualTls.tls13Parameters())             // setProtocols("TLSv1.3")
+    .build();
+```
+
+> **No-downgrade:** `MutualTls.sslContext(...)` builds the context with `"TLSv1.3"`, but a
+> bare `SSLContext` still permits a 1.2 negotiation: its default parameters enable TLS 1.3
+> and TLS 1.2. `MutualTls.httpClient(...)`, or pinning
+> `SSLParameters.setProtocols("TLSv1.3")` on the `HttpClient` (above), is what actually
+> forbids the downgrade — required for the FIPS profile (SC176).
+
+jCustos never loads the client key from a hardware token or OS keychain — the
 operator pre-loads the `KeyStore` (Konzept §4.5).
 
 ## Preparing the client KeyStore
@@ -57,7 +64,10 @@ Constraints (FIPS profile — see [`fips-profile.md`](fips-profile.md)):
   possible, `MutualTls.sslContext` fails with `oauth2/mtls-alias-ambiguous` rather than
   letting the TLS layer pick an entry. Up to 00.86.00 the default key manager chose among
   all key entries the server's certificate request accepted.
-- The connection is **TLS 1.3 only**; the provider's mTLS endpoint must support it.
+- With `MutualTls.httpClient(...)` (or the pinned parameters above) the connection is
+  **TLS 1.3 only**; the provider's mTLS endpoint must support it. A client built from
+  `MutualTls.sslContext(...)` alone negotiates TLS 1.2 with a peer that offers nothing
+  newer.
 
 ## `mtls_endpoint_aliases`
 
@@ -74,7 +84,7 @@ URI tokenUri = MutualTls.endpointAlias(metadata.mtlsEndpointAliases(),
 
 RFC 8705 §3 binds the issued access token to the client certificate
 (`cnf.x5t#S256`). Resource servers that enforce this compare the presented client
-cert thumbprint against the token's `cnf`. jSentinel's mTLS support covers the
+cert thumbprint against the token's `cnf`. jCustos's mTLS support covers the
 **client** side (presenting the cert); confirming `cnf.x5t#S256` at a resource
 server is the resource server's responsibility.
 

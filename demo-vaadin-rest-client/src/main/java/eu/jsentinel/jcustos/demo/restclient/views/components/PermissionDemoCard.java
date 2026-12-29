@@ -75,12 +75,16 @@ public class PermissionDemoCard extends Composite<VerticalLayout> {
     root.add(new H4("Pattern C — V00.72 SecuredUi.button (max comfort)"));
     root.add(new Paragraph(
         "Buttons assembled through the starter's SecuredUi.button(...) "
-            + "fluent builder — no PermissionGuard call, no manual "
-            + "isAllowed plumbing. The visibility wiring reads the current "
+            + "fluent builder — no manual isAllowed plumbing for what the "
+            + "user sees. The visibility wiring reads the current "
             + "subject from the V00.73 VaadinSessionSubjectStore that "
-            + "BackedLoginListener populates on login. The trailing button "
-            + "uses .requiresPolicy(\"documents.editor-or-admin\") to "
-            + "evaluate the policy registered in DemoPolicyInitListener."));
+            + "BackedLoginListener populates on login. SecuredUi.button(...) "
+            + "does not check the click again: a button that triggers a "
+            + "privileged action is bound with SecuredUi.action(...) or "
+            + "checks in its listener. The trailing button is bound with "
+            + "SecuredUi.action(...).requiresPolicy(\"documents.editor-or-admin\"), "
+            + "which evaluates the policy registered in DemoPolicyInitListener "
+            + "again at the click."));
     root.add(securedUiButtonRow());
 
     root.add(new H4("Pattern D — V00.74 SecuredUi.component (any Vaadin component)"));
@@ -159,11 +163,13 @@ public class PermissionDemoCard extends Composite<VerticalLayout> {
     row.add(buildSecuredUiButton(DOC_CREATE, "Create"));
     row.add(buildSecuredUiButton(DOC_DELETE, "Delete"));
     row.add(buildSecuredUiButton(ADMIN_ACCESS, "Admin"));
-    Button policy = SecuredUi.button("Policy — " + DemoPolicyInitListener.POLICY_EDITOR_OR_ADMIN)
+    // SC175: a button that performs an action checks the click itself.
+    Button policy = SecuredUi.action(
+            new Button("Policy — " + DemoPolicyInitListener.POLICY_EDITOR_OR_ADMIN),
+            e -> policySuccess())
         .requiresPolicy(DemoPolicyInitListener.POLICY_EDITOR_OR_ADMIN)
         .disableWhenDenied()
-        .onClick(e -> policySuccess())
-        .build();
+        .bind();
     policy.addThemeVariants(ButtonVariant.LUMO_CONTRAST, ButtonVariant.LUMO_SMALL);
     row.add(policy);
     return row;

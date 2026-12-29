@@ -86,6 +86,11 @@ import java.util.function.Supplier;
  * <p>Signed client assertions ({@code private_key_jwt} / {@code client_secret_jwt})
  * are wired in V00.77 phase 6.
  *
+ * <p>The client takes the {@code HttpClient} from its caller and sets no TLS protocol itself.
+ * The FIPS profile admits TLS 1.3 only for this endpoint: pass a client from
+ * {@code eu.jsentinel.jcustos.net.Tls13HttpClients} (or {@code MutualTls.httpClient(...)} for
+ * mutual TLS), whose parameters forbid the TLS 1.2 fallback (SC176).
+ *
  * @since 00.77.00
  */
 public final class HttpTokenEndpointClient implements TokenEndpointClient {

@@ -402,9 +402,12 @@ JwtValidator idTokenValidator = new JweUnwrappingJwtValidator(
 See [`mtls-setup.md`](../security/credentials/standards/mtls-setup.md):
 
 ```java
-SSLContext ctx = MutualTls.sslContext(new MutualTlsClientConfig(keyStore, pw, "client"));
-HttpClient http = HttpClient.newBuilder().sslContext(ctx).build();
+// client key + trust anchors (null = JVM default) + TLS 1.3 only (since 00.87.00)
+HttpClient http = MutualTls.httpClient(new MutualTlsClientConfig(keyStore, pw, "client"), null);
 ```
+
+`HttpClient.newBuilder().sslContext(MutualTls.sslContext(...)).build()` alone negotiates
+TLS 1.2 with a peer that offers nothing newer; `MutualTls.httpClient(...)` pins TLS 1.3.
 
 ### PAR + JAR (RFC 9126 / RFC 9101)
 
@@ -431,7 +434,11 @@ authentication.
 
 For a FIPS deployment, select `AlgorithmProfile.FIPS_140_3` on the validators,
 `JweAlgorithmAllowList.fips()` for JWE, RSA-2048+/P-256 keys for DPoP/JAR, and
-TLS 1.3 throughout. Full matrix: [`fips-profile.md`](../security/credentials/standards/fips-profile.md).
+TLS 1.3 for every endpoint. TLS 1.3 is not the JDK default: hand jCustos only clients that
+pin it — `MutualTls.httpClient(...)` for mutual TLS, `Tls13HttpClients.newClient()` for
+discovery, UserInfo, token, PAR and the propagation strategies. With `FIPS_140_3` the
+bootstrap pins the JWKS client itself (since 00.87.00). Full matrix:
+[`fips-profile.md`](../security/credentials/standards/fips-profile.md).
 
 ## 5. STRICT mode
 

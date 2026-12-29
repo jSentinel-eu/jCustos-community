@@ -8,7 +8,7 @@ Authentication and Lifecycle Management)
 
 ## Position
 
-`jSentinel` is not certified to any assurance level
+`jCustos` is not certified to any assurance level
 under NIST SP 800-63B. The mapping below records which
 requirements at AAL1 are supported by framework features and
 which are deployment-level concerns. Since V00.86.00 the
@@ -146,7 +146,7 @@ listed the audit rows under "§7.1.1"; they carry no number now.
 
 | Topic                                   | Status | Maps to                        | Notes |
 |-----------------------------------------|:------:|---------------------------------|-------|
-| Subscriber actions recorded             | ✅ | PWH-N1 / JSentinelAuditService  | `LoginSucceeded`, `LoginFailed`, etc. |
+| Subscriber actions recorded             | ✅ | PWH-N1 / JCustosAuditService  | `LoginSucceeded`, `LoginFailed`, etc. |
 | Verifier actions recorded               | ✅ | PWH-N1                          | `CredentialVerification*` events. |
 | Records retain enough detail for audit  | ⚙️ | PWH-N3                          | Retention is operator-configured. |
 

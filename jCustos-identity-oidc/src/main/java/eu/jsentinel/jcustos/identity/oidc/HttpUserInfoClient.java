@@ -71,6 +71,11 @@ import java.util.Objects;
  *
  * <p>This V00.78 client handles the JSON UserInfo response; a signed/encrypted
  * (application/jwt) UserInfo response is a documented V00.78.x extension.
+ *
+ * <p>The client takes the {@code HttpClient} from its caller and sets no TLS protocol itself.
+ * The FIPS profile admits TLS 1.3 only for this endpoint: pass a client from
+ * {@code eu.jsentinel.jcustos.net.Tls13HttpClients} (or {@code MutualTls.httpClient(...)} for
+ * mutual TLS), whose parameters forbid the TLS 1.2 fallback (SC176).
  */
 public final class HttpUserInfoClient implements UserInfoClient {
 
