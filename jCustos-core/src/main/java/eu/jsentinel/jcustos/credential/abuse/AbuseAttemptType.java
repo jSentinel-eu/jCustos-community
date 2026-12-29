@@ -103,6 +103,15 @@ public enum AbuseAttemptType {
    */
   RECOVERY_CODE,
   /**
+   * The issue of a new generation of recovery codes by a signed-in account
+   * ({@code DefaultRecoveryCodeService.regenerate}, SC109). A volume counter on every dimension,
+   * the user name included: every generation costs a KDF run per code and stores the codes,
+   * accepted ones included. The defaults limit it per user name.
+   *
+   * @since 00.87.00
+   */
+  RECOVERY_CODE_GENERATION,
+  /**
    * The check of a time-based one-time password (TOTP concept A.5 of 00.86.00). Its
    * per-username counter counts failures - a replayed code is one; the sign-in path
    * {@code bruteforce.SignInPath.TOTP} has its own lockout besides.

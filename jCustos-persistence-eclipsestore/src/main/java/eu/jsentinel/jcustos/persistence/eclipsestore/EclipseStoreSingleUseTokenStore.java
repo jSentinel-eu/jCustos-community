@@ -73,7 +73,9 @@ import java.util.Optional;
  * ({@link EclipseStoreJCustosStorage#singleUseTokenStore(Class, int)}). The view of the
  * recovery codes ({@link EclipseStoreJCustosStorage#recoveryCodeStore(int)}) has a bound of
  * its own on the records of the purpose, so that the storage's bound counts accounts rather
- * than codes (RF05).</p>
+ * than codes (RF05), and keeps at most one generation of closed codes per account, so that an
+ * account that regenerates again and again cannot fill that bound with its own retired codes
+ * (SC109).</p>
  *
  * <p><strong>Record types.</strong> A table holds records of exactly one class, the one of the
  * view that created it. A view of another record type refuses to touch it with
@@ -94,6 +96,7 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
   private final Class<R> recordType;
   private final int maxOpenPerOwner;
   private final int maxRecordsPerPurpose;
+  private final int maxClosedPerOwner;
 
   /**
    * A view whose purposes hold at most {@link EclipseStoreJCustosStorage#maxEntries()} records.
@@ -124,10 +127,35 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
    */
   EclipseStoreSingleUseTokenStore(EclipseStoreJCustosStorage storage, Class<R> recordType,
                                   int maxOpenPerOwner, int maxRecordsPerPurpose) {
+    this(storage, recordType, maxOpenPerOwner, maxRecordsPerPurpose, Integer.MAX_VALUE);
+  }
+
+  /**
+   * A view that also bounds the closed records of an owner (SC109): after an issue through this
+   * view an owner keeps at most {@code maxClosedPerOwner} records of the purpose that are no
+   * longer open - the most recently issued ones; older closed records are removed in the same
+   * transaction. The recovery codes keep one generation, so that a code of the last retired
+   * generation is still refused as retired.
+   *
+   * @param storage              the storage whose tables the view works on
+   * @param recordType           the class of the records; final, so that every record is
+   *                             exactly of it
+   * @param maxOpenPerOwner      upper bound on the open, unexpired records one owner may hold of
+   *                             one purpose after an issue; at least 1
+   * @param maxRecordsPerPurpose upper bound on the records of every state that one purpose
+   *                             holds when an issue through this view ends; at least 1
+   * @param maxClosedPerOwner    upper bound on the records one owner keeps of one purpose that
+   *                             are no longer open, after an issue; at least 1;
+   *                             {@link Integer#MAX_VALUE} for no bound
+   */
+  EclipseStoreSingleUseTokenStore(EclipseStoreJCustosStorage storage, Class<R> recordType,
+                                  int maxOpenPerOwner, int maxRecordsPerPurpose,
+                                  int maxClosedPerOwner) {
     this.storage = Objects.requireNonNull(storage, "storage");
     this.recordType = Objects.requireNonNull(recordType, "recordType");
     this.maxOpenPerOwner = CapacityBound.requirePositiveCapacity(maxOpenPerOwner);
     this.maxRecordsPerPurpose = CapacityBound.requirePositiveCapacity(maxRecordsPerPurpose);
+    this.maxClosedPerOwner = CapacityBound.requirePositiveCapacity(maxClosedPerOwner);
   }
 
   /**
@@ -136,7 +164,8 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
    * <p>Under the write lock and in one transaction: duplicate check, per-owner bound, capacity
    * check with the retirable siblings counted as free (and one purge of dead records of the
    * purpose if needed and if the purge can free anything), retirement of the siblings,
-   * insertion. A refusal returns before anything is changed - apart from the move of earlier
+   * insertion, and - with a bound on the closed records per owner - removal of the owner's
+   * oldest closed records beyond it (SC109). A refusal returns before anything is changed - apart from the move of earlier
    * tokens that precedes every operation on their purpose; the table of a purpose is created
    * only when a record is stored in it.</p>
    */
@@ -194,8 +223,24 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
       for (R record : fresh) {
         table.insert(record);
       }
+      trimClosed(table, owner);
       return Result.success(retired);
     });
+  }
+
+  /**
+   * SC109 (CWE-770): removes the owner's oldest records that are no longer open, beyond
+   * {@code maxClosedPerOwner}. Walks the owner's records only. Caller holds the write lock.
+   */
+  private void trimClosed(SingleUsePurposeTable table, TokenOwner owner) {
+    if (maxClosedPerOwner == Integer.MAX_VALUE) {
+      return;
+    }
+    List<SingleUseTokenRecord<?>> closed = table.closedOf(owner);
+    int excess = closed.size() - maxClosedPerOwner;
+    if (excess > 0) {
+      table.removeAll(new ArrayList<>(closed.subList(0, excess)));
+    }
   }
 
   /**

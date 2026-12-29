@@ -216,6 +216,52 @@ class EclipseStoreRecoveryCodeStoreTest {
   }
 
   @Test
+  @DisplayName("SC109: retired generations do not accumulate; the view keeps one closed generation per account")
+  void retiredGenerationsDoNotAccumulate() {
+    Path directory = tempDir.resolve("generations");
+    SingleUseTokenStore<RecoveryCodeRecord> store = open(directory, 3).recoveryCodeStore(2);
+    TokenOwner owner = TokenOwner.of("account");
+    for (int generation = 1; generation <= 40; generation++) {
+      assertTrue(store.issueReplacingOpen(owner, generationNumber("account", 2, generation), T0,
+              SiblingRule.RETIRE_ON_ISSUE).isSuccess(),
+          "generation " + generation + " was refused: retired codes filled the store");
+    }
+    assertTrue(issue(store, "other", 2).isSuccess(), "another account was crowded out");
+
+    assertGenerations(store);
+    opened.getLast().close();
+    opened.removeLast();
+    assertGenerations(open(directory, 3).recoveryCodeStore(2));
+  }
+
+  private static void assertGenerations(SingleUseTokenStore<RecoveryCodeRecord> store) {
+    assertEquals(2, store.openFor(TokenOwner.of("account"), TokenPurpose.RECOVERY_CODE, T0)
+        .size());
+    assertEquals(SingleUseState.OPEN, stored(store, TokenPurpose.RECOVERY_CODE, "account-g40-0")
+        .state());
+    assertEquals(SingleUseState.RETIRED,
+        stored(store, TokenPurpose.RECOVERY_CODE, "account-g39-1").state(),
+        "the previous generation stays, so a holder learns that its code was retired");
+    assertTrue(store.find(TokenPurpose.RECOVERY_CODE, "account-g38-0").isEmpty(),
+        "an older generation is still stored");
+    assertTrue(store.find(TokenPurpose.RECOVERY_CODE, "account-g1-0").isEmpty(),
+        "the first generation is still stored");
+  }
+
+  /** Generation {@code number} of {@code count} open codes of {@code account}. */
+  private static List<RecoveryCodeRecord> generationNumber(String account, int count,
+                                                           long number) {
+    TokenOwner owner = TokenOwner.of(account);
+    List<RecoveryCodeRecord> codes = new ArrayList<>(count);
+    for (int code = 0; code < count; code++) {
+      codes.add(new RecoveryCodeRecord(TokenPurpose.RECOVERY_CODE, owner,
+          account + "-g" + number + "-" + code, new byte[] {1, 2, 3}, T0, EXPIRY,
+          SingleUseState.OPEN, 0L, number));
+    }
+    return codes;
+  }
+
+  @Test
   @DisplayName("the product of the bounds is capped instead of overflowing")
   void boundSaturates() {
     assertEquals(Integer.MAX_VALUE,

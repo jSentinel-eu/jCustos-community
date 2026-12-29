@@ -102,6 +102,17 @@ class EclipseStoreSingleUseTokenStoreContractTest
     return Optional.of(openFresh(10_000, maxOpenPerOwner));
   }
 
+  /** A view with the package-private constructor and the bound on closed records (SC109). */
+  @Override
+  public Optional<SingleUseTokenStore<BasicSingleUseToken>> newClosedBoundedStore(
+      int maxClosedPerOwner) {
+    EclipseStoreJCustosStorage storage =
+        EclipseStoreJCustosStorage.openAt(tempDir.resolve("storage-" + opened.size()), 10_000);
+    opened.add(storage);
+    return Optional.of(new EclipseStoreSingleUseTokenStore<>(storage, BasicSingleUseToken.class,
+        Integer.MAX_VALUE, storage.maxEntries(), maxClosedPerOwner));
+  }
+
   /** Closes the storage and opens it again at the same directory: a real restart. */
   @Override
   public SingleUseTokenStore<BasicSingleUseToken> reopen(

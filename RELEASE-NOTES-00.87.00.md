@@ -2959,6 +2959,51 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | Gate | `scripts/single-definitions.py` has the new ban "hex escape": a JSON reader in the library, the demos or the skill templates (`docs/skills/**/*.tmpl`) that parses hex digits with `Integer.parseInt(..., 16)` or `Character.digit(..., 16)` fails the `definitions` stage. |
 | Tests | `DemoJsonTest` (+3; sign, minus, Arabic-Indic, fullwidth, a non-hex letter and a blank in the escape, the message quotes no value, a truncated escape, upper- and lower-case hex decode), `CanonicalJsonTest` (+3; the same escapes, non-ASCII digits in a number, what the writer escapes reads back), `PayloadMetadataCheckTest` (+1; such a spelling no longer decodes and is rejected as `PayloadMetadataMismatch(payload)`), `DemoPublicEndpointHardeningTest` (+1; `POST /api/login` with `\u+061dmin` and the fullwidth form answers 400 and signs no one in), `scripts/tests/test_single_definitions.py` (4, new). Without the change the cases with a sign and with non-ASCII digits fail. |
 
+### The restart cases of the token contracts cover the record state (SC108, completes SL199)
+
+| Area | Change |
+|---|---|
+| Cause | SL199 gave `RefreshTokenStoreContract` and `RememberMeTokenStoreContract` restart hooks, but the restart cases checked a saved record and a rotation. That a revocation, a replacement, the invalid-before mark with its boundary, its tenant scope and its maximum, and the rotation trail survive a restart was not part of the contract: a durable store that kept these in memory only passed. |
+| `RefreshTokenStoreContract` (`jCustos-persistence-testkit`), new cases | `sc108RecordStateSurvivesARestart`: a revoked and a replaced record stay so after `reopen`, cannot be marked or rotated again; `sc108InvalidBeforeMarkHoldsAfterARestart` (stores with atomic rotation): the mark refuses an older record after the restart, takes one at the mark, refuses a rotation to a stale successor without spending the record, stays within its tenant and subject, and an earlier mark after the restart does not move it back. |
+| `RememberMeTokenStoreContract`, new cases | `sc108InvalidBeforeMarkHoldsAfterARestart` (the same for remember-me tokens) and `sc108RotationTrailSurvivesARestart` (stores with a rotation trail: the trail is found after the restart, keeps its first instant and refuses a second rotation). |
+| Tests | `RestartContractsCatchVolatileStateTest` (+1): stores that forget the mark, a revocation, a replacement or the rotation trail in a restart fail the new cases; a binding without a restart hook fails them as undeclared. The shipped bindings pass. |
+
+### The single-use contract checks the tenant of every owner operation (SC111, CWE-639)
+
+| Area | Change |
+|---|---|
+| Cause | `SingleUseTokenStoreContract` checked the separation of tenants for `issueReplacingOpen` and `openFor` only. A store that retired the siblings of a claim, ran `retireOpen` or counted the owner bound across tenants - the same account key in another tenant - passed the contract. |
+| `SingleUseTokenStoreContract`, changed cases | `claimRetiresSiblings`, `retireOpenRetiresOpenRecords` and `ownerBoundRefusesTheOwnerOnly` hold a record of the same key in another tenant and require that it stays open and is admitted. A store that is tenant-blind in these operations fails them, with a message naming "another tenant". |
+| Tests | `SingleUseTokenStoreContractCatchesTenantBlindStoreTest` (5, new): a tenant-blind store over the in-memory store fails the three cases and passes the others; the shipped in-memory store passes. `ResetTokenStoreAdapterSingleUseContractTest` overrides the two cases for its single-tenant adapter. |
+
+### Recovery codes keep one retired generation and new generations are throttled (SC109, CWE-770, CWE-799, decision SC109-D1)
+
+| Area | Change |
+|---|---|
+| Cause | A new generation of recovery codes retired the old one but kept every retired record. With a fresh proof an account could regenerate without limit: every generation cost a KDF run per code and left ten more records behind, until the bounded recovery-code store refused new accounts. |
+| `InMemorySingleUseTokenStore`, `EclipseStoreSingleUseTokenStore`, behaviour change | A new constructor `InMemorySingleUseTokenStore(maxEntries, maxOpenPerOwner, maxClosedPerOwner)` (experimental) and a package constructor of the Eclipse-Store view bound the closed records an owner keeps of a purpose after an issue; older closed records are removed in the same write. The other purposes are unbounded as before. |
+| `EclipseStoreJCustosStorage.recoveryCodeStore(int)`, behaviour change | Keeps `codesPerGeneration` closed codes per account, i.e. one retired generation: a code of the last retired generation is still refused as retired, a code of an older one as unknown. |
+| `AbuseAttemptType.RECOVERY_CODE_GENERATION` (new constant) | A volume counter on every dimension; `AbuseLimitsPolicy.defaults()` limits it per user name: 3 (delay) / 6 (block) per hour, a block lasting an hour. `DefaultRecoveryCodeService` lets a delay pass, so an account gets six generations per hour. |
+| `DefaultRecoveryCodeService.withAbuseDetection(AbuseDetectionService)` (new, experimental) | Counts every new generation after the account's rule and the fresh proof; a refused one is answered `RecoveryCodeError.Throttled(retryAfter)` (the window of the limit, else `DEFAULT_GENERATION_RETRY_AFTER`, one hour) before the store is touched, so the open codes stay valid. Without the call nothing changes. |
+| `RecoveryCodesPanel` (`jCustos-vaadin`) | Shows `jcustos.webauthn.recovery.throttled` ("Too many attempts. Please try again later.") for a throttled generation instead of the message for an unavailable service (`KEY_THROTTLED`, new). |
+| Tests | `SingleUseTokenStoreContract.retireOnIssueKeepsClosedRecordsOfAnOwnerBounded` (new, hook `newClosedBoundedStore(int)`, bound in the in-memory, Eclipse-Store and recovery-code bindings); `EclipseStoreRecoveryCodeStoreTest.retiredGenerationsDoNotAccumulate` (40 generations in a store of six records, also after a restart); `DefaultRecoveryCodeServiceTest.regenerateIsThrottledPerAccount` and `regenerateWithoutThrottle`; `RecoveryCodesPanelBrowserlessTest.throttledGeneration`; `WebAuthnRestRecoveryHttpTest.regenerate_isThrottledPerAccount` (new, `jCustos-webauthn-rest`, loopback HTTP: the seventh generation within the hour is `429 recovery-code/throttled` with `Retry-After`, the codes of the sixth stay open; `AccountEndpoints` already mapped `Throttled` to 429, so the REST adapter is unchanged). Without the change the store and contract cases fail with the store full of retired codes, the service and REST cases with a seventh generation. |
+
+### One account can no longer block the session store with revocations (SC110, CWE-770, CWE-613, decision SC110-D1)
+
+| Area | Change |
+|---|---|
+| Cause | A bounded session store kept a `REVOKED` record for 30 days and nothing bounded the records of one account. An account that signed in about as often as the bound and then signed out everywhere turned the store into revocations that refused every new session - for every user - for 30 days, although the sessions behind them had ended at their absolute lifetime long before. |
+| `SessionEvictionOrder` (`jCustos-core`), new members, experimental | `REVOKED_GRACE` (five minutes), `registeredPolicy()` and `isRetired(record, now, policy)`: a `REVOKED` record is retired as well once the registered session policy answers `AbsoluteLifetimeExceeded` for its `createdAt` and the grace since the revocation has passed. A policy without an absolute lifetime (`NoopSessionPolicy`, an inherited `evaluate`), one that cannot be resolved or one that throws keeps the 30 days. An unresolvable policy - more than one registered (ER32) - is reported with the WARN line `session-store/eviction-policy-unresolved` for the first time in the process and for every further 1 000th, not on every save at the bound. |
+| `InMemorySessionStore`, `EclipseStoreSessionStore`, behaviour change | At the bound both apply the rule above. The Eclipse-Store store also holds at most 64 records per account (tenant and subject): a new active session of an account at its quota makes room among that account's own records - its oldest retired record, else its oldest active one; a quota full of revocations within their retention refuses that account's new session with `persistence/session-store-subject-quota-exceeded` and no one else's. A revocation or expiry is never refused by the quota. The records of an account are read from a transient index by account (tenant and subject) that the session table keeps beside its own index, rebuilt on open and after a failed write operation (SL196), so a sign-in counts the account's own records instead of walking up to 100 000 records under the write lock (CWE-400); `findBySubject` reads the same index. |
+| `VaadinSessionRevocation.revoke` | A record that is revoked already keeps the instant of its first revocation; a repeated revocation no longer renews its retention. |
+| Docs | Javadoc of `SessionStore`, `SessionEvictionOrder`, `InMemorySessionStore`, `EclipseStoreSessionStore`, `EclipseStoreJCustosStorage.sessionStore()` and `SessionStoreContract`. |
+| Tests | `EclipseStoreSessionStoreRevocationFloodTest` (6, new): the flood of one account with "sign out everywhere" over `StoreBackedSubjectSessionRegistry` still refuses within the lifetime and makes room after twelve hours and the grace, also after a restart; the quota of 64, which refuses only the flooding account; the index by account rebuilt on open, which counts another account's records out and keeps the order of the table; a revocation of a new id passes the quota; a `NoopSessionPolicy` keeps the 30 days; the grace. `StoredTableTest.groupIndexFollowsEveryMutation` and `noGroupsWithoutGroupBy` (new): the index follows put, a changed group, remove, `removeIf`, eviction and `touch` and is rebuilt with the table; `EclipseStoreFailedCommitTest` (two cases extended): after a taken-back write the index by account matches the table, also after a restart. `InMemorySessionStoreBoundTest.evictionOrderWithThePolicy` and `unresolvedPolicyReportIsThrottled` (new); `VaadinSessionRevocationPipelineTest.repeatedRevoke_keepsTheFirstRevocationInstant` (new). Without the change the cases past the lifetime, the quota and the repeated revocation fail. |
+| Not part of this change (partial success) | `SweepingSessionStore` (step 2 of the finding, its test 3) keeps deleting terminal records after `terminalRetention` only: since SC080 the sweeper deliberately keeps a revocation mark until `max(revocation + retention, login + lifetime)`, and the decorator has no bound that a flood could fill, so an earlier deletion there buys no capacity and would shorten the protection SC080 established. The end-to-end case `LogoutAllSessionsStoreCapacityTest` in `jCustos-dx-vaadin` (test 2) is not added: the same path - "sign out everywhere" over the real registry against a bounded Eclipse-Store store - is covered by `EclipseStoreSessionStoreRevocationFloodTest`, and `VaadinSessionRevocation` is covered by `VaadinSessionRevocationPipelineTest`. The demos and skill templates (step 6) still swallow a refused session record; the migration note below asks applications to log it. |
+
+### Storage hardening on a filesystem without POSIX attributes (SC112) - already fixed by SL202
+
+SC112 describes the defect that SL202 removed: on a filesystem without the `posix` attribute view `StorageTreeHardening` skipped every check of the storage directory and of a backup target without a word. Since SL202 the directory is resolved to its real path and refused when it is a link, not a directory or owned by another account, owner-only access that cannot be established is reported once per directory with `<code>` + `StorageTreeHardening.UNENFORCED_SUFFIX` (`persistence/storage-permissions-unenforced`, `persistence/backup-permissions-unenforced`), and with `StorageTreeHardening.STRICT_PERMISSIONS_PROPERTY` set to `true` such a directory is refused instead (see the SL202 entry; `StorageTreeNonPosixTest`, 5 cases). No further change. Still open from the finding: the owner-only ACL that SL202 sets on a directory jCustos creates (the optional step 4) and the refusal of a Windows junction are checked on the source only - there is no Windows CI run to prove them - and the SB84 entry checks still need the POSIX attributes.
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -3189,6 +3234,8 @@ maintainer's confirmation:
 | SC101-D1 (`3a2ae299`) | Which gate class has `jwt/audience-is-client-id`? | (b) UNSAFE: a WARNING, an ERROR in STRICT (recommended, proposed) |
 | SC101-D2 (`a9f5ee50`) | Does `.tokenType("JWT")` suppress `jwt/audience-is-client-id`? | (a) No; the generic type `JWT` counts as unset, since ID tokens carry it as well (recommended, proposed) |
 | SC104-D1 (`29b9a55d`) | How does the consume pipeline take back a commit that a high-water mark left unchanged or moved on a scope with a value, when `compareAndAdvance` may no longer lower? | (a) A new SPI method `compareAndSetBack` with a non-writing default `false`, implemented atomically by the shipped stores; the pipeline commits the high-water mark and takes back only what it moved (recommended, proposed) |
+| SC109-D1 (`6a34fecc`) | How are the retired recovery codes of an account and the frequency of new generations bounded? | (a) The recovery-code view keeps one retired generation per account, the other purposes are unchanged; a new attempt type `RECOVERY_CODE_GENERATION` with 3 (delay) / 6 (block) per user name and hour, opted in with `withAbuseDetection` (recommended, proposed) |
+| SC110-D1 (`0b653636`) | Where does the bounded session store take the absolute lifetime from that ends the retention of a revocation? | (a) From the registered session policy at runtime, with five minutes of grace and the 30 days as a fallback; a quota of 64 records per account (recommended, proposed) |
 | SC079-D1 (`184fd7c6`) | Where is the security-version drift of a REST session checked when no `RestJCustosVersionFilter` is in the chain? | (c) In `RestAuthorizationFilter` and `RestAuthenticationFilter` themselves, after revocation and lifetime; the version filter stays optional (recommended, proposed) |
 
 ## Upgrading
@@ -5297,3 +5344,24 @@ deploying, check:
   non-ASCII digits in numbers. No jCustos writer produces such a spelling. Code copied from
   `DemoJson` or from a skill template before 00.87.00 does not get the fix: replace a
   `parseInt(hex, 16)` there with an ASCII-only digit check.
+- **Recovery codes (SC109), behaviour change.** The recovery-code store keeps one retired
+  generation per account; a code of an older generation is refused as unknown, no longer as
+  retired, and its record is gone. `AbuseAttemptType` has the new constant
+  `RECOVERY_CODE_GENERATION`: an exhaustive `switch` over the enum no longer compiles until it
+  handles it. Wire `DefaultRecoveryCodeService.withAbuseDetection(...)` with the application's
+  `AbuseDetectionService` to limit new generations; a throttled one is answered
+  `RecoveryCodeError.Throttled`, which a caller of `regenerate` that handled only
+  `NotAllowedForAccount`, `FreshProofRequired` and `Unavailable` must handle as well.
+- **Session store (SC110), behaviour change.** A bounded session store retires a `REVOKED`
+  record at the bound once the registered session policy calls its absolute lifetime over and
+  five minutes have passed since the revocation, not only after 30 days; a policy without an
+  absolute lifetime keeps the 30 days. The Eclipse-Store session store holds at most 64
+  records per account: the 65th concurrent session of an account ends that account's oldest
+  one, and an account whose 64 records are revocations within their retention is refused a new
+  session with `IllegalStateException` `persistence/session-store-subject-quota-exceeded`. A
+  login that writes a session record should log that refusal rather than swallow it.
+- **Testkit (SC108, SC111), contract change.** `RefreshTokenStoreContract` and
+  `RememberMeTokenStoreContract` check revocations, replacements, the invalid-before mark and the
+  rotation trail across `reopen`; `SingleUseTokenStoreContract` checks the tenant in
+  `claim`, `retireOpen` and the owner bound. An own store that keeps that state in memory only or
+  ignores the tenant there fails its binding until it is fixed.

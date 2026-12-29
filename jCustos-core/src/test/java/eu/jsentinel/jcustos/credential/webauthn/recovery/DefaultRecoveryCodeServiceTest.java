@@ -44,6 +44,8 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.SignInPath;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
 import eu.jsentinel.jcustos.credential.CredentialTestKit;
+import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
+import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
@@ -159,6 +161,13 @@ class DefaultRecoveryCodeServiceTest {
   private void freshTotp(SubjectId subject) {
     assertTrue(stepUp.recordProof(SESSION, TENANT, subject,
         AuthenticationProof.totp(kit.clock.instant())).isSuccess());
+  }
+
+  private SessionId sessionWithProof(SubjectId subject) {
+    SessionId session = SessionId.of(SessionRef.of("session-of-" + subject.value()));
+    assertTrue(stepUp.recordProof(session, TENANT, subject,
+        AuthenticationProof.totp(kit.clock.instant())).isSuccess());
+    return session;
   }
 
   private static LoginAttemptContext attempt(SubjectId subject) {
@@ -403,6 +412,44 @@ class DefaultRecoveryCodeServiceTest {
       assertInstanceOf(RecoveryCodeError.Rejected.class,
           error(service.redeem(TENANT, ALICE, attempt(ALICE), issued.codes().getFirst())));
       assertEquals(RecoveryCodeRejected.Reason.RETIRED, lastRejection());
+    }
+
+    @Test
+    @DisplayName("SC109: regenerate is throttled per account; a refused request changes nothing")
+    void regenerateIsThrottledPerAccount() {
+      DefaultRecoveryCodeService service = service().withAbuseDetection(
+          new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), kit.audit));
+      IssuedRecoveryCodes last = null;
+      for (int i = 0; i < 6; i++) {
+        last = regenerate(service, ALICE);
+      }
+      int stored = store.size();
+
+      freshTotp(ALICE);
+      RecoveryCodeError.Throttled throttled = assertInstanceOf(RecoveryCodeError.Throttled.class,
+          error(service.regenerate(TENANT, ALICE, SESSION)),
+          "the seventh generation within the hour is blocked");
+
+      assertTrue(throttled.retryAfter().isPositive());
+      assertEquals(stored, store.size(), "a throttled request stores no code");
+      assertEquals(10, service.remaining(TENANT, ALICE),
+          "a throttled request leaves the open codes of the last generation open");
+      assertTrue(service.redeem(TENANT, ALICE, attempt(ALICE), last.codes().getFirst())
+          .isSuccess());
+      assertTrue(service.regenerate(TENANT, BOB, sessionWithProof(BOB)).isSuccess(),
+          "another account is served in the same window");
+      assertEquals(6, events(RecoveryCodesGenerated.class).stream()
+          .filter(event -> event.subjectId().equals(ALICE.value())).count());
+    }
+
+    @Test
+    @DisplayName("SC109: without a throttle the service keeps its behaviour")
+    void regenerateWithoutThrottle() {
+      DefaultRecoveryCodeService service = service();
+      for (int i = 0; i < 7; i++) {
+        regenerate(service, ALICE);
+      }
+      assertEquals(10, service.remaining(TENANT, ALICE));
     }
 
     @Test

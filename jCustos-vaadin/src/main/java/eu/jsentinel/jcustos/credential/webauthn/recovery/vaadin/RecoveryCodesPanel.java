@@ -135,6 +135,14 @@ public class RecoveryCodesPanel extends Composite<VerticalLayout>
    * Please try again later.".
    */
   public static final String KEY_UNAVAILABLE = "jcustos.webauthn.recovery.unavailable";
+  /**
+   * Translation key when the throttle refused a new generation because the account created new
+   * codes too often (SC109); fallback "Too many attempts. Please try again later.". The same key
+   * as {@link RecoveryCodeSecondFactor#KEY_THROTTLED}.
+   *
+   * @since 00.87.00
+   */
+  public static final String KEY_THROTTLED = "jcustos.webauthn.recovery.throttled";
   /** Translation key without a signed-in account; fallback "Sign in to manage your recovery codes.". */
   public static final String KEY_NOT_SIGNED_IN = "jcustos.webauthn.recovery.not-signed-in";
 
@@ -150,6 +158,7 @@ public class RecoveryCodesPanel extends Composite<VerticalLayout>
       + "second factor first, then create the codes.";
   private static final String FALLBACK_UNAVAILABLE = "Recovery codes cannot be managed at the "
       + "moment. Please try again later.";
+  private static final String FALLBACK_THROTTLED = "Too many attempts. Please try again later.";
   private static final String FALLBACK_NOT_SIGNED_IN = "Sign in to manage your recovery codes.";
 
   private final transient RecoveryCodeService service;
@@ -297,6 +306,7 @@ public class RecoveryCodesPanel extends Composite<VerticalLayout>
           logger().warn("onFreshProofRequired failed: {}", hookFailure.getClass().getName());
         }
       }
+      case RecoveryCodeError.Throttled throttled -> show(KEY_THROTTLED, FALLBACK_THROTTLED);
       default -> show(KEY_UNAVAILABLE, FALLBACK_UNAVAILABLE);
     }
   }

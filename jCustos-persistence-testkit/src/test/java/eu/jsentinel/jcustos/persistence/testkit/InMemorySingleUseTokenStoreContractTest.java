@@ -57,6 +57,13 @@ class InMemorySingleUseTokenStoreContractTest
   }
 
   @Override
+  public Optional<SingleUseTokenStore<BasicSingleUseToken>> newClosedBoundedStore(
+      int maxClosedPerOwner) {
+    return Optional.of(new InMemorySingleUseTokenStore<>(10_000, Integer.MAX_VALUE,
+        maxClosedPerOwner));
+  }
+
+  @Override
   public boolean processScoped() {
     return true;
   }

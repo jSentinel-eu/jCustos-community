@@ -156,6 +156,58 @@ class InMemorySessionStoreBoundTest {
   }
 
   @Test
+  @DisplayName("SC110: a REVOKED record past its absolute lifetime and the grace is retired; without a lifetime it is not")
+  void evictionOrderWithThePolicy() {
+    SettableClock clock = new SettableClock(T0.plus(Duration.ofHours(13)));
+    TimeoutSessionPolicy<Object> policy = new TimeoutSessionPolicy<>(
+        TimeoutSessionPolicy.Config.defaults(), clock, null);
+    SessionRecord loggedInAtT0 = record("r", SessionStatus.ACTIVE, T0);
+    SessionRecord revokedLongAgo = loggedInAtT0.revokedAt(T0.plus(Duration.ofHours(1)));
+    SessionRecord revokedJustNow = loggedInAtT0.revokedAt(clock.instant().minusSeconds(60));
+    Instant now = clock.instant();
+
+    assertTrue(SessionEvictionOrder.isRetired(revokedLongAgo, now, policy),
+        "past the absolute lifetime and the grace");
+    assertFalse(SessionEvictionOrder.isRetired(revokedJustNow, now, policy),
+        "within the grace after the revocation");
+    assertFalse(SessionEvictionOrder.isRetired(revokedLongAgo, now, NoopSessionPolicy.instance()),
+        "a policy without an absolute lifetime keeps the retention");
+    assertFalse(SessionEvictionOrder.isRetired(revokedLongAgo, now, null));
+    assertFalse(SessionEvictionOrder.isRetired(revokedLongAgo, now, new SessionPolicy<Object>() {
+      @Override
+      public SessionPolicyDecision evaluate(SessionMetadata metadata) {
+        throw new IllegalStateException("policy failure");
+      }
+
+      @Override
+      public SessionDecision beforeNavigation(SessionContext<Object> context) {
+        return SessionDecision.Continue.INSTANCE;
+      }
+    }), "a failing policy keeps the retention");
+    assertFalse(SessionEvictionOrder.isRetired(loggedInAtT0, now, policy),
+        "an active record is never retired");
+    SessionPolicy<Object> withinLifetime = new TimeoutSessionPolicy<>(
+        TimeoutSessionPolicy.Config.defaults(), new SettableClock(T0.plus(Duration.ofHours(2))),
+        null);
+    assertFalse(SessionEvictionOrder.isRetired(revokedLongAgo, T0.plus(Duration.ofHours(2)),
+        withinLifetime), "within the absolute lifetime the revocation is kept");
+  }
+
+  @Test
+  @DisplayName("SC110: an unresolved policy is reported for the first time and every 1 000th, not on every save")
+  void unresolvedPolicyReportIsThrottled() {
+    assertTrue(SessionEvictionOrder.reportDue(1));
+    assertFalse(SessionEvictionOrder.reportDue(2));
+    assertFalse(SessionEvictionOrder.reportDue(
+        SessionEvictionOrder.UNRESOLVED_REPORTS_PER_LOG_LINE - 1));
+    assertTrue(SessionEvictionOrder.reportDue(SessionEvictionOrder.UNRESOLVED_REPORTS_PER_LOG_LINE));
+    assertFalse(SessionEvictionOrder.reportDue(
+        SessionEvictionOrder.UNRESOLVED_REPORTS_PER_LOG_LINE + 1));
+    assertTrue(SessionEvictionOrder.reportDue(
+        3 * SessionEvictionOrder.UNRESOLVED_REPORTS_PER_LOG_LINE));
+  }
+
+  @Test
   @DisplayName("SweepingSessionStore: writes retire records nobody reads again, at most once per interval")
   void sweepOnSave() {
     SettableClock clock = new SettableClock(T0);

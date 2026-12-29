@@ -46,6 +46,14 @@ import java.util.Set;
  * issue without touching the other records, so a flood of anonymous issue requests cannot hold
  * the lock for a full scan per request (CWE-400, CWE-770).</p>
  *
+ * <p>Closed records per owner (SC109, since 00.87.00): a store built with
+ * {@link #InMemorySingleUseTokenStore(int, int, int)} keeps at most {@code maxClosedPerOwner}
+ * records of an owner and purpose that are no longer open; an issue removes the owner's oldest
+ * closed records beyond that, so that one owner who issues again and again - a new generation
+ * of recovery codes retires the last one - cannot fill the store with its own retired records.
+ * The other constructors keep every closed record until it expires or a full store purges it,
+ * as before.</p>
+ *
  * <p>The records live as long as the process. A deployment with several nodes needs either
  * session affinity or a shared implementation of {@link SingleUseTokenStore}.</p>
  *
@@ -66,6 +74,7 @@ public final class InMemorySingleUseTokenStore<R extends SingleUseTokenRecord<R>
   private final Map<OwnerKey, Set<String>> byOwner = new HashMap<>();
   private final int maxEntries;
   private final int maxOpenPerOwner;
+  private final int maxClosedPerOwner;
   /**
    * Lower bound of the earliest expiry among the stored records; {@link Instant#MAX} when none
    * is stored. Lets a full store refuse without a scan when nothing has expired (JS-SEC-074).
@@ -94,8 +103,29 @@ public final class InMemorySingleUseTokenStore<R extends SingleUseTokenRecord<R>
    *                        purpose after an issue; at least 1
    */
   public InMemorySingleUseTokenStore(int maxEntries, int maxOpenPerOwner) {
+    this(maxEntries, maxOpenPerOwner, Integer.MAX_VALUE);
+  }
+
+  /**
+   * A store that also bounds the closed records of an owner (SC109): after an issue, an owner
+   * keeps at most {@code maxClosedPerOwner} records of the purpose that are no longer open - the
+   * most recently issued ones; older closed records are removed. A claim or a lookup of a removed
+   * record then finds nothing ({@link ClaimOutcome.Unknown}) instead of
+   * {@link ClaimOutcome.Retired} or {@link ClaimOutcome.AlreadyUsed}, the NB04-1 trade-off of a
+   * full store.
+   *
+   * @param maxEntries        upper bound on stored records, of every state; at least 1
+   * @param maxOpenPerOwner   upper bound on the open, unexpired records one owner may hold of
+   *                          one purpose after an issue; at least 1
+   * @param maxClosedPerOwner upper bound on the records one owner keeps of one purpose that are
+   *                          no longer open, after an issue; at least 1;
+   *                          {@link Integer#MAX_VALUE} for no bound
+   * @since 00.87.00
+   */
+  public InMemorySingleUseTokenStore(int maxEntries, int maxOpenPerOwner, int maxClosedPerOwner) {
     this.maxEntries = CapacityBound.requirePositiveCapacity(maxEntries);
     this.maxOpenPerOwner = CapacityBound.requirePositiveCapacity(maxOpenPerOwner);
+    this.maxClosedPerOwner = CapacityBound.requirePositiveCapacity(maxClosedPerOwner);
   }
 
   /**
@@ -103,8 +133,9 @@ public final class InMemorySingleUseTokenStore<R extends SingleUseTokenRecord<R>
    *
    * <p>Under the store's lock: duplicate check, per-owner bound, capacity check with the
    * retirable siblings counted as free (and one purge of dead records if needed and if the purge
-   * can free anything), retirement of the siblings, insertion. A refusal returns before anything
-   * is changed.</p>
+   * can free anything), retirement of the siblings, insertion, and - with a bound on the closed
+   * records per owner - removal of the owner's oldest closed records beyond it (SC109). A refusal
+   * returns before anything is changed.</p>
    */
   @Override
   public synchronized Result<Integer, TokenCapacityExceeded> issueReplacingOpen(
@@ -144,7 +175,33 @@ public final class InMemorySingleUseTokenStore<R extends SingleUseTokenRecord<R>
     for (R record : fresh) {
       insert(purpose, record);
     }
+    trimClosed(owner, purpose);
     return Result.success(retired);
+  }
+
+  /**
+   * SC109 (CWE-770): removes the owner's oldest records of the purpose that are no longer open,
+   * beyond {@code maxClosedPerOwner}. Walks the owner's records only. Caller holds the lock.
+   */
+  private void trimClosed(TokenOwner owner, TokenPurpose purpose) {
+    if (maxClosedPerOwner == Integer.MAX_VALUE) {
+      return;
+    }
+    Set<String> keys = byOwner.get(new OwnerKey(owner, purpose));
+    if (keys == null) {
+      return;
+    }
+    List<R> closed = new ArrayList<>();
+    for (String lookupKey : keys) {
+      R record = records.get(new Key(purpose, lookupKey));
+      if (record != null && record.state() != SingleUseState.OPEN) {
+        closed.add(record);
+      }
+    }
+    int excess = closed.size() - maxClosedPerOwner;
+    if (excess > 0) {
+      remove(new ArrayList<>(closed.subList(0, excess)));
+    }
   }
 
   /**

@@ -53,9 +53,17 @@ import java.util.Optional;
  * record goes first, then the oldest {@link SessionStatus#ACTIVE} one; a store
  * full of revoked records refuses the new record by throwing an unchecked
  * exception, and still saves the records it already holds. The Eclipse-Store
- * adapter does so; {@link InMemorySessionStore} is unbounded. The
+ * adapter does so, and {@link InMemorySessionStore} since 00.87.00 (SL053). The
  * {@code SessionStoreContract} in {@code jCustos-persistence-testkit} checks it
  * through its {@code newBoundedStore(int)} hook.
+ *
+ * <p>Since 00.87.00 (SC110, CWE-770) the retention of a revoked record ends early once it no
+ * longer protects anything: a bounded store may evict a {@code REVOKED} record before any
+ * active one when the registered session policy calls the absolute lifetime of the session
+ * over for the record's {@code createdAt} and {@link SessionEvictionOrder#REVOKED_GRACE} has
+ * passed since the revocation; within the absolute lifetime it never may. The shipped bounded
+ * stores apply {@link SessionEvictionOrder#isRetired(SessionRecord, java.time.Instant,
+ * SessionPolicy)}; the Eclipse-Store adapter also bounds the records of one account.
  *
  * <p>Implementations must be thread-safe.
  */

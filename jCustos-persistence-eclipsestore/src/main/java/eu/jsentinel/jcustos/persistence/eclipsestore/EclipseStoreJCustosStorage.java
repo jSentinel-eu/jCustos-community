@@ -585,6 +585,7 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   private void attach(Tables tables) {
     tables.auditEnvelopes.attach(journal);
     tables.sessions.attach(journal, null);
+    tables.sessions.groupBy(EclipseStoreSessionStore::accountOf); // SC110: quota per account
     tables.loginAttempts.attach(journal, null);
     tables.roleAssignments.attach(journal, null);
     tables.bootstrapStates.attach(journal, null);
@@ -1342,6 +1343,12 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * store full of such records refuses new sessions with
    * {@code persistence/session-store-capacity-exceeded} (JS-SEC-131).
    *
+   * <p>SC110 (since 00.87.00): a revoked record makes room before any active one as well once
+   * the registered session policy calls its absolute lifetime over and five minutes have passed
+   * since the revocation; one account holds at most 64 records, and an account whose 64
+   * records are all revocations within their retention is refused a new session with
+   * {@code persistence/session-store-subject-quota-exceeded} - the other accounts are not.</p>
+   *
    * <p>Every call returns a new view onto this storage; views of the same storage are
    * {@linkplain Object#equals(Object) equal} (ER43, since 00.87.00).
    *
@@ -1704,12 +1711,20 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * belong to the view. Like every store of this facade it belongs to one process and is no store
    * for several nodes.</p>
    *
+   * <p><strong>Per account (SC109, since 00.87.00).</strong> A new generation retires the open
+   * codes of the account, and the view keeps at most {@code codesPerGeneration} codes of the
+   * account that are no longer open - the last retired or used generation, so that a code of it
+   * is still refused as retired. Older generations leave the table with the next generation.
+   * One account therefore holds at most {@code codesPerGeneration} open and
+   * {@code codesPerGeneration} closed codes, however often it regenerates, and the bound of the
+   * purpose counts accounts. {@code DefaultRecoveryCodeService.withAbuseDetection} limits how
+   * often an account may regenerate.</p>
+   *
    * <p><strong>Memory.</strong> The records hold KDF envelopes and stay in the heap: measured with
    * the default PBKDF2 envelope, about 1.5 to 1.8 KB of heap per code including the table, so
-   * the default bound of 1 000 000 codes amounts to roughly 1.5 to 1.8 GB. Retired codes stay
-   * until a full purpose purges them, and an account may regenerate several times within the
-   * window of one fresh proof, so plan the heap for the whole bound or lower it with
-   * {@link #openAt(Path, int)}; see {@code docs/operations/second-factors.md}.</p>
+   * the default bound of 1 000 000 codes amounts to roughly 1.5 to 1.8 GB. Plan the heap for the
+   * whole bound or lower it with {@link #openAt(Path, int)}; see
+   * {@code docs/operations/second-factors.md}.</p>
    *
    * <p>The first stored code adds a type that V00.85.00 does not know, after which it refuses
    * the storage (rollback boundary, see {@code rollback-boundaries.md}).</p>
@@ -1727,7 +1742,7 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
     }
     return new EclipseStoreSingleUseTokenStore<>(this, RecoveryCodeRecord.class,
         SecurityKeyPolicy.MAX_RECOVERY_CODE_COUNT,
-        recoveryCodeBound(maxEntries, codesPerGeneration));
+        recoveryCodeBound(maxEntries, codesPerGeneration), codesPerGeneration);
   }
 
   /**

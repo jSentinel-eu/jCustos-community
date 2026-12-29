@@ -210,6 +210,33 @@ class RestartContractsCatchVolatileStateTest {
     undeclared(undeclaredRememberMe::sl199MarkAndRotationTrailSurviveARestart);
   }
 
+  @Test
+  @DisplayName("SC108: token stores that cache the mark, a revocation, a replacement or the trail fail the restart tests")
+  void tokenStoresWithVolatileRecordState() {
+    catches(refreshTokens(forgetting())::sc108InvalidBeforeMarkHoldsAfterARestart,
+        refreshTokens(forgettingTheMark())::sc108InvalidBeforeMarkHoldsAfterARestart,
+        "the invalid-before mark was lost in the restart");
+    catches(refreshTokens(forgetting())::sc108RecordStateSurvivesARestart,
+        refreshTokens(forgetting("markRevoked"))::sc108RecordStateSurvivesARestart,
+        "the revocation was lost in the restart");
+    catches(refreshTokens(forgetting())::sc108RecordStateSurvivesARestart,
+        refreshTokens(forgetting("markReplaced"))::sc108RecordStateSurvivesARestart,
+        "the replacement was lost in the restart");
+    catches(rememberMeTokens(forgetting())::sc108InvalidBeforeMarkHoldsAfterARestart,
+        rememberMeTokens(forgettingTheMark())::sc108InvalidBeforeMarkHoldsAfterARestart,
+        "the invalid-before mark was lost in the restart");
+    catches(rememberMeTokens(forgetting())::sc108RotationTrailSurvivesARestart,
+        rememberMeTokens(forgetting("markRotated"))::sc108RotationTrailSurvivesARestart,
+        "the rotation trail was lost in the restart");
+
+    RefreshTokenStoreContract undeclaredRefresh = InMemoryRefreshTokenStore::new;
+    undeclared(undeclaredRefresh::sc108InvalidBeforeMarkHoldsAfterARestart);
+    undeclared(undeclaredRefresh::sc108RecordStateSurvivesARestart);
+    RememberMeTokenStoreContract undeclaredRememberMe = InMemoryRememberMeTokenStore::new;
+    undeclared(undeclaredRememberMe::sc108InvalidBeforeMarkHoldsAfterARestart);
+    undeclared(undeclaredRememberMe::sc108RotationTrailSurvivesARestart);
+  }
+
   // ── sessions, roles, API keys ───────────────────────────────────────
 
   @Test

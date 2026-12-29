@@ -181,6 +181,8 @@ class EclipseStoreFailedCommitTest {
     assertEquals(Set.of(), roles.findRoles(ALICE_ROLES), "the grant is taken back");
     assertTrue(apiKeys.findByHash("k1").isEmpty(), "the new key is taken back");
     assertTrue(sessions.findById(new SessionId("s2")).isEmpty(), "the new session is taken back");
+    assertEquals(List.of("s1"), sessions.findBySubject(TenantId.DEFAULT, ALICE).stream()
+        .map(record -> record.sessionId().value()).toList(), "SC110: the index by account too");
     assertEquals(SessionStatus.REVOKED,
         sessions.findById(new SessionId("s1")).orElseThrow().status(),
         "a revocation keeps its effect in this process (decision SL196-D1)");
@@ -240,12 +242,20 @@ class EclipseStoreFailedCommitTest {
       assertEquals(List.of("a1", "a2", "a3"),
           sessions.findAll().stream().map(record -> record.sessionId().value()).toList(),
           "the evicted session is back in its place, the new one is gone");
+      assertEquals(List.of("a1", "a2", "a3"), sessions.findBySubject(TenantId.DEFAULT, ALICE)
+              .stream().map(record -> record.sessionId().value()).toList(),
+          "SC110: the index by account is rebuilt with the table");
 
       sessions.save(session("a5", SessionStatus.ACTIVE)); // evicts a1 for real
+      assertEquals(List.of("a2", "a3", "a5"), sessions.findBySubject(TenantId.DEFAULT, ALICE)
+          .stream().map(record -> record.sessionId().value()).toList());
     }
     try (EclipseStoreJCustosStorage reopened = reopen()) {
       assertEquals(List.of("a2", "a3", "a5"), reopened.sessionStore().findAll().stream()
           .map(record -> record.sessionId().value()).toList());
+      assertEquals(List.of("a2", "a3", "a5"), reopened.sessionStore()
+          .findBySubject(TenantId.DEFAULT, ALICE).stream()
+          .map(record -> record.sessionId().value()).toList(), "SC110: rebuilt on open");
     }
   }
 

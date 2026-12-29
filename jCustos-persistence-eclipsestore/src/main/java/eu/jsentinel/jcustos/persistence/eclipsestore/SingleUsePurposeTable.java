@@ -155,6 +155,20 @@ final class SingleUsePurposeTable {
     return open;
   }
 
+  /**
+   * @return the owner's records that are no longer {@link SingleUseState#OPEN}, in issue order
+   *     (SC109)
+   */
+  List<SingleUseTokenRecord<?>> closedOf(TokenOwner owner) {
+    List<SingleUseTokenRecord<?>> closed = new ArrayList<>();
+    for (SingleUseTokenRecord<?> record : allOf(owner)) {
+      if (record.state() != SingleUseState.OPEN) {
+        closed.add(record);
+      }
+    }
+    return closed;
+  }
+
   /** @return every record, in issue order; a live view for the holder of a lock */
   Iterable<SingleUseTokenRecord<?>> values() {
     return records.values();

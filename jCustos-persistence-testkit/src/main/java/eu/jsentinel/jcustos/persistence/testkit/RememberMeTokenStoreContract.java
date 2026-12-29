@@ -88,9 +88,14 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * restart of a persistent store. {@code sl199MarkAndRotationTrailSurviveARestart} restarts the
  * store with {@link #reopen(RememberMeTokenStore)}: the deleted tokens stay deleted, the mark
  * still refuses a token created before it, and - for a store that
- * {@link #implementsRotationTrail()} - the trail of a rotation still names the successor. A
+ * {@link #implementsRotationTrail()} - the trail of a rotation still names the successor.
+ * {@code sc108InvalidBeforeMarkHoldsAfterARestart} (SC108) checks the mark after a restart in
+ * both atomic operations, at its boundary, in its tenant and subject scope, and that an earlier
+ * mark set after the restart does not move the stored one back;
+ * {@code sc108RotationTrailSurvivesARestart} checks that a token rotated with
+ * {@link RememberMeTokenStore#markRotated} keeps its trail and cannot be claimed again. A
  * durable store overrides {@code reopen}, a store that lives as long as its process
- * {@link #processScoped()}; a binding that does neither fails it (see
+ * {@link #processScoped()}; a binding that does neither fails them (see
  * {@link StoreRestart}).</p>
  */
 @DisplayName("RememberMeTokenStore — contract")
@@ -641,5 +646,90 @@ public interface RememberMeTokenStoreContract {
           .orElseThrow(() -> new AssertionError("the rotation trail was lost in the restart"));
       assertEquals("bob-2", trail.successorHash());
     }
+  }
+
+  /**
+   * SC108 (since 00.87.00): after a restart the invalid-before mark refuses older tokens in both
+   * atomic operations and admits a token created at the mark; it stays scoped to its tenant and
+   * subject; and the stored maximum is kept, so an earlier mark set after the restart does not
+   * move it back.
+   *
+   * @since 00.87.00
+   */
+  @Test
+  @DisplayName("SC108: after a restart the invalid-before mark still refuses, admits and only moves forward")
+  default void sc108InvalidBeforeMarkHoldsAfterARestart() {
+    assumeTrue(implementsAtomicRotation());
+    RememberMeTokenStore store = newStore();
+    TenantId acme = new TenantId("acme");
+    Instant mark = T0.plusSeconds(100);
+    store.save(token("alice-1", TenantId.DEFAULT, ALICE));
+    store.save(token("acme-alice-1", acme, ALICE));
+    store.save(token("bob-1", TenantId.DEFAULT, BOB));
+    assertEquals(1, store.deleteBySubject(TenantId.DEFAULT, ALICE, mark));
+
+    RememberMeTokenStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    assertFalse(restarted.saveUnlessInvalidated(new RememberMeTokenRecord("alice-older",
+            TenantId.DEFAULT, ALICE, mark.minusMillis(1), EXPIRY)),
+        "the invalid-before mark was lost in the restart");
+    assertTrue(restarted.findByHash("alice-older").isEmpty());
+    assertTrue(restarted.saveUnlessInvalidated(new RememberMeTokenRecord("alice-at-mark",
+            TenantId.DEFAULT, ALICE, mark, EXPIRY)),
+        "a token created at the mark is new");
+    assertFalse(restarted.rotate("alice-at-mark", new RememberMeTokenRecord("alice-stale",
+            TenantId.DEFAULT, ALICE, mark.minusMillis(1), EXPIRY), mark.plusSeconds(1)),
+        "rotate must check the mark after a restart");
+    assertTrue(restarted.findByHash("alice-stale").isEmpty());
+    assertTrue(restarted.findByHash("alice-at-mark").isPresent(),
+        "a refused rotation must not spend the old token");
+
+    assertTrue(restarted.findByHash("acme-alice-1").isPresent());
+    assertTrue(restarted.findByHash("bob-1").isPresent());
+    assertTrue(restarted.saveUnlessInvalidated(new RememberMeTokenRecord("acme-alice-older", acme,
+            ALICE, mark.minusMillis(1), EXPIRY)),
+        "the mark of one tenant must not reach the same subject name in another tenant");
+    assertTrue(restarted.saveUnlessInvalidated(new RememberMeTokenRecord("bob-older",
+            TenantId.DEFAULT, BOB, mark.minusMillis(1), EXPIRY)),
+        "the mark of one subject must not reach another subject");
+
+    restarted.deleteBySubject(TenantId.DEFAULT, ALICE, T0.plusSeconds(10));
+    assertFalse(restarted.saveUnlessInvalidated(new RememberMeTokenRecord("alice-between",
+            TenantId.DEFAULT, ALICE, T0.plusSeconds(50), EXPIRY)),
+        "an earlier mark after the restart moved the stored mark back");
+  }
+
+  /**
+   * SC108 (since 00.87.00): the rotation trail survives a restart, so the replay detection of
+   * {@code StoreBackedRememberMeService} still recognises a rotated token presented again, and
+   * a rotated token cannot be claimed a second time.
+   *
+   * @since 00.87.00
+   */
+  @Test
+  @DisplayName("SC108: the rotation trail survives a restart and a rotated token stays spent")
+  default void sc108RotationTrailSurvivesARestart() {
+    assumeTrue(implementsRotationTrail());
+    RememberMeTokenStore store = newStore();
+    store.save(token("h1", TenantId.DEFAULT, ALICE));
+    Instant rotatedAt = T0.plusSeconds(60);
+    assertTrue(store.markRotated("h1", rotatedAt));
+
+    RememberMeTokenStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    RememberMeTokenStore.RotatedToken trail = restarted.findRotated("h1")
+        .orElseThrow(() -> new AssertionError("the rotation trail was lost in the restart"));
+    assertEquals(rotatedAt, trail.rotatedAt());
+    assertEquals(ALICE, trail.record().subjectId());
+    assertTrue(restarted.findByHash("h1").isEmpty(), "a rotated token came back");
+    assertFalse(restarted.markRotated("h1", T0.plusSeconds(90)),
+        "a rotated token must not be claimed again after a restart");
+    if (implementsAtomicRotation()) {
+      assertFalse(restarted.rotate("h1", token("h2", TenantId.DEFAULT, ALICE), T0.plusSeconds(90)),
+          "a rotated token must not be rotated again after a restart");
+      assertTrue(restarted.findByHash("h2").isEmpty());
+    }
+    assertEquals(rotatedAt, restarted.findRotated("h1").orElseThrow().rotatedAt(),
+        "the trail keeps the first instant");
   }
 }

@@ -50,8 +50,9 @@ import static java.util.Objects.requireNonNull;
  * in the Vaadin reference application - a long-running process ran out of heap. Now it holds at
  * most {@code maxEntries} records ({@link CapacityBound#DEFAULT_MAX_ENTRIES} by default). A new
  * session at the bound makes room in the order of {@link SessionEvictionOrder}: the oldest
- * expired record or revoked record past {@link SessionEvictionOrder#REVOKED_RETENTION}, else
- * the oldest active record; a {@code REVOKED} record within its retention is never evicted, so
+ * expired record or revoked record past {@link SessionEvictionOrder#REVOKED_RETENTION} - or,
+ * since 00.87.00 (SC110), past its absolute lifetime and {@link SessionEvictionOrder#REVOKED_GRACE}
+ * - else the oldest active record; a {@code REVOKED} record within its retention is never evicted, so
  * filling the store cannot bring a revoked session back. A store full of such records refuses
  * the new record with an {@link IllegalStateException} carrying the code
  * {@value #CAPACITY_EXCEEDED_CODE}. An update of a known session never evicts. Every eviction
@@ -200,16 +201,20 @@ public final class InMemorySessionStore implements SessionStore {
       return false;
     }
     Instant now = clock.instant();
-    if (terminalRecords > 0 && evictFirst(record -> SessionEvictionOrder.isRetired(record, now))) {
+    // SC110: a revocation whose session is past its absolute lifetime makes room as well
+    SessionPolicy<?> policy = terminalRecords > 0 ? SessionEvictionOrder.registeredPolicy() : null;
+    if (terminalRecords > 0
+        && evictFirst(record -> SessionEvictionOrder.isRetired(record, now, policy))) {
       return true;
     }
     if (evictFirst(record -> record.status() == SessionStatus.ACTIVE)) {
       return true;
     }
     refusalWarnings.occurred(count -> HasLogger.staticLogger().error("{}: the session store is"
-            + " full of revoked sessions within their retention of {} ({} records); new sessions"
-            + " are refused until the retention ends or the bound is raised ({} refusal(s) so"
-            + " far)", CAPACITY_EXCEEDED_CODE, SessionEvictionOrder.REVOKED_RETENTION, maxEntries,
+            + " full of revoked sessions within their retention of {} or their absolute lifetime"
+            + " ({} records); new sessions are refused until the first of them ends or the bound"
+            + " is raised ({} refusal(s) so far)", CAPACITY_EXCEEDED_CODE,
+        SessionEvictionOrder.REVOKED_RETENTION, maxEntries,
         count));
     throw new IllegalStateException(CAPACITY_EXCEEDED_CODE + ": " + maxEntries);
   }

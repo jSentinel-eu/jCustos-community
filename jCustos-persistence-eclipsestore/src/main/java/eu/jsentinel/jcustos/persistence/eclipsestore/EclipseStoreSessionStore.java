@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.SessionEvictionOrder;
 import eu.jsentinel.jcustos.session.SessionId;
+import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SessionStore;
@@ -51,7 +52,9 @@ import static java.util.Objects.requireNonNull;
  * in this order:</p>
  * <ol>
  *   <li>the oldest record that is {@link SessionStatus#EXPIRED}, or
- *       {@code REVOKED} for longer than {@link #REVOKED_RETENTION};</li>
+ *       {@code REVOKED} for longer than {@link #REVOKED_RETENTION}, or - since 00.87.00
+ *       (SC110) - {@code REVOKED} for longer than {@link SessionEvictionOrder#REVOKED_GRACE}
+ *       once the registered session policy calls the session's absolute lifetime over;</li>
  *   <li>the oldest {@link SessionStatus#ACTIVE} record - the adapters treat a
  *       record that disappeared as a revocation, so the oldest session ends;</li>
  *   <li>none: a store full of revoked records within their retention refuses
@@ -61,6 +64,20 @@ import static java.util.Objects.requireNonNull;
  *
  * <p>The order is {@link SessionEvictionOrder}, shared with {@code InMemorySessionStore} since
  * 00.87.00 (SL053).</p>
+ *
+ * <p><strong>A quota per subject (SC110, CWE-770, since 00.87.00).</strong> One account holds
+ * at most {@link #MAX_RECORDS_PER_SUBJECT} records per tenant. A new active session of an
+ * account at its quota makes room among that account's own records, in the same order: its
+ * oldest retired record, else its oldest active record - that session ends, as at the bound.
+ * A revocation of the account within its retention is never evicted; an account whose quota is
+ * full of such records is refused the new session with
+ * {@code persistence/session-store-subject-quota-exceeded}, and every other account goes on
+ * signing in. Until 00.87.00 one account could fill the whole store with its own records and,
+ * by signing out everywhere, turn them into revocations that refused every new session for 30
+ * days. A record that is not active - a revocation, an expiry - is never refused by the quota.
+ * The records of an account are read from a transient index by account that the table keeps
+ * beside its own and rebuilds on open, so a sign-in counts the account's own records and does
+ * not walk the store (CWE-400); {@link #findBySubject} reads the same index.</p>
  *
  * <p>Records carry no expiry of their own — wrap the store in a
  * {@code SweepingSessionStore} to retire stale and terminal records by
@@ -81,10 +98,33 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
   /** Capacity namespace of the refusal code {@code persistence/session-store-capacity-exceeded}. */
   static final String CAPACITY_NAMESPACE = "persistence/session-store";
 
+  /**
+   * How many records one account (tenant and subject id) holds at most: 64 (SC110).
+   *
+   * @since 00.87.00
+   */
+  static final int MAX_RECORDS_PER_SUBJECT = 64;
+
+  /** Refusal code of a new session of an account whose quota is full of revocations (SC110). */
+  static final String SUBJECT_QUOTA_EXCEEDED_CODE =
+      "persistence/session-store-subject-quota-exceeded";
+
   private final EclipseStoreJCustosStorage storage;
+  private final int maxRecordsPerSubject;
 
   EclipseStoreSessionStore(EclipseStoreJCustosStorage storage) {
+    this(storage, MAX_RECORDS_PER_SUBJECT);
+  }
+
+  /**
+   * A view with a quota of its own per account (tests).
+   *
+   * @param storage              the storage
+   * @param maxRecordsPerSubject records one account holds at most; at least 1
+   */
+  EclipseStoreSessionStore(EclipseStoreJCustosStorage storage, int maxRecordsPerSubject) {
     this.storage = storage;
+    this.maxRecordsPerSubject = CapacityBound.requirePositiveCapacity(maxRecordsPerSubject);
   }
 
   /**
@@ -95,7 +135,8 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
    */
   @Override
   public boolean equals(Object other) {
-    return other instanceof EclipseStoreSessionStore that && that.storage == storage;
+    return other instanceof EclipseStoreSessionStore that && that.storage == storage
+        && that.maxRecordsPerSubject == maxRecordsPerSubject;
   }
 
   @Override
@@ -116,6 +157,9 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
     requireNonNull(session, "session must not be null");
     Runnable store = () -> {
       StoredTable<SessionId, SessionRecord> sessions = storage.tables().sessions;
+      if (session.status() == SessionStatus.ACTIVE && !sessions.containsKey(session.sessionId())) {
+        makeRoomInQuotaOf(sessions, session);
+      }
       makeRoomFor(sessions, session.sessionId());
       sessions.put(session.sessionId(), session);
     };
@@ -136,7 +180,9 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
       return;
     }
     Instant now = storage.now();
-    int evicted = sessions.evictEldest(incoming, maxEntries, record -> isRetired(record, now));
+    SessionPolicy<?> policy = SessionEvictionOrder.registeredPolicy();
+    int evicted = sessions.evictEldest(incoming, maxEntries,
+        record -> SessionEvictionOrder.isRetired(record, now, policy));
     evicted += sessions.evictEldest(incoming, maxEntries, record -> record.status() == SessionStatus.ACTIVE);
     sessions.recordEvictions(evicted);
     if (evicted > 0 && sessions.evictionLogDue()) {
@@ -147,8 +193,9 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
     if (!sessions.hasRoomFor(incoming, maxEntries)) {
       if (sessions.recordRefusal()) {
         logger().error("persistence/session-store-capacity: the session store is full of revoked"
-            + " sessions within their retention of {} ({} records); new sessions are refused until"
-            + " the retention ends or the bound is raised", REVOKED_RETENTION, maxEntries);
+            + " sessions within their retention of {} or their absolute lifetime ({} records); new"
+            + " sessions are refused until the first of them ends or the bound is raised",
+            REVOKED_RETENTION, maxEntries);
       }
       throw new IllegalStateException(
           CapacityBound.capacityExceededCode(CAPACITY_NAMESPACE) + ": " + maxEntries);
@@ -156,8 +203,73 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
   }
 
   /**
+   * The account of a record, the group of the transient index by account of the session table
+   * (SC110): tenant and subject id.
+   *
+   * @param record the record
+   * @return the account
+   */
+  static Account accountOf(SessionRecord record) {
+    return new Account(record.tenant(), record.subjectId());
+  }
+
+  /**
+   * An account of the session table: tenant and subject id (SC110).
+   *
+   * @param tenant    the tenant
+   * @param subjectId the subject id
+   */
+  record Account(TenantId tenant, SubjectId subjectId) {
+  }
+
+  /**
+   * SC110 (CWE-770): keeps the account of {@code incoming}, a new active session, within its
+   * quota - evicts the account's oldest retired record, else its oldest active record; throws
+   * {@value #SUBJECT_QUOTA_EXCEEDED_CODE} when the quota holds revocations within their
+   * retention only. The caller holds the write lock.
+   */
+  private void makeRoomInQuotaOf(StoredTable<SessionId, SessionRecord> sessions,
+                                 SessionRecord incoming) {
+    List<SessionRecord> own = sessions.valuesInGroup(accountOf(incoming));
+    if (own.size() < maxRecordsPerSubject) {
+      return;
+    }
+    SessionRecord firstActive = null;
+    List<SessionRecord> terminal = new ArrayList<>();
+    for (SessionRecord record : own) {
+      if (record.status() != SessionStatus.ACTIVE) {
+        terminal.add(record);
+      } else if (firstActive == null) {
+        firstActive = record;
+      }
+    }
+    Instant now = storage.now();
+    SessionPolicy<?> policy = terminal.isEmpty() ? null : SessionEvictionOrder.registeredPolicy();
+    SessionRecord evict = terminal.stream()
+        .filter(record -> SessionEvictionOrder.isRetired(record, now, policy))
+        .findFirst()
+        .orElse(firstActive);
+    if (evict != null) {
+      sessions.remove(evict.sessionId());
+      sessions.recordEvictions(1);
+      if (sessions.evictionLogDue()) {
+        logger().warn("persistence/session-store-capacity: an account reached its quota of {}"
+            + " session records; for its new session its oldest expired record, or else its"
+            + " oldest active record, is dropped - revoked records are kept", maxRecordsPerSubject);
+      }
+      return;
+    }
+    if (sessions.recordRefusal()) {
+      logger().error("{}: an account holds {} revoked sessions within their retention; its new"
+          + " sessions are refused until the first of them ends, other accounts are not affected",
+          SUBJECT_QUOTA_EXCEEDED_CODE, maxRecordsPerSubject);
+    }
+    throw new IllegalStateException(SUBJECT_QUOTA_EXCEEDED_CODE + ": " + maxRecordsPerSubject);
+  }
+
+  /**
    * @return {@code true} for a record that may make room before any active one: expired, or
-   *     revoked longer than {@link #REVOKED_RETENTION} ago
+   *     revoked longer than {@link #REVOKED_RETENTION} ago (the rule without a session policy)
    */
   static boolean isRetired(SessionRecord record, Instant now) {
     // SL053: the rule lives in jCustos-core and is shared with InMemorySessionStore
@@ -174,15 +286,9 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
   public List<SessionRecord> findBySubject(TenantId tenant, SubjectId subjectId) {
     requireNonNull(tenant, "tenant must not be null");
     requireNonNull(subjectId, "subjectId must not be null");
-    return storage.read(() -> {
-      List<SessionRecord> result = new ArrayList<>();
-      for (SessionRecord record : storage.tables().sessions.values()) {
-        if (record.tenant().equals(tenant) && record.subjectId().equals(subjectId)) {
-          result.add(record);
-        }
-      }
-      return List.copyOf(result);
-    });
+    // SC110: the transient index by account, in the iteration order of the table
+    return storage.read(() -> List.copyOf(
+        storage.tables().sessions.valuesInGroup(new Account(tenant, subjectId))));
   }
 
   @Override

@@ -22,6 +22,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiPredicate;
@@ -56,7 +57,8 @@ import java.util.function.Predicate;
  * <strong>What is rebuilt</strong> by {@link #attach} after a restart is the
  * index — one map over all slots in insertion order, which serves every read
  * and every iteration; the SPIs promise insertion order and the slots carry
- * a sequence number to restore it.</p>
+ * a sequence number to restore it - and, for a table with {@link #groupBy groups},
+ * the keys of every group in the same order (SC110, since 00.87.00).</p>
  *
  * <p>This class and {@link Slot} are stored types: their names and their
  * non-transient fields are part of the stored format. Renaming either needs
@@ -123,6 +125,10 @@ final class StoredTable<K, V> {
   private transient long evictions;
   private transient boolean evictionLogDue;
   private transient long refusals;
+  /** The group of a value for {@link #valuesInGroup}; {@code null} for a table without groups. */
+  private transient Function<? super V, ?> groupOf;
+  /** The keys of every group in iteration order; rebuilt with the index (SC110). */
+  private transient HashMap<Object, LinkedHashSet<K>> groups;
 
   @SuppressWarnings("unchecked")
   StoredTable() {
@@ -169,6 +175,50 @@ final class StoredTable<K, V> {
       index.put(entry.getKey(), entry.getValue());
     }
     this.nextSequence = all.isEmpty() ? 0L : all.get(all.size() - 1).getValue().sequence + 1;
+    regroup();
+  }
+
+  /**
+   * Keeps an index of the keys by the group {@code groupOf} assigns to their values, so that
+   * {@link #valuesInGroup} reads one group without a walk over the table (SC110, CWE-400). The
+   * index is working state like the main index: not persisted, built here and again whenever the
+   * main index is rebuilt - after a restart and after a failed write operation (SL196). Called
+   * once, after {@link #attach}.
+   *
+   * @param groupOf the group of a value; equal groups are {@code equals}
+   */
+  void groupBy(Function<? super V, ?> groupOf) {
+    this.groupOf = groupOf;
+    regroup();
+  }
+
+  /** Rebuilds the group index from the main index, in its iteration order. */
+  private void regroup() {
+    if (groupOf == null) {
+      this.groups = null;
+      return;
+    }
+    this.groups = new HashMap<>();
+    for (Map.Entry<K, Slot<V>> entry : index.entrySet()) {
+      joinGroup(entry.getKey(), entry.getValue().value);
+    }
+  }
+
+  private void joinGroup(K key, V value) {
+    if (groups != null) {
+      groups.computeIfAbsent(groupOf.apply(value), group -> new LinkedHashSet<>()).add(key);
+    }
+  }
+
+  private void leaveGroup(K key, V value) {
+    if (groups == null) {
+      return;
+    }
+    Object group = groupOf.apply(value);
+    LinkedHashSet<K> keys = groups.get(group);
+    if (keys != null && keys.remove(key) && keys.isEmpty()) {
+      groups.remove(group);
+    }
   }
 
   /** @return the segment with that number, or {@code null} when it was never used */
@@ -280,6 +330,29 @@ final class StoredTable<K, V> {
     return keys.hasNext() ? keys.next() : null;
   }
 
+  /**
+   * The values of one group in iteration order, read from the group index without a walk over
+   * the table (SC110, CWE-400).
+   *
+   * @param group the group, as the function given to {@link #groupBy} assigns it
+   * @return a copy of the values of the group; empty for an unknown group
+   * @throws IllegalStateException for a table without {@link #groupBy groups}
+   */
+  List<V> valuesInGroup(Object group) {
+    if (groups == null) {
+      throw new IllegalStateException("persistence/table-without-groups");
+    }
+    LinkedHashSet<K> keys = groups.get(group);
+    if (keys == null) {
+      return List.of();
+    }
+    List<V> values = new ArrayList<>(keys.size());
+    for (K key : keys) {
+      values.add(index.get(key).value);
+    }
+    return values;
+  }
+
   // ── writes ─────────────────────────────────────────────────────────
 
   /**
@@ -293,6 +366,11 @@ final class StoredTable<K, V> {
     Slot<V> slot = index.get(key);
     if (slot != null) {
       V previous = slot.value;
+      if (groups != null && !groupOf.apply(previous).equals(groupOf.apply(value))) {
+        preserveKeys(); // a rollback rebuilds the group index as well
+        leaveGroup(key, previous);
+        joinGroup(key, value);
+      }
       preserveSlot(slot);
       slot.value = value;
       journal.changed(slot);
@@ -305,6 +383,7 @@ final class StoredTable<K, V> {
     preserveSegment(entries);
     entries.put(key, slot);
     index.put(key, slot);
+    joinGroup(key, value);
     journal.changed(entries);
     return null;
   }
@@ -317,6 +396,7 @@ final class StoredTable<K, V> {
     }
     preserveKeys();
     index.remove(key);
+    leaveGroup(key, slot.value);
     HashMap<K, Slot<V>> entries = segment(slot.segment);
     preserveSegment(entries);
     entries.remove(key);
@@ -334,6 +414,7 @@ final class StoredTable<K, V> {
       if (filter.test(entry.getKey(), slot.value)) {
         preserveKeys();
         entries.remove();
+        leaveGroup(entry.getKey(), slot.value);
         HashMap<K, Slot<V>> segment = segment(slot.segment);
         preserveSegment(segment);
         segment.remove(entry.getKey());
@@ -354,6 +435,8 @@ final class StoredTable<K, V> {
     Slot<V> slot = index.remove(key);
     if (slot != null) {
       index.put(key, slot);
+      leaveGroup(key, slot.value);
+      joinGroup(key, slot.value);
     }
   }
 
@@ -447,6 +530,7 @@ final class StoredTable<K, V> {
       if (evictable.test(slot.value)) {
         preserveKeys();
         entries.remove();
+        leaveGroup(entry.getKey(), slot.value);
         HashMap<K, Slot<V>> segment = segment(slot.segment);
         preserveSegment(segment);
         segment.remove(entry.getKey());

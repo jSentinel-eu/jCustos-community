@@ -482,7 +482,8 @@ public final class VaadinSessionRevocation {
    * on its first - and ends the live session on this node. The record that is kept is the one
    * the store holds under the id, or {@code record} when the store holds none; its
    * {@link SessionRecord#lastActivityAt() last activity} becomes the instant of the
-   * revocation, which anchors the retention of the terminal record. The live session on this
+   * revocation, which anchors the retention of the terminal record; a record that is revoked
+   * already keeps the instant of its first revocation (SC110). The live session on this
    * node is ended even when the store fails; the store's exception is rethrown afterwards.
    *
    * <p>No tenant is checked here (SC019, CWE-639): the caller decides whose session may be
@@ -514,11 +515,18 @@ public final class VaadinSessionRevocation {
     return live;
   }
 
-  /** JS-SEC-131 (CWE-613): the store side of a revocation - a REVOKED record, never a gap. */
+  /**
+   * JS-SEC-131 (CWE-613): the store side of a revocation - a REVOKED record, never a gap. A
+   * record that is revoked already keeps the instant of its first revocation (SC110, since
+   * 00.87.00): a repeated revocation does not renew its retention, as
+   * {@code StoreBackedSubjectSessionRegistry} holds it.
+   */
   private static void markRevoked(SessionStore store, SessionRecord record) {
     SessionRecord current = store.findById(record.sessionId()).orElse(record);
     // SL059: revokedAt anchors the retention of the terminal record at the revocation
-    store.save(current.revokedAt(Instant.now()));
+    store.save(current.status() == SessionStatus.REVOKED
+        ? current
+        : current.revokedAt(Instant.now()));
   }
 
   /**

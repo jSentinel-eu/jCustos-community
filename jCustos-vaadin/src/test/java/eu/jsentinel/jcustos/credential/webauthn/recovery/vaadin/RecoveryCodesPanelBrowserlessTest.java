@@ -31,6 +31,8 @@ import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
+import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
+import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeError;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeService;
@@ -166,6 +168,28 @@ class RecoveryCodesPanelBrowserlessTest extends BrowserlessTest {
     assertTrue(service.redeem(TenantId.DEFAULT, ALICE,
         LoginAttemptContext.now("alice", "198.51.100.7", null),
         SecretValue.ofString(second.getFirst())).isSuccess());
+  }
+
+  @Test
+  @DisplayName("SC109: a throttled new generation says so, not that the codes are unavailable")
+  void throttledGeneration() {
+    RecoveryCodesTestView.service = kit.service.withAbuseDetection(
+        new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), kit.audit));
+    open();
+    kit.freshProof(currentSession(), ALICE);
+    for (int i = 0; i < 6; i++) {
+      generate();
+    }
+    List<String> lastShown = shownCodes();
+    assertEquals(10, lastShown.size());
+
+    generate();
+
+    assertEquals("Too many attempts. Please try again later.",
+        text(RecoveryCodesPanel.MESSAGE_ID));
+    assertEquals(6, kit.audit.all(RecoveryCodesGenerated.class).size());
+    assertEquals(10, kit.service.remaining(TenantId.DEFAULT, ALICE),
+        "the throttled request leaves the last generation open");
   }
 
   @Test

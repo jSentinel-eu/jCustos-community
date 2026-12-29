@@ -42,6 +42,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Contract every {@link SingleUseTokenStore} must satisfy (ER07-B, CWE-362, CWE-640, CWE-770):
@@ -52,6 +53,17 @@ import static org.junit.jupiter.api.Assertions.fail;
  * owners never push a store past its bound, expiry, purge, restart and tenant separation, and a
  * claim consumes only the record the caller verified, never a record issued again under its
  * lookup key after that one was purged (RF08).
+ *
+ * <p>Tenant separation (ER07-B, SC111 since 00.87.00): an owner is a tenant and a key
+ * ({@link TokenOwner}), so {@link #ALICE_ELSEWHERE}, the key of {@link #ALICE} in
+ * {@link #OTHER_TENANT}, is another owner in every owner-scoped operation the contract checks:
+ * the sibling retirement of an issue ({@code issueRetiresOpenSiblingsOnly}), the sibling
+ * retirement of a claim ({@code claimRetiresSiblings}), {@link SingleUseTokenStore#retireOpen}
+ * ({@code retireOpenRetiresOpenRecords}), {@link SingleUseTokenStore#openFor}
+ * ({@code openForListsRedeemableRecords}) and the bound per owner
+ * ({@code ownerBoundRefusesTheOwnerOnly}). A store that retires or counts by the key alone - an
+ * {@code UPDATE} or {@code COUNT} that filters on the key and purpose columns only - fails
+ * them.</p>
  *
  * <p>A full store may purge records that are no longer open to make room, of any owner
  * ({@link #newBoundedStore(int)}). A replayed or displaced token whose record was purged that
@@ -68,6 +80,8 @@ import static org.junit.jupiter.api.Assertions.fail;
  *       capacity tests (SB89), so a bounded store cannot skip them by accident.</li>
  *   <li>A durable store overrides {@link #reopen(SingleUseTokenStore)}; a store that lives as
  *       long as its process overrides {@link #processScoped()} (SB90).</li>
+ *   <li>A store that bounds the closed records an owner keeps overrides
+ *       {@link #newClosedBoundedStore(int)} (SC109); the default skips that case.</li>
  *   <li>A record type that admits a single purpose overrides {@link #purpose()} and
  *       {@link #recordsOfOtherPurposes()} (RF05).</li>
  * </ul>
@@ -145,6 +159,21 @@ public interface SingleUseTokenStoreContract<R extends SingleUseTokenRecord<R>> 
    */
   default Optional<SingleUseTokenStore<R>> newOwnerBoundedStore(int maxOpenPerOwner) {
     return fail(OWNER_BOUND_UNDECLARED);
+  }
+
+  /**
+   * A fresh store that keeps at most {@code maxClosedPerOwner} records of an owner and purpose
+   * that are no longer open, removing the owner's oldest closed records on an issue (SC109), or
+   * {@code Optional.empty()} - the default - for a store without that bound, which skips
+   * {@code retireOnIssueKeepsClosedRecordsOfAnOwnerBounded}. A store whose records live for
+   * years and are issued in generations, such as the recovery codes, should have the bound.
+   *
+   * @param maxClosedPerOwner the bound
+   * @return the store, or empty
+   * @since 00.87.00
+   */
+  default Optional<SingleUseTokenStore<R>> newClosedBoundedStore(int maxClosedPerOwner) {
+    return Optional.empty();
   }
 
   /**
@@ -547,17 +576,26 @@ public interface SingleUseTokenStoreContract<R extends SingleUseTokenRecord<R>> 
     issue(store, ALICE, "a2", SiblingRule.NONE);
     issue(store, ALICE, "a3", SiblingRule.NONE);
     issue(store, BOB, "b1", SiblingRule.NONE);
+    // SC111: the key of ALICE in another tenant is another owner
+    store.issueReplacingOpen(ALICE_ELSEWHERE, List.of(open(ALICE_ELSEWHERE, "x1")), T0,
+        SiblingRule.NONE).getOrThrow();
 
     ClaimOutcome.Claimed<R> claimed = assertInstanceOf(ClaimOutcome.Claimed.class,
         store.claim(stored(store, purpose(), "a2"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
 
-    assertEquals(2, claimed.retiredSiblings());
+    assertEquals(2, claimed.retiredSiblings(),
+        "only the siblings of the owner are counted, not the same key in another tenant");
     assertEquals(SingleUseState.RETIRED, stateOf(store, "a1"));
     assertEquals(SingleUseState.CONSUMED, stateOf(store, "a2"));
     assertEquals(SingleUseState.RETIRED, stateOf(store, "a3"));
     assertEquals(SingleUseState.OPEN, stateOf(store, "b1"), "another owner's record stays open");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "x1"),
+        "the same key in another tenant is another owner - a claim must not retire its records");
     assertInstanceOf(ClaimOutcome.Retired.class,
         store.claim(stored(store, purpose(), "a3"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+    assertInstanceOf(ClaimOutcome.Claimed.class,
+        store.claim(stored(store, purpose(), "x1"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM),
+        "the same key in another tenant keeps a redeemable record");
   }
 
   @Test
@@ -628,14 +666,27 @@ public interface SingleUseTokenStoreContract<R extends SingleUseTokenRecord<R>> 
     issue(store, ALICE, "a2", SiblingRule.NONE);
     store.claim(stored(store, purpose(), "a2"), T0, SiblingRule.NONE);
     issue(store, BOB, "b1", SiblingRule.NONE);
+    // SC111: the key of ALICE in another tenant is another owner
+    store.issueReplacingOpen(ALICE_ELSEWHERE, List.of(open(ALICE_ELSEWHERE, "x1")), T0,
+        SiblingRule.NONE).getOrThrow();
 
-    assertEquals(1, store.retireOpen(ALICE, purpose(), T0.plusSeconds(10)));
+    assertEquals(1, store.retireOpen(ALICE, purpose(), T0.plusSeconds(10)),
+        "only the owner's records are counted, not the same key in another tenant");
 
     assertEquals(SingleUseState.EXPIRED, stateOf(store, "short"));
     assertEquals(SingleUseState.RETIRED, stateOf(store, "a1"));
     assertEquals(SingleUseState.CONSUMED, stateOf(store, "a2"));
     assertEquals(SingleUseState.OPEN, stateOf(store, "b1"));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "x1"),
+        "the same key in another tenant is another owner - retireOpen must not retire its records");
     assertEquals(0, store.retireOpen(ALICE, purpose(), T0), "nothing open is left");
+
+    assertEquals(1, store.retireOpen(ALICE_ELSEWHERE, purpose(), T0),
+        "the same key in another tenant retires its own record");
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "x1"));
+    assertEquals(SingleUseState.CONSUMED, stateOf(store, "a2"),
+        "retireOpen in another tenant leaves the owner's records alone");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "b1"));
   }
 
   @Test
@@ -906,6 +957,11 @@ public interface SingleUseTokenStoreContract<R extends SingleUseTokenRecord<R>> 
     assertEquals(SingleUseState.OPEN, stateOf(store, "a1"));
     assertEquals(SingleUseState.OPEN, stateOf(store, "a2"));
     assertEquals(0, issue(store, BOB, "b1", SiblingRule.NONE), "another owner is admitted");
+    // SC111: the key of ALICE in another tenant is another owner with a bound of its own
+    assertTrue(store.issueReplacingOpen(ALICE_ELSEWHERE, List.of(open(ALICE_ELSEWHERE, "x1")),
+            T0, SiblingRule.NONE).isSuccess(),
+        "the same key in another tenant has its own bound and must be admitted");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "x1"));
     if (recordsOfOtherPurposes()) {
       assertEquals(0, store.issueReplacingOpen(ALICE,
           List.of(newRecord(OTHER_PURPOSE, ALICE, "o1", T0, T0.plus(TTL))), T0, SiblingRule.NONE)
@@ -916,6 +972,40 @@ public interface SingleUseTokenStoreContract<R extends SingleUseTokenRecord<R>> 
     assertEquals(0, issue(store, ALICE, "a3", SiblingRule.NONE), "a redeemed record frees a slot");
     assertEquals(2, issue(store, ALICE, "a4", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM),
         "replacing the open records is within the bound");
+  }
+
+  @Test
+  @DisplayName("SC109: a bound on closed records per owner drops the owner's oldest closed records only")
+  default void retireOnIssueKeepsClosedRecordsOfAnOwnerBounded() {
+    Optional<SingleUseTokenStore<R>> bounded = newClosedBoundedStore(1);
+    assumeTrue(bounded.isPresent(), "the store under test has no bound on closed records");
+    SingleUseTokenStore<R> store = bounded.get();
+    issue(store, ALICE, "g1", SiblingRule.RETIRE_ON_ISSUE);
+    issue(store, BOB, "b1", SiblingRule.RETIRE_ON_ISSUE);
+    issue(store, BOB, "b2", SiblingRule.RETIRE_ON_ISSUE);
+    issue(store, ALICE, "g2", SiblingRule.RETIRE_ON_ISSUE);
+
+    assertEquals(1, issue(store, ALICE, "g3", SiblingRule.RETIRE_ON_ISSUE));
+
+    assertTrue(store.find(purpose(), "g1").isEmpty(),
+        "the owner's oldest closed record beyond the bound must be removed");
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "g2"),
+        "the last retired generation is kept");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "g3"));
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "b1"),
+        "another owner's closed record stays");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "b2"));
+    assertInstanceOf(ClaimOutcome.Retired.class,
+        store.claim(stored(store, purpose(), "g2"), T0, SiblingRule.RETIRE_ON_ISSUE));
+
+    assertInstanceOf(ClaimOutcome.Claimed.class,
+        store.claim(stored(store, purpose(), "g3"), T0, SiblingRule.RETIRE_ON_ISSUE));
+    assertEquals(0, issue(store, ALICE, "g4", SiblingRule.RETIRE_ON_ISSUE));
+    assertTrue(store.find(purpose(), "g2").isEmpty(), "a consumed record is closed as well");
+    assertInstanceOf(ClaimOutcome.AlreadyUsed.class,
+        store.claim(stored(store, purpose(), "g3"), T0, SiblingRule.RETIRE_ON_ISSUE));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "g4"));
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "b1"));
   }
 
   // ---------------------------------------------------------------- restart

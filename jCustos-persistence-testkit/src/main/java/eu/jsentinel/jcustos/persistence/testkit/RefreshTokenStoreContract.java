@@ -88,9 +88,14 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * restart of a persistent store. {@code sl199MarkAndRotationSurviveARestart} restarts the store
  * with {@link #reopen(RefreshTokenStore)}: the deleted tokens stay deleted, the mark still
  * refuses a record created before it, and a rotated record still names its successor and
- * cannot be rotated again. A durable store overrides {@code reopen}, a store that lives as long
- * as its process {@link #processScoped()}; a binding that does neither fails it (see
- * {@link StoreRestart}).</p>
+ * cannot be rotated again. {@code sc108InvalidBeforeMarkHoldsAfterARestart} (SC108) checks the
+ * mark after a restart in both atomic operations, at its boundary, in its tenant and subject
+ * scope, and that an earlier mark set after the restart does not move the stored one back;
+ * {@code sc108RecordStateSurvivesARestart}, which runs for every binding, checks that a token
+ * revoked with {@link RefreshTokenStore#markRevoked} or replaced with
+ * {@link RefreshTokenStore#markReplaced} keeps that state. A durable store overrides
+ * {@code reopen}, a store that lives as long as its process {@link #processScoped()}; a binding
+ * that does neither fails them (see {@link StoreRestart}).</p>
  *
  * <p>Tenant scope (SL204, since 00.87.00): both variants of
  * {@link RefreshTokenStore#deleteBySubject(TenantId, SubjectId)} are checked to stay within the
@@ -681,5 +686,106 @@ public interface RefreshTokenStoreContract {
     assertFalse(restarted.rotate("bob-1", token("bob-3", BOB), T0.plusSeconds(20)),
         "a rotated record must stay spent after a restart");
     assertTrue(restarted.findByHash("bob-2").isPresent());
+  }
+
+  /**
+   * SC108 (since 00.87.00): the state of a single record survives a restart. A token revoked
+   * with {@link RefreshTokenStore#markRevoked} stays revoked and one replaced with
+   * {@link RefreshTokenStore#markReplaced} keeps the link to its successor, the replay anchor of
+   * {@link TokenService#rotate}. Unlike the mark tests this one runs for every binding: a store
+   * that keeps the records durably but holds {@code revokedAt} or {@code replacedByHash} in
+   * process memory makes a revoked token usable again after a restart.
+   *
+   * @since 00.87.00
+   */
+  @Test
+  @DisplayName("SC108: a revocation and a replacement of a record survive a restart")
+  default void sc108RecordStateSurvivesARestart() {
+    RefreshTokenStore store = newStore();
+    store.save(token("revoked", ALICE));
+    store.save(token("replaced", ALICE));
+    store.save(token("live", ALICE));
+    assertTrue(store.markRevoked("revoked", T0.plusSeconds(10)));
+    assertTrue(store.markReplaced("replaced", "successor", T0.plusSeconds(20)));
+    store.save(new RefreshTokenRecord("successor", TenantId.DEFAULT, ALICE,
+        T0.plusSeconds(20), EXPIRY, Optional.empty(), Optional.empty()));
+
+    RefreshTokenStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    assertTrue(restarted.findByHash("revoked").orElseThrow().isRevoked(),
+        "the revocation was lost in the restart");
+    assertFalse(restarted.markRevoked("revoked", T0.plusSeconds(30)),
+        "a revoked record must stay revoked after a restart");
+    assertEquals(Optional.of("successor"),
+        restarted.findByHash("replaced").orElseThrow().replacedByHash(),
+        "the replacement was lost in the restart");
+    assertFalse(restarted.markReplaced("replaced", "other", T0.plusSeconds(30)),
+        "a replaced record must stay replaced after a restart");
+    assertTrue(restarted.findByHash("live").orElseThrow().isActive(T0.plusSeconds(30)));
+    assertTrue(restarted.findByHash("successor").orElseThrow().isActive(T0.plusSeconds(30)));
+    if (implementsAtomicRotation()) {
+      assertFalse(restarted.rotate("revoked", token("from-revoked", ALICE), T0.plusSeconds(30)),
+          "a revoked record must not be rotatable after a restart");
+      assertFalse(restarted.rotate("replaced", token("from-replaced", ALICE), T0.plusSeconds(30)),
+          "a replaced record must not be rotatable after a restart");
+      assertTrue(restarted.findByHash("from-revoked").isEmpty());
+      assertTrue(restarted.findByHash("from-replaced").isEmpty());
+      assertTrue(restarted.rotate("live", token("from-live", ALICE), T0.plusSeconds(30)));
+    }
+  }
+
+  /**
+   * SC108 (since 00.87.00): after a restart the invalid-before mark refuses older records in
+   * both atomic operations and admits a record created at the mark; it stays scoped to its
+   * tenant and subject; and the stored maximum is kept, so an earlier mark set after the restart
+   * does not move it back.
+   *
+   * @since 00.87.00
+   */
+  @Test
+  @DisplayName("SC108: after a restart the invalid-before mark still refuses, admits and only moves forward")
+  default void sc108InvalidBeforeMarkHoldsAfterARestart() {
+    assumeTrue(implementsAtomicRotation());
+    RefreshTokenStore store = newStore();
+    TenantId acme = new TenantId("acme");
+    Instant mark = T0.plusSeconds(100);
+    store.save(token("alice-1", ALICE));
+    store.save(token("acme-alice-1", acme, ALICE));
+    store.save(token("bob-1", BOB));
+    assertEquals(1, store.deleteBySubject(TenantId.DEFAULT, ALICE, mark));
+
+    RefreshTokenStore restarted = StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    assertFalse(restarted.saveUnlessInvalidated(new RefreshTokenRecord("alice-older",
+            TenantId.DEFAULT, ALICE, mark.minusMillis(1), EXPIRY, Optional.empty(),
+            Optional.empty())),
+        "the invalid-before mark was lost in the restart");
+    assertTrue(restarted.findByHash("alice-older").isEmpty());
+    assertTrue(restarted.saveUnlessInvalidated(new RefreshTokenRecord("alice-at-mark",
+            TenantId.DEFAULT, ALICE, mark, EXPIRY, Optional.empty(), Optional.empty())),
+        "a record created at the mark is new");
+    assertFalse(restarted.rotate("alice-at-mark", new RefreshTokenRecord("alice-stale",
+            TenantId.DEFAULT, ALICE, mark.minusMillis(1), EXPIRY, Optional.empty(),
+            Optional.empty()), mark.plusSeconds(1)),
+        "rotate must check the mark after a restart");
+    assertTrue(restarted.findByHash("alice-stale").isEmpty());
+    assertFalse(restarted.findByHash("alice-at-mark").orElseThrow().isReplaced(),
+        "a refused rotation must not spend the old record");
+
+    assertTrue(restarted.findByHash("acme-alice-1").isPresent());
+    assertTrue(restarted.findByHash("bob-1").isPresent());
+    assertTrue(restarted.saveUnlessInvalidated(new RefreshTokenRecord("acme-alice-older", acme,
+            ALICE, mark.minusMillis(1), EXPIRY, Optional.empty(), Optional.empty())),
+        "the mark of one tenant must not reach the same subject name in another tenant");
+    assertTrue(restarted.saveUnlessInvalidated(new RefreshTokenRecord("bob-older",
+            TenantId.DEFAULT, BOB, mark.minusMillis(1), EXPIRY, Optional.empty(),
+            Optional.empty())),
+        "the mark of one subject must not reach another subject");
+
+    restarted.deleteBySubject(TenantId.DEFAULT, ALICE, T0.plusSeconds(10));
+    assertFalse(restarted.saveUnlessInvalidated(new RefreshTokenRecord("alice-between",
+            TenantId.DEFAULT, ALICE, T0.plusSeconds(50), EXPIRY, Optional.empty(),
+            Optional.empty())),
+        "an earlier mark after the restart moved the stored mark back");
   }
 }

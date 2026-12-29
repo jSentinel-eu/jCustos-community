@@ -109,7 +109,9 @@ public sealed interface RecoveryCodeError permits RecoveryCodeError.NotAllowedFo
 
   /**
    * The recovery-code path refused the attempt before the code was checked: too many failures
-   * (its own counter, {@code SignInPath.RECOVERY_CODE}) or too many concurrent checks.
+   * (its own counter, {@code SignInPath.RECOVERY_CODE}) or too many concurrent checks. Since
+   * 00.87.00 also the answer to a new generation the throttle of
+   * {@code DefaultRecoveryCodeService.withAbuseDetection} refused (SC109).
    *
    * @param retryAfter when the holder may try again; non-null, not negative
    * @since 00.86.00

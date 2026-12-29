@@ -37,6 +37,9 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
 import eu.jsentinel.jcustos.bruteforce.SignInPath;
 import eu.jsentinel.jcustos.bruteforce.SignInPathDecision;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDetectionService;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDimension;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.token.single.IssueRefusal;
@@ -99,7 +102,11 @@ import java.util.function.Supplier;
  * recovery codes and a fresh proof of the session ({@link #withFreshProofRequirement}; by default
  * {@link StepUpRequirement#secondFactor(Duration)} with
  * {@link StepUpRequirement#DEFAULT_MAX_AGE}: a security key or a TOTP code of the last five
- * minutes). The codes leave the service once, as {@link IssuedRecoveryCodes}.</p>
+ * minutes). The codes leave the service once, as {@link IssuedRecoveryCodes}. A fresh proof
+ * covers any number of generations within its age; {@link #withAbuseDetection} limits how often
+ * an account may regenerate (SC109): the request is counted as
+ * {@link AbuseAttemptType#RECOVERY_CODE_GENERATION} after the fresh proof was checked, a refused
+ * one is answered {@link RecoveryCodeError.Throttled} and changes nothing.</p>
  *
  * <p><strong>Audit.</strong> {@link RecoveryCodesGenerated}, {@link RecoveryCodeUsed} (with the
  * remaining count) and {@link RecoveryCodeRejected}; none carries a code or a hash. A failing
@@ -120,6 +127,15 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
    */
   public static final Duration DEFAULT_VALIDITY = Duration.ofDays(3660);
 
+  /**
+   * The wait {@link RecoveryCodeError.Throttled} names for a throttled {@link #regenerate} when
+   * the throttle knows no window of its own ({@link AbuseDetectionService#limitWindow}): one
+   * hour, the window of the default limit (SC109).
+   *
+   * @since 00.87.00
+   */
+  public static final Duration DEFAULT_GENERATION_RETRY_AFTER = Duration.ofHours(1);
+
   /** Reason of the failure report to the attempt counter for a code that was refused. */
   static final String FAILURE_REASON_PREFIX = SignInPath.RECOVERY_CODE.code() + ": ";
 
@@ -134,6 +150,8 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
   private final int codeCount;
   private final Duration validity;
   private final StepUpRequirement freshProof;
+  /** The throttle of {@link #regenerate}, or {@code null} for none (SC109). */
+  private final AbuseDetectionService abuseDetection;
 
   /**
    * A service with {@value SecurityKeyPolicy#DEFAULT_RECOVERY_CODE_COUNT} codes per generation,
@@ -155,7 +173,7 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
     this(new RecoveryCodeFormat(hashing), Objects.requireNonNull(store, "store"), eligibility,
         stepUp, paths, Clock.systemUTC(), JCustosServiceResolver::securityAuditService,
         SecurityKeyPolicy.DEFAULT_RECOVERY_CODE_COUNT, DEFAULT_VALIDITY,
-        StepUpRequirement.secondFactor(StepUpRequirement.DEFAULT_MAX_AGE));
+        StepUpRequirement.secondFactor(StepUpRequirement.DEFAULT_MAX_AGE), null);
   }
 
   private DefaultRecoveryCodeService(RecoveryCodeFormat format,
@@ -167,7 +185,8 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
                                      Supplier<JCustosAuditService> audit,
                                      int codeCount,
                                      Duration validity,
-                                     StepUpRequirement freshProof) {
+                                     StepUpRequirement freshProof,
+                                     AbuseDetectionService abuseDetection) {
     this.format = Objects.requireNonNull(format, "format");
     this.eligibility = Objects.requireNonNull(eligibility, "eligibility");
     this.stepUp = Objects.requireNonNull(stepUp, "stepUp");
@@ -185,8 +204,13 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
     }
     this.validity = validity;
     this.freshProof = Objects.requireNonNull(freshProof, "freshProof");
-    this.tokens = new SingleUseTokenService<>(Objects.requireNonNull(store, "store"),
-        TokenPurpose.RECOVERY_CODE, SiblingRule.RETIRE_ON_ISSUE, format, clock);
+    SingleUseTokenService<RecoveryCodeRecord> service = new SingleUseTokenService<>(
+        Objects.requireNonNull(store, "store"), TokenPurpose.RECOVERY_CODE,
+        SiblingRule.RETIRE_ON_ISSUE, format, clock);
+    this.tokens = abuseDetection == null
+        ? service
+        : service.withAbuseDetection(abuseDetection, AbuseAttemptType.RECOVERY_CODE_GENERATION);
+    this.abuseDetection = abuseDetection;
     this.store = store;
   }
 
@@ -198,7 +222,7 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
    */
   public DefaultRecoveryCodeService withClock(Clock clock) {
     return new DefaultRecoveryCodeService(format, store, eligibility, stepUp, paths, clock,
-        audit, codeCount, validity, freshProof);
+        audit, codeCount, validity, freshProof, abuseDetection);
   }
 
   /**
@@ -210,7 +234,7 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
   public DefaultRecoveryCodeService withAudit(JCustosAuditService auditService) {
     Objects.requireNonNull(auditService, "auditService");
     return new DefaultRecoveryCodeService(format, store, eligibility, stepUp, paths, clock,
-        () -> auditService, codeCount, validity, freshProof);
+        () -> auditService, codeCount, validity, freshProof, abuseDetection);
   }
 
   /**
@@ -222,7 +246,7 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
    */
   public DefaultRecoveryCodeService withCodeCount(int count) {
     return new DefaultRecoveryCodeService(format, store, eligibility, stepUp, paths, clock,
-        audit, count, validity, freshProof);
+        audit, count, validity, freshProof, abuseDetection);
   }
 
   /**
@@ -233,7 +257,7 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
    */
   public DefaultRecoveryCodeService withValidity(Duration validity) {
     return new DefaultRecoveryCodeService(format, store, eligibility, stepUp, paths, clock,
-        audit, codeCount, validity, freshProof);
+        audit, codeCount, validity, freshProof, abuseDetection);
   }
 
   /**
@@ -247,7 +271,27 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
    */
   public DefaultRecoveryCodeService withFreshProofRequirement(StepUpRequirement requirement) {
     return new DefaultRecoveryCodeService(format, store, eligibility, stepUp, paths, clock,
-        audit, codeCount, validity, requirement);
+        audit, codeCount, validity, requirement, abuseDetection);
+  }
+
+  /**
+   * The copy that asks {@code abuseDetection} before it issues a new generation (SC109,
+   * CWE-770, CWE-799), as {@link AbuseAttemptType#RECOVERY_CODE_GENERATION} with the account's
+   * key as user name and its tenant. A request is counted after the account's rule and the fresh
+   * proof admitted it; one the throttle blocks, or for which it demands a step-up the service
+   * cannot run, is answered {@link RecoveryCodeError.Throttled} before the store is touched, so
+   * the account's open codes stay valid (SB17 semantics).
+   * {@link eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy#defaults()}
+   * allows six generations per account and hour.
+   *
+   * @param abuseDetection the throttle; non-null
+   * @return the configured copy
+   * @since 00.87.00
+   */
+  public DefaultRecoveryCodeService withAbuseDetection(AbuseDetectionService abuseDetection) {
+    Objects.requireNonNull(abuseDetection, "abuseDetection");
+    return new DefaultRecoveryCodeService(format, store, eligibility, stepUp, paths, clock,
+        audit, codeCount, validity, freshProof, abuseDetection);
   }
 
   /** @return codes per generation */
@@ -300,6 +344,9 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
     if (issued instanceof Result.Failure<SingleUseTokenService.IssuedGeneration<RecoveryCodeRecord>,
         IssueRefusal> refused) {
       logger().warn("recovery-code/issue-refused: {}", refused.error().code());
+      if (refused.error() instanceof IssueRefusal.Throttled) {
+        return Result.failure(new RecoveryCodeError.Throttled(generationRetryAfter()));
+      }
       return Result.failure(new RecoveryCodeError.Unavailable());
     }
     SingleUseTokenService.IssuedGeneration<RecoveryCodeRecord> codes = issued.getOrThrow();
@@ -313,6 +360,20 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
     publish(tenant, new RecoveryCodesGenerated(at, subject.value(), codes.tokens().size(),
         generation, null, freshSession.value()));
     return Result.success(new IssuedRecoveryCodes(codes.tokens(), generation, at));
+  }
+
+  /**
+   * The wait of a throttled {@link #regenerate}: the window of the limit per user name, an upper
+   * bound on how long the refusal lasts, or {@link #DEFAULT_GENERATION_RETRY_AFTER}.
+   */
+  private Duration generationRetryAfter() {
+    try {
+      return abuseDetection.limitWindow(AbuseAttemptType.RECOVERY_CODE_GENERATION,
+              AbuseDimension.USERNAME)
+          .orElse(DEFAULT_GENERATION_RETRY_AFTER);
+    } catch (RuntimeException windowFailure) {
+      return DEFAULT_GENERATION_RETRY_AFTER;
+    }
   }
 
   /**

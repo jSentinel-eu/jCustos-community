@@ -337,8 +337,10 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
    * since 00.84.30, and since 00.86.00 for
    * {@link AbuseAttemptType#WEBAUTHN_CEREMONY_START} and
    * {@link AbuseAttemptType#WEBAUTHN_REGISTRATION}, since 00.87.00 for
-   * {@link AbuseAttemptType#WEBAUTHN_PASSWORDLESS_START}: every ceremony start stores a
-   * challenge and every registration a key, accepted ones included.</p>
+   * {@link AbuseAttemptType#WEBAUTHN_PASSWORDLESS_START} and
+   * {@link AbuseAttemptType#RECOVERY_CODE_GENERATION} (SC109): every ceremony start stores a
+   * challenge, every registration a key and every generation its codes, accepted ones
+   * included.</p>
    *
    * @return {@code true} when every attempt is counted and a success does not
    *     reset the window; {@code false} for a failure counter that a success clears
@@ -349,7 +351,8 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
         || attemptType == AbuseAttemptType.VERIFICATION_REQUEST
         || attemptType == AbuseAttemptType.WEBAUTHN_CEREMONY_START
         || attemptType == AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START
-        || attemptType == AbuseAttemptType.WEBAUTHN_REGISTRATION;
+        || attemptType == AbuseAttemptType.WEBAUTHN_REGISTRATION
+        || attemptType == AbuseAttemptType.RECOVERY_CODE_GENERATION;
   }
 
   /** JS-SEC-030 (CWE-770): default upper bound on tracked counter keys. */

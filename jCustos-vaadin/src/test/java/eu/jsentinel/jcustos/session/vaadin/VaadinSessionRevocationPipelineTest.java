@@ -229,6 +229,32 @@ class VaadinSessionRevocationPipelineTest {
   }
 
   @Test
+  @DisplayName("SC110: revoking a revoked record again keeps the instant of the first revocation")
+  void repeatedRevoke_keepsTheFirstRevocationInstant() {
+    Instant firstRevocation = Instant.now().minus(java.time.Duration.ofHours(1));
+    SessionRecord revokedEarlier = new SessionRecord(bobRecord.sessionId(),
+        bobRecord.subjectId(), TenantId.DEFAULT, firstRevocation, firstRevocation,
+        JCustosVersion.INITIAL, SessionStatus.REVOKED);
+    store.save(revokedEarlier);
+    VaadinSessionRevocation.untrack(bobSession);
+    pipeline.releaseLock();
+    try {
+      CurrentInstance.clearAll();
+      VaadinSessionRevocation.revoke(revokedEarlier);
+    } finally {
+      CurrentInstance.clearAll();
+      pipeline.reacquireLock();
+      VaadinSession.setCurrent(bobSession);
+      VaadinSessionRevocation.track(bobSession);
+    }
+
+    SessionRecord kept = store.findById(bobRecord.sessionId()).orElseThrow();
+    assertEquals(SessionStatus.REVOKED, kept.status());
+    assertEquals(firstRevocation, kept.lastActivityAt(),
+        "a repeated revocation must not renew the retention of the record");
+  }
+
+  @Test
   @DisplayName("XR09-1: revoke keeps a record the store no longer holds as a REVOKED record")
   void revokeOfAMissingRecord_writesTheRevocation() {
     store.delete(bobRecord.sessionId());

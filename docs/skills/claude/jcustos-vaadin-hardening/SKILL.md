@@ -425,7 +425,13 @@ multi-tenant application call
 `VaadinLogoutService.logoutAllSessions(SubjectId.of(id), tenant)`: it
 revokes the records of that tenant and leaves the same id of another
 tenant alone. Before 00.84.30 it ended nothing and still audited a
-`LogoutPerformed`.
+`LogoutPerformed`. Since 00.87.00 (SC110) the Eclipse-Store session
+store holds at most 64 records per account and lets a revoked record
+make room once its session is past the absolute lifetime, so one
+account that signs out everywhere cannot block the sign-in of others;
+its own new session is refused with
+`persistence/session-store-subject-quota-exceeded` - log that refusal
+where the login view saves its record.
 
 ### HIBP needs network egress
 

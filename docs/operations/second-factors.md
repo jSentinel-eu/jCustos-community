@@ -234,11 +234,16 @@ reclaims superseded blocks:
 | 10 000 | 100 000 | about 150 to 180 MB |
 | 100 000 (default) | 1 000 000 | about 1.5 to 1.8 GB |
 
-Plan the heap for the whole bound, not for the accounts you expect: retired codes stay in the
-table until a full table purges them, and `regenerate` has no throttle of its own - an account
-with a fresh second factor may issue several generations within the five minutes the proof
-counts as fresh, ten records each. If the heap cannot hold the bound, lower `maxEntriesPerStore`;
-that also lowers the number of accounts that can hold codes.
+Plan the heap for the whole bound, not for the accounts you expect. Since 00.87.00 (SC109)
+`recoveryCodeStore(codesPerGeneration)` keeps one retired generation per account - a code of the
+last retired generation is still refused as retired, older retired codes are removed with the
+next generation - so an account holds at most two generations. A fresh second factor still
+allows several generations within the five minutes the proof counts as fresh, each costing a KDF
+run per code: wire `DefaultRecoveryCodeService.withAbuseDetection(abuseDetection)` with the
+application's `AbuseDetectionService`; `AbuseLimitsPolicy.defaults()` allows six generations per
+account and hour (`AbuseAttemptType.RECOVERY_CODE_GENERATION`), a refused one is answered
+`RecoveryCodeError.Throttled` and leaves the open codes valid. If the heap cannot hold the bound,
+lower `maxEntriesPerStore`; that also lowers the number of accounts that can hold codes.
 
 ## Emergency access and the PUK
 

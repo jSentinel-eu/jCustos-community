@@ -48,7 +48,9 @@ public interface RecoveryCodeService {
    * @param subject      the subject bound to the session; non-null
    * @param freshSession the session that must hold the fresh proof; non-null
    * @return the codes, to be shown once; or {@link RecoveryCodeError.NotAllowedForAccount},
-   *     {@link RecoveryCodeError.FreshProofRequired} or {@link RecoveryCodeError.Unavailable}
+   *     {@link RecoveryCodeError.FreshProofRequired}, {@link RecoveryCodeError.Throttled} (since
+   *     00.87.00, SC109: the account regenerated too often) or
+   *     {@link RecoveryCodeError.Unavailable}
    */
   Result<IssuedRecoveryCodes, RecoveryCodeError> regenerate(TenantId tenant, SubjectId subject,
                                                             SessionId freshSession);

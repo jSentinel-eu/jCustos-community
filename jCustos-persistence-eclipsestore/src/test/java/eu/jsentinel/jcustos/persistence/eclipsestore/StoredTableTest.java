@@ -31,6 +31,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -227,5 +228,50 @@ class StoredTableTest {
     assertEquals(1, table.dropDead(T0.plusSeconds(5)), "a deadline that came in later is not missed");
     assertEquals(1, table.dropDead(T0.plusSeconds(1_000)), "at its deadline an entry is dead");
     assertEquals(999, table.size());
+  }
+
+  @Test
+  @DisplayName("SC110: the group index follows every mutation in iteration order and is rebuilt with the index")
+  void groupIndexFollowsEveryMutation() {
+    StoredTable<String, String> table = table();
+    table.groupBy(value -> value.substring(0, 1)); // the group of a value is its first letter
+    table.put("k1", "a1");
+    table.put("k2", "b1");
+    table.put("k3", "a2");
+    table.put("k4", "a3");
+    assertEquals(List.of("a1", "a2", "a3"), table.valuesInGroup("a"));
+    assertEquals(List.of("b1"), table.valuesInGroup("b"));
+    assertEquals(List.of(), table.valuesInGroup("z"));
+
+    table.put("k3", "a9");
+    assertEquals(List.of("a1", "a9", "a3"), table.valuesInGroup("a"), "an update keeps its place");
+    table.put("k1", "b2");
+    assertEquals(List.of("a9", "a3"), table.valuesInGroup("a"));
+    assertEquals(List.of("b1", "b2"), table.valuesInGroup("b"), "a changed group moves the key");
+
+    table.remove("k2");
+    assertEquals(List.of("b2"), table.valuesInGroup("b"));
+    assertEquals(1, table.removeIf((key, value) -> value.equals("a3")));
+    assertEquals(List.of("a9"), table.valuesInGroup("a"));
+    table.put("k5", "a4");
+    table.touch("k3");
+    assertEquals(List.of("a4", "a9"), table.valuesInGroup("a"), "touch moves the key in its group");
+    assertEquals(1, table.evictEldest("new", 3, value -> true));
+    assertEquals(List.of("a4", "a9"), table.valuesInGroup("a"));
+    assertEquals(List.of(), table.valuesInGroup("b"), "the eldest key left its group");
+
+    // what a restart and a failed write operation do: the index is rebuilt from the segments
+    table.attach(journal, null);
+    assertEquals(List.of("a9", "a4"), table.valuesInGroup("a"), "back to insertion order");
+    assertEquals(table.size(), table.valuesInGroup("a").size() + table.valuesInGroup("b").size());
+  }
+
+  @Test
+  @DisplayName("a table without groups refuses a read by group")
+  void noGroupsWithoutGroupBy() {
+    StoredTable<String, String> table = table();
+    table.put("k", "v");
+    assertThrows(IllegalStateException.class,
+        () -> table.valuesInGroup("v"));
   }
 }

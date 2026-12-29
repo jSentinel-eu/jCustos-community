@@ -53,7 +53,7 @@ import java.util.Objects;
  *       and {@code GLOBAL} for every attempt type, and {@code USERNAME} for
  *       {@code RESET_REQUEST}, {@code VERIFICATION_REQUEST} and, since 00.86.00,
  *       {@code WEBAUTHN_CEREMONY_START} and {@code WEBAUTHN_REGISTRATION}, and since 00.87.00
- *       {@code WEBAUTHN_PASSWORDLESS_START}: the thresholds
+ *       {@code WEBAUTHN_PASSWORDLESS_START} and {@code RECOVERY_CODE_GENERATION}: the thresholds
  *       count every attempt in the
  *       window regardless of its outcome, and a success resets nothing. A
  *       reset request that was accepted is a success, so only a volume
@@ -205,6 +205,11 @@ public final class AbuseLimitsPolicy {
    * {@value #CEREMONY_START_GLOBAL_BLOCK} &times; 2 = 6 000), so the throttle refuses before a
    * budget is full.</p>
    *
+   * <p>Since 00.87.00 (SC109, decision SC109-D1): RECOVERY_CODE_GENERATION 3 (delay) / 6
+   * (block) generations per username per hour, a volume counter like RESET_REQUEST; the block
+   * lasts an hour. {@code DefaultRecoveryCodeService} lets a delay pass and refuses a block, so an
+   * account gets six generations per hour.</p>
+   *
    * <p>"Per client address" means per address bucket (since 00.87.00, SL033):
    * {@link InMemoryAbuseDetectionService} counts an IPv6 address for its /64 prefix by default,
    * an IPv4 address exactly - see {@link eu.jsentinel.jcustos.net.AddressBucket}.</p>
@@ -271,6 +276,9 @@ public final class AbuseLimitsPolicy {
             Duration.ofSeconds(1), Duration.ofHours(1)))
         .with(AbuseAttemptType.WEBAUTHN_REGISTRATION, AbuseDimension.CLIENT_ADDRESS,
             secondFactorAddress(clientWindow))
+        .with(AbuseAttemptType.RECOVERY_CODE_GENERATION, AbuseDimension.USERNAME, new Limit(
+            Duration.ofHours(1), 3, 0, 6,
+            Duration.ofSeconds(1), Duration.ofHours(1)))
         .build();
   }
 

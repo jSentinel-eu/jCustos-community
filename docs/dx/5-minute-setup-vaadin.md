@@ -142,7 +142,12 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
   sessions on other nodes are not reached. A session this node restored from a persisted or
   replicated HTTP session after a restart or failover ends at its next checked request here,
   not at once (SC097, since 00.87.00); with session persistence or replication configure
-  `.sessions(s -> s.storeBacked(...))`. Until 00.84.30 the
+  `.sessions(s -> s.storeBacked(...))`. The Eclipse-Store session store keeps at most 64
+  records per account, and a revoked record makes room at the bound once its session is past
+  the absolute lifetime of the registered policy (SC110, since 00.87.00): an account that signs
+  in very often and then signs out everywhere can refuse only its own new sessions, not the
+  sessions of other users; log the `persistence/session-store-subject-quota-exceeded` refusal
+  where the login saves its record. Until 00.84.30 the
   scope ended no session and still audited a `LogoutPerformed` with `sessionId = null`; now
   each ended session is audited under its session reference: one `LogoutPerformed`, and for a
   session that was live on this node a `SessionInvalidated` (reason `Revoked` when reached
@@ -582,8 +587,15 @@ RecoveryCodeService recoveryCodes = new DefaultRecoveryCodeService(
     RecoveryCodeEligibility.byRoles(evaluator, roleAssignmentStore),
     stepUpService,                                             // a new generation needs a fresh proof
     signInPathPolicies)                                        // own counter: SignInPath.RECOVERY_CODE
-    .withCodeCount(policy.recoveryCodeCount());
+    .withCodeCount(policy.recoveryCodeCount())
+    .withAbuseDetection(abuseDetection);                       // 00.87.00 (SC109): limits new generations
 ```
+
+Since 00.87.00 (SC109) `withAbuseDetection` counts every new generation as
+`AbuseAttemptType.RECOVERY_CODE_GENERATION` per account: `AbuseLimitsPolicy.defaults()` allows
+six per hour, the seventh is answered `RecoveryCodeError.Throttled`, and `RecoveryCodesPanel`
+shows `jcustos.webauthn.recovery.throttled`. The store keeps one retired generation per account,
+so a code of the generation just replaced is still refused as retired.
 
 The codes have to survive a restart: the holder wrote them down, and needs them exactly when the
 key is lost - typically long after the next deployment. `recoveryCodeStore(codesPerGeneration)`

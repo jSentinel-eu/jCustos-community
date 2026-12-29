@@ -49,7 +49,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * however old; a store full of revoked records refuses a new session with an exception and
  * still updates the records it holds. A store that evicts its oldest record whatever its
  * status fails them. Every binding declares its bound; an unbounded store returns
- * {@code Optional.empty()}.
+ * {@code Optional.empty()}. The SB89 cases write records created at the current instant, so
+ * the earlier end of a retention since 00.87.00 (SC110: a revocation whose session is past its
+ * absolute lifetime and {@code SessionEvictionOrder.REVOKED_GRACE} may make room) does not
+ * touch them.
  *
  * <p>Restart (SL199, since 00.87.00): {@code sl199RevocationSurvivesARestart} restarts the
  * store with {@link #reopen(SessionStore)}: a revoked session is not active again, a deleted one

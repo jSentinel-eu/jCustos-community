@@ -23,6 +23,8 @@ import eu.jsentinel.jcustos.audit.SecondFactorFailedAfterPassword;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
+import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
+import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
 import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeError;
@@ -133,6 +135,32 @@ class WebAuthnRestRecoveryHttpTest {
     String interimToken = fixture.interimFor("alice");
     assertProblem(fixture.post(PATH_RECOVERY, recovery(interimToken, codes.getFirst()), null),
         HttpStatus.UNAUTHORIZED, RecoveryCodeError.REJECTED);
+  }
+
+  @Test
+  @DisplayName("SC109: a throttled new generation is 429 throttled with Retry-After and leaves the open codes open")
+  void regenerate_isThrottledPerAccount() throws Exception {
+    fixture.close();
+    fixture = RestFixture.configured((configured, builder) -> builder.recoveryCodes(
+        configured.recoveryCodes.withAbuseDetection(new InMemoryAbuseDetectionService(
+            AbuseLimitsPolicy.defaults(), configured.audit))));
+    key = newKey();
+    fixture.register("alice", key);
+    String token = fixture.session("alice");
+    fixture.stepUp(token, key);
+    for (int generation = 1; generation <= 6; generation++) {
+      HttpResponse<String> issued = fixture.post(PATH_RECOVERY_CODES, "{}", token);
+      assertEquals(HttpStatus.CREATED.code(), issued.statusCode(), issued.body());
+    }
+
+    HttpResponse<String> throttled = fixture.post(PATH_RECOVERY_CODES, "{}", token);
+
+    assertProblem(throttled, HttpStatus.TOO_MANY_REQUESTS, RecoveryCodeError.THROTTLED);
+    assertTrue(Long.parseLong(throttled.headers().firstValue("Retry-After").orElseThrow()) >= 1,
+        throttled.headers().map().toString());
+    assertEquals(10, fixture.recoveryCodes.remaining(TenantId.DEFAULT, SubjectId.of("alice")),
+        "the codes of the sixth generation stay open");
+    assertEquals(6, fixture.audit.all(RecoveryCodesGenerated.class).size());
   }
 
   @Test

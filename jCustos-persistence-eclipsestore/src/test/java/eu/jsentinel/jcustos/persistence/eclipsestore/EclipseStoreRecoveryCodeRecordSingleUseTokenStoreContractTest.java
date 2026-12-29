@@ -94,11 +94,17 @@ class EclipseStoreRecoveryCodeRecordSingleUseTokenStoreContractTest
     return open(tempDir.resolve("storage-" + opened.size()), maxEntries, view);
   }
 
-  /** The view as an application wires it: the defaults, ten codes per generation. */
+  /**
+   * The view with the largest generation a service can issue. Since 00.87.00 (SC109) a view
+   * keeps one generation of closed codes per account; with the default of ten codes the race
+   * cases of the contract, which issue 32 records for one owner, would see the oldest retired
+   * ones removed. The wiring with the default generation and its bound on closed records is
+   * checked by {@link #newClosedBoundedStore(int)} and {@code EclipseStoreRecoveryCodeStoreTest}.
+   */
   @Override
   public SingleUseTokenStore<RecoveryCodeRecord> newStore() {
     return openFresh(EclipseStoreJCustosStorage.DEFAULT_MAX_ENTRIES_PER_STORE,
-        EclipseStoreJCustosStorage::recoveryCodeStore);
+        storage -> storage.recoveryCodeStore(SecurityKeyPolicy.MAX_RECOVERY_CODE_COUNT));
   }
 
   @Override
@@ -140,6 +146,17 @@ class EclipseStoreRecoveryCodeRecordSingleUseTokenStoreContractTest
         storage -> new EclipseStoreSingleUseTokenStore<>(storage, RecoveryCodeRecord.class,
             maxOpenPerOwner, EclipseStoreJCustosStorage.recoveryCodeBound(storage.maxEntries(),
                 SecurityKeyPolicy.DEFAULT_RECOVERY_CODE_COUNT))));
+  }
+
+  /**
+   * The view of {@code recoveryCodeStore(int)} with {@code maxClosedPerOwner} codes per
+   * generation: it keeps that many closed codes per account (SC109).
+   */
+  @Override
+  public Optional<SingleUseTokenStore<RecoveryCodeRecord>> newClosedBoundedStore(
+      int maxClosedPerOwner) {
+    return Optional.of(openFresh(OWNER_CASE_STORAGE_BOUND,
+        storage -> storage.recoveryCodeStore(maxClosedPerOwner)));
   }
 
   /** Closes the storage and opens it again at the same directory: a real restart. */

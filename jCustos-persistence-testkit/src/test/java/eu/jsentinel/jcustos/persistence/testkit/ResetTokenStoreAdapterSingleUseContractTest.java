@@ -159,6 +159,63 @@ class ResetTokenStoreAdapterSingleUseContractTest
     assertTrue(store.openFor(CAROL, PURPOSE, T0).isEmpty());
   }
 
+  @Override
+  @Test
+  @DisplayName("RETIRE_ON_ISSUE_AND_CLAIM: a claim retires the owner's other open records;"
+      + " another tenant is refused (one purpose, default tenant)")
+  public void claimRetiresSiblings() {
+    SingleUseTokenStore<BasicSingleUseToken> store = newStore();
+    issue(store, ALICE, "a1", SiblingRule.NONE);
+    issue(store, ALICE, "a2", SiblingRule.NONE);
+    issue(store, ALICE, "a3", SiblingRule.NONE);
+    issue(store, BOB, "b1", SiblingRule.NONE);
+    assertThrows(IllegalArgumentException.class, () -> store.issueReplacingOpen(ALICE_ELSEWHERE,
+        List.of(open(ALICE_ELSEWHERE, "x1")), T0, SiblingRule.NONE), "another tenant");
+
+    ClaimOutcome.Claimed<BasicSingleUseToken> claimed = assertInstanceOf(
+        ClaimOutcome.Claimed.class,
+        store.claim(stored(store, PURPOSE, "a2"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+
+    assertEquals(2, claimed.retiredSiblings());
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "a1"));
+    assertEquals(SingleUseState.CONSUMED, stateOf(store, "a2"));
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "a3"));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "b1"));
+    assertTrue(store.find(PURPOSE, "x1").isEmpty());
+    assertInstanceOf(ClaimOutcome.Retired.class,
+        store.claim(stored(store, PURPOSE, "a3"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+  }
+
+  @Override
+  @Test
+  @DisplayName("retireOpen retires the owner's open records; another tenant holds none and"
+      + " retires nothing (one purpose, default tenant)")
+  public void retireOpenRetiresOpenRecords() {
+    SingleUseTokenStore<BasicSingleUseToken> store = newStore();
+    store.issueReplacingOpen(ALICE, List.of(
+        newRecord(PURPOSE, ALICE, "short", T0, T0.plusSeconds(10))), T0, SiblingRule.NONE)
+        .getOrThrow();
+    issue(store, ALICE, "a1", SiblingRule.NONE);
+    issue(store, ALICE, "a2", SiblingRule.NONE);
+    store.claim(stored(store, PURPOSE, "a2"), T0, SiblingRule.NONE);
+    issue(store, BOB, "b1", SiblingRule.NONE);
+    assertThrows(IllegalArgumentException.class, () -> store.issueReplacingOpen(ALICE_ELSEWHERE,
+        List.of(open(ALICE_ELSEWHERE, "x1")), T0, SiblingRule.NONE), "another tenant");
+
+    assertEquals(0, store.retireOpen(ALICE_ELSEWHERE, PURPOSE, T0),
+        "the same key in another tenant is another owner");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "a1"),
+        "retireOpen in another tenant must leave the owner's records alone");
+
+    assertEquals(1, store.retireOpen(ALICE, PURPOSE, T0.plusSeconds(10)));
+
+    assertEquals(SingleUseState.EXPIRED, stateOf(store, "short"));
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "a1"));
+    assertEquals(SingleUseState.CONSUMED, stateOf(store, "a2"));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "b1"));
+    assertEquals(0, store.retireOpen(ALICE, PURPOSE, T0), "nothing open is left");
+  }
+
   // ------------------------------------------------- one link per issue
 
   @Override
