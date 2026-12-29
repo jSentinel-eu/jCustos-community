@@ -198,6 +198,10 @@ class JCustosResetAllGuardTest {
       Map.entry("eu.jsentinel.jcustos.authentication.assurance.AmrValues#POSSESSION", CONSTANT),
       Map.entry("eu.jsentinel.jcustos.authentication.assurance.AmrValues#INHERENCE", CONSTANT),
       Map.entry("eu.jsentinel.jcustos.authentication.assurance.AmrValues#REGISTERED", CONSTANT),
+      // SC110: count and log throttle of an unresolvable session policy at the session bound
+      Map.entry("eu.jsentinel.jcustos.session.SessionEvictionOrder#UNRESOLVED", "SC110 count and "
+          + "log throttle of an unresolvable session policy at the session-store bound: a "
+          + "JVM-wide diagnostic, not configuration, so a reset must not hide earlier failures"),
       Map.entry("eu.jsentinel.jcustos.authentication.TokenService#REPORTED_NOT_ATOMIC",
           WARN_ONCE_LEGACY_STORE),
       Map.entry(
