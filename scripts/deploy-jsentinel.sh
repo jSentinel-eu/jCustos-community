@@ -124,13 +124,18 @@
 #                       jsentinel-release.manifest.txt, "<sha256>  <path>");
 #                       every file and its .asc must have the SHA-256 it lists.
 #   --compare <base URL>
-#                       With --verify-published only: fetches POM, jar and
-#                       SBOM of every module from a second repository as well,
-#                       for example https://repo.maven.apache.org/maven2, and
-#                       fails for every file whose bytes differ (SHA-256) or
-#                       that is missing there. The base URL has to use https://
-#                       (plain http:// only on the loopback interface). The .asc files are not compared;
-#                       they differ between two signing runs.
+#                       With --verify-published only: fetches every file it
+#                       checks - POM, jar, sources, Javadoc and both SBOM
+#                       formats of every module - from a second repository as
+#                       well, for example https://repo.maven.apache.org/maven2,
+#                       and fails for every file whose bytes differ (SHA-256)
+#                       or that is missing there. The reproducibility stage of
+#                       scripts/gate.sh compares jars and SBOMs only, so a
+#                       sources or Javadoc jar that differs between the two
+#                       builds shows here first. The base URL has to use
+#                       https:// (plain http:// only on the loopback
+#                       interface). The .asc files are not compared; they
+#                       differ between two signing runs.
 #   --check-log         Uploads nothing. Repeats the check of a deploy log:
 #                       every uploaded file needs an uploaded .asc, and no test
 #                       artefact may have been uploaded.

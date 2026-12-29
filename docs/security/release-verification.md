@@ -197,7 +197,10 @@ checks that: it verifies the signatures on `repo.jsentinel.eu` and fails for
 every POM, jar, sources or Javadoc jar or SBOM whose SHA-256 differs from the
 copy on Central, or that Central does not serve (decision SC159-D1). The signature files differ between
 the two because they are made in separate runs; both verify against the same
-key.
+key. The reproducibility stage of `scripts/gate.sh` compares jars and SBOMs
+only, so a sources or Javadoc jar that differs between the two builds - a time
+stamp, another tool version - is first reported by `--compare`: a failure
+there for such a file is a gap in reproducibility, not an error of the script.
 
 ## Using the SBOM
 

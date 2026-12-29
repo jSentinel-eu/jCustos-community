@@ -30,6 +30,9 @@ analysis 2026-12-22):
          in a shared temporary directory, and the gate finds such names;
   SC161  the ClickUp download script is gone and its output path is ignored;
   SC162  MAVEN_REPO_CENTRAL is refused like the other option variables.
+  RF15   the usage text, the release notes and FEATURES.md name every kind of
+         file --compare compares (jc_published_suffixes), not "POM, jar and
+         SBOM" only.
 
 The scripts run as separate processes with bash, against a throw-away copy of
 scripts/ and the root POM where they would write or need a release version.
@@ -480,7 +483,7 @@ class ReleaseSourceTest(Workspace):
 
 
 class CompareTest(Workspace):
-    """SC159: --verify-published --compare."""
+    """SC159: --verify-published --compare; RF15: its documentation names every kind of file it compares."""
 
     @unittest.skipUnless(tools("bash", "curl", "shasum"), "needs bash, curl and shasum")
     def test_the_comparison_reports_same_different_and_missing_files(self):
@@ -539,6 +542,35 @@ class CompareTest(Workspace):
         self.assertEqual(64, run.returncode, run.stdout + run.stderr)
         self.assertIn("JCUSTOS_VERIFY_BASE_URL must be an https:// URL", run.stderr)
         self.assertNotIn("Verifying", run.stdout)
+
+    def test_the_documentation_of_compare_names_every_kind_of_file_it_compares(self):
+        # RF15: since SC168 --compare covers every published kind of file; the usage text, the release
+        # notes and FEATURES.md said "POM, jar and SBOM", so a differing Javadoc jar looked like a bug.
+        suffixes = library('jc_published_suffixes jCustos-core', clean_environment(self.home))
+        self.assertEqual(0, suffixes.returncode, suffixes.stderr)
+        self.assertEqual([".pom", ".jar", "-sources.jar", "-javadoc.jar", "-cyclonedx.json", "-cyclonedx.xml"],
+                         suffixes.stdout.split())
+        run = subprocess.run(["bash", str(REPOSITORY / "scripts" / "deploy-jsentinel.sh"), "--help"],
+                             capture_output=True, text=True, timeout=60, env=clean_environment(self.home))
+        self.assertEqual(0, run.returncode, run.stderr)
+        usage = re.search(r"(?ms)^  --compare <base URL>\n(.*?)^  --", run.stdout)
+        self.assertIsNotNone(usage, run.stdout)
+        usage_text = " ".join(usage.group(1).split())
+        notes = (REPOSITORY / "RELEASE-NOTES-00.87.00.md").read_text(encoding="utf-8")
+        notes_row = next(line for line in notes.splitlines() if line.startswith("| `--verify-published --compare"))
+        features = (REPOSITORY / "FEATURES.md").read_text(encoding="utf-8")
+        features_row = next(line for line in features.splitlines()
+                            if line.startswith("| `deploy-jsentinel.sh --verify-published <version> --compare"))
+        for name, text, words in (
+                ("usage", usage_text, ("POM", "jar", "sources", "Javadoc", "both SBOM formats")),
+                ("release notes", notes_row, ("POM", "jar", "sources", "Javadoc", "both SBOM formats")),
+                ("FEATURES.md", features_row, ("POM", "Jar", "Sources-Jar", "Javadoc-Jar", "-cyclonedx.json",
+                                               "-cyclonedx.xml"))):
+            with self.subTest(document=name):
+                self.assertNotIn("POM, jar and SBOM", text)
+                self.assertNotIn("POM, Jar und SBOM", text)
+                for word in words:
+                    self.assertIn(word, text)
 
 
 class TemporaryNameTest(Workspace):

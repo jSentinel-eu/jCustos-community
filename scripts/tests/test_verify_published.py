@@ -28,6 +28,9 @@ jCustos-bom/pom.xml and every real release failed after its upload. The
 jCustos-bom cases model that with a consumer POM whose bytes differ from the
 source POM.
 
+RF15: --compare compares every kind of file the check fetches with the copy in
+a second repository; a Javadoc jar that differs there alone fails the run.
+
 Run: python3 -I -B -m unittest discover -s scripts/tests -t scripts/tests
 """
 import hashlib
@@ -337,6 +340,30 @@ class VerifyPublishedTest(unittest.TestCase):
         failures, output = self.verify("0.0.2")
         self.assertEqual(1, failures, output)
         self.assertIn("the Javadoc title does not name version 0.0.2", output)
+
+    def test_i_compare_fails_for_a_javadoc_jar_that_differs_in_the_second_repository(self):
+        # RF15: --compare covers every kind of file the check fetches, not only POM, jar and SBOM. A Javadoc
+        # jar of a second build (another time stamp, another tool version) is a gap in reproducibility.
+        files = release_files("0.0.2")
+        self.publish("0.0.2", files)
+        second = self.directory / "second"
+        target = second / GROUP_PATH / MODULE / "0.0.2"
+        target.mkdir(parents=True)
+        copies = dict(files, **{"-javadoc.jar": release_files("0.0.2", variant="second build")["-javadoc.jar"]})
+        for suffix, data in copies.items():
+            (target / f"{MODULE}-0.0.2{suffix}").write_bytes(data)
+        server = serve(second)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        compare = f"http://127.0.0.1:{server.server_address[1]}"
+        failures, output = self.shell(f'JC_DRY_RUN=true; jc_verify_published "0.0.2" "{MODULE}" "" "" "{compare}"; '
+                                      'printf "failures=%s\\n" "$JC_CHECK_FAILURES"')
+        self.assertEqual(1, failures, output)
+        self.assertIn(f"[FAIL] different bytes: {MODULE}-0.0.2-javadoc.jar", output)
+        for suffix in SUFFIXES:
+            if suffix != "-javadoc.jar":
+                self.assertIn(f"[ok]   same bytes: {MODULE}-0.0.2{suffix}", output)
+        self.assertIn(f"{len(SUFFIXES)} files compared byte for byte with {compare}.", output)
 
 
 class UsageTest(unittest.TestCase):
