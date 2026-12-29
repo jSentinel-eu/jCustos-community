@@ -37,6 +37,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -50,9 +51,11 @@ import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
+import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -77,8 +80,15 @@ import java.util.TreeMap;
  * 00.87.00).</strong> {@link #save} writes a temporary file with a random
  * name and owner-only permissions next to the profile, forces it to the
  * device and moves it over the profile in one atomic step; missing parent
- * directories are created owner-only. A symbolic link or another
- * non-regular entry at the profile path is refused. {@link #load} reads the
+ * directories are created owner-only. The temporary file is created new
+ * without following a link ({@code CREATE_NEW, NOFOLLOW_LINKS}) and written
+ * through the very channel that created it, never opened again by its name;
+ * its identity ({@code fileKey}) and size are compared with the written file
+ * before and after the move. Should another entry - a symbolic link swapped
+ * in by another account - stand at its name or at the profile path
+ * afterwards, {@link #save} is refused instead of reporting success, and
+ * the file the link points to is never written (RF06). A symbolic link or
+ * another non-regular entry at the profile path is refused. {@link #load} reads the
  * profile only when nobody but the user the process runs as can have
  * written it: the entry is judged without following a symbolic link, it
  * must be a regular file with a single name (where the filesystem reports
@@ -102,8 +112,13 @@ import java.util.TreeMap;
  * In a directory that group or others may write and that has no sticky bit,
  * another account that wins a tight race twice - swapping the file before
  * the open and back before the comparison - can have a foreign file read.
- * The single-file mode of {@code PepperSourceFiles} shares this limit. Keep
- * the profile in a directory only the process user can write.</p>
+ * The single-file mode of {@code PepperSourceFiles} shares this limit.
+ * {@link #save} does not judge the directory either: there another account
+ * can still delete or replace the profile and its temporary file, which
+ * makes the save fail or puts its own file in place - one that
+ * {@link #load} then refuses unless it belongs to the process user - but it
+ * cannot have a file of the process user overwritten. Keep the profile in a
+ * directory only the process user can write.</p>
  *
  * <p>Up to and including 00.86.00 {@link #save} wrote through the fixed name
  * {@code <profile>.tmp} with a writer that followed a symbolic link there:
@@ -147,8 +162,19 @@ public final class CalibrationProfileStore {
   private static final String UNIX_VIEW = "unix";
   private static final String OWNER_ONLY_FILE = "rw-------";
   private static final String OWNER_ONLY_DIRECTORY = "rwx------";
+  private static final int TEMPORARY_ATTEMPTS = 8;
+  private static final int TEMPORARY_NAME_BYTES = 16;
+  private static final SecureRandom RANDOM = new SecureRandom();
+
+  private final FileSteps steps;
 
   public CalibrationProfileStore() {
+    this(FileSteps.SYSTEM);
+  }
+
+  /** A store whose file-system steps a test watches or races against. */
+  CalibrationProfileStore(FileSteps steps) {
+    this.steps = Objects.requireNonNull(steps, "steps");
   }
 
   /**
@@ -161,7 +187,9 @@ public final class CalibrationProfileStore {
    * @param profile the profile; non-null
    * @param path    the profile file; non-null
    * @throws IllegalStateException    when {@code path} is a symbolic link or no
-   *                                  regular file (message starts with
+   *                                  regular file, or when the temporary file
+   *                                  or the profile was replaced while it was
+   *                                  written (message starts with
    *                                  {@value #REFUSED_CODE})
    * @throws IllegalArgumentException when a parameter value is no integer
    * @throws UncheckedIOException     when the file cannot be written
@@ -301,28 +329,53 @@ public final class CalibrationProfileStore {
     }
   }
 
-  private static void write(String content, Path target, Path parent, boolean posix)
+  private void write(String content, Path target, Path parent, boolean posix)
       throws IOException {
+    if (parent == null) {
+      throw new IllegalStateException(REFUSED_CODE + ": " + target + " has no parent directory");
+    }
     FileAttribute<?>[] ownerOnly = posix
         ? new FileAttribute<?>[]{PosixFilePermissions.asFileAttribute(
             PosixFilePermissions.fromString(OWNER_ONLY_FILE))}
         : new FileAttribute<?>[0];
-    // a random name created with CREATE_NEW: no planted link can be followed (CWE-59, CWE-377)
-    Path temporary = Files.createTempFile(parent, "." + target.getFileName() + ".",
-        TEMPORARY_SUFFIX, ownerOnly);
+    Path temporary = null;
+    FileChannel created = null;
+    // RF06 (SC036, CWE-59, CWE-377): a random name, created new and never through a link, and
+    // written through the very channel that created it - never opened again by its name
+    for (int attempt = 1; created == null; attempt++) {
+      Path candidate = parent.resolve("." + target.getFileName() + "." + randomName()
+          + TEMPORARY_SUFFIX);
+      try {
+        created = FileChannel.open(candidate, Set.of(StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS), ownerOnly);
+        temporary = candidate;
+      } catch (FileAlreadyExistsException taken) {
+        if (attempt >= TEMPORARY_ATTEMPTS) {
+          throw taken;
+        }
+      }
+    }
     boolean moved = false;
     try {
-      try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE,
-          StandardOpenOption.TRUNCATE_EXISTING)) {
-        ByteBuffer bytes = StandardCharsets.UTF_8.encode(content);
+      ByteBuffer bytes = StandardCharsets.UTF_8.encode(content);
+      long size = bytes.remaining();
+      BasicFileAttributes written;
+      try (FileChannel channel = created) {
+        written = Files.readAttributes(temporary, BasicFileAttributes.class,
+            LinkOption.NOFOLLOW_LINKS);
+        steps.afterCreate(temporary);
         while (bytes.hasRemaining()) {
           channel.write(bytes);
         }
         channel.force(true);
       }
+      // RF06: only the file written here is moved into place
+      if (!isWritten(temporary, written, size)) {
+        throw replaced(target, "its temporary file " + temporary + " was replaced while it was"
+            + " written");
+      }
       try {
-        Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE,
-            StandardCopyOption.REPLACE_EXISTING);
+        steps.moveAtomically(temporary, target);
       } catch (AtomicMoveNotSupportedException notAtomic) {
         // no fallback to a plain move: a crash during one could leave no profile at all
         HasLogger.staticLogger().warn("{}: {} is not written because its file system cannot"
@@ -330,7 +383,11 @@ public final class CalibrationProfileStore {
         throw notAtomic;
       }
       moved = true;
-      if (posix && parent != null) {
+      if (!isWritten(target, written, size)) {
+        // the move installed another entry than the file written here: never report success
+        throw replaced(target, "it was replaced while it was written");
+      }
+      if (posix) {
         // the move is in the directory entry: without this a crash can bring the old file back
         try (FileChannel directory = FileChannel.open(parent, StandardOpenOption.READ)) {
           directory.force(true);
@@ -338,6 +395,7 @@ public final class CalibrationProfileStore {
       }
     } finally {
       if (!moved) {
+        // deleteIfExists removes a link swapped in at the name, never the file it points to
         try {
           Files.deleteIfExists(temporary);
         } catch (IOException cleanUpFailure) {
@@ -346,6 +404,38 @@ public final class CalibrationProfileStore {
         }
       }
     }
+  }
+
+  private static IllegalStateException replaced(Path target, String why) {
+    HasLogger.staticLogger().warn("{}: {} is not saved because {}; another account may write"
+        + " its directory", REFUSED_CODE, target, why);
+    return new IllegalStateException(REFUSED_CODE + ": " + target + " is not saved because "
+        + why);
+  }
+
+  /**
+   * Whether {@code path} is the regular file whose attributes were taken when it was created,
+   * now of {@code size} bytes; without a file key the type and the size decide.
+   */
+  private static boolean isWritten(Path path, BasicFileAttributes written, long size)
+      throws IOException {
+    BasicFileAttributes now;
+    try {
+      now = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    } catch (NoSuchFileException gone) {
+      return false;
+    }
+    if (!written.isRegularFile() || !now.isRegularFile() || now.size() != size) {
+      return false;
+    }
+    return written.fileKey() == null || written.fileKey().equals(now.fileKey());
+  }
+
+  /** A random part of a temporary file name, 128 bits in base64url. */
+  private static String randomName() {
+    byte[] random = new byte[TEMPORARY_NAME_BYTES];
+    RANDOM.nextBytes(random);
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(random);
   }
 
   // ---------------------------------------------------------------------------------------
@@ -523,6 +613,39 @@ public final class CalibrationProfileStore {
     } catch (NumberFormatException e) {
       throw new IllegalArgumentException(
           "calibration property is not a long: " + key);
+    }
+  }
+
+  /**
+   * The file-system steps of {@link #save} that a test races against. The production steps are
+   * {@link #SYSTEM}.
+   */
+  interface FileSteps {
+
+    /** The steps of the file system the path belongs to. */
+    FileSteps SYSTEM = new FileSteps() {
+    };
+
+    /**
+     * Runs between the creation of the temporary file and the first write to it; nothing in
+     * production. A test swaps the file for a symbolic link here to show that the write stays
+     * bound to the file that was created.
+     *
+     * @param temporary the temporary file just created
+     * @throws IOException when the step fails
+     */
+    default void afterCreate(Path temporary) throws IOException {
+    }
+
+    /**
+     * Replaces {@code target} by {@code source} in one atomic step.
+     *
+     * @throws AtomicMoveNotSupportedException when the file system cannot
+     * @throws IOException                     when the move fails
+     */
+    default void moveAtomically(Path source, Path target) throws IOException {
+      Files.move(source, target, StandardCopyOption.ATOMIC_MOVE,
+          StandardCopyOption.REPLACE_EXISTING);
     }
   }
 }

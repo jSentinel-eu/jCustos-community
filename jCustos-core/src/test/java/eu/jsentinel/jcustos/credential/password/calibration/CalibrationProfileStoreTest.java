@@ -220,6 +220,56 @@ class CalibrationProfileStoreTest {
     }
 
     @Test
+    @DisplayName("a link swapped in for the temporary file after its creation is not followed (RF06)")
+    void linkSwappedInForTheTemporaryFileIsNotFollowed(@TempDir Path dir) throws Exception {
+      // deleting the open temporary file is a POSIX file-system behaviour
+      assumeTrue(posix());
+      Path sentinel = dir.resolve("sentinel.txt");
+      Files.writeString(sentinel, "ORIGINAL");
+      Path profile = dir.resolve("kdf.properties");
+      CalibrationProfileStore racing = new CalibrationProfileStore(
+          new CalibrationProfileStore.FileSteps() {
+            @Override
+            public void afterCreate(Path temporary) throws IOException {
+              // the race of another account that may write the directory
+              Files.delete(temporary);
+              Files.createSymbolicLink(temporary, sentinel);
+            }
+          });
+
+      assertRefused(() -> racing.save(sampleProfile(), profile));
+
+      assertEquals("ORIGINAL", Files.readString(sentinel));
+      assertFalse(Files.exists(profile, LinkOption.NOFOLLOW_LINKS));
+      try (Stream<Path> entries = Files.list(dir)) {
+        assertEquals(List.of(sentinel.getFileName()),
+            entries.map(Path::getFileName).toList(),
+            "the swapped-in link is removed, the file it points to stays");
+      }
+    }
+
+    @Test
+    @DisplayName("a profile replaced right after the move is not reported as saved (RF06)")
+    void profileReplacedAfterTheMoveIsRefused(@TempDir Path dir) throws Exception {
+      Path sentinel = dir.resolve("sentinel.txt");
+      Files.writeString(sentinel, "ORIGINAL");
+      Path profile = dir.resolve("kdf.properties");
+      CalibrationProfileStore racing = new CalibrationProfileStore(
+          new CalibrationProfileStore.FileSteps() {
+            @Override
+            public void moveAtomically(Path source, Path target) throws IOException {
+              CalibrationProfileStore.FileSteps.SYSTEM.moveAtomically(source, target);
+              Files.delete(target);
+              Files.createSymbolicLink(target, sentinel);
+            }
+          });
+
+      assertRefused(() -> racing.save(sampleProfile(), profile));
+
+      assertEquals("ORIGINAL", Files.readString(sentinel));
+    }
+
+    @Test
     @DisplayName("a successful save leaves no temporary file behind")
     void noTemporaryFilesRemain(@TempDir Path dir) throws Exception {
       Path profile = dir.resolve("kdf.properties");

@@ -1594,8 +1594,9 @@ Headlines:
   policy-version / format-version rejection lists, operator-driven
   `Pbkdf2ParameterCalibrator` with reproducible persisted profiles
   (since 00.87.00, SC036, `CalibrationProfileStore` writes them owner-only
-  through a random temporary file and an atomic move, refuses a symbolic
-  link at the profile path, and loads only a regular file of the process
+  through a random temporary file it writes through the channel that
+  created it and an atomic move, refuses a symbolic link at the profile
+  path or swapped in during the save (RF06), and loads only a regular file of the process
   user that group and others cannot write, at most 16 KiB, integer
   parameters only; check a loaded profile with
   `CalibrationProfile.requireWithin(minimum, maximum)`),
