@@ -106,6 +106,13 @@ public interface CredentialBootstrap {
    * {@code PasswordHasher} that {@code .pbkdf2Defaults()} also sets is never
    * peppered.
    *
+   * <p>Since 00.87.00 (SC171) {@code .modern()} or {@code .pbkdf2Defaults()}
+   * without this call is reported as {@code credentials/no-pepper} (INFO in the
+   * development modes, WARNING in PRODUCTION and STRICT; the start is never
+   * refused): the pipeline writes every hash without the secret salt of ASVS
+   * 4.0.3 V2.4.5. Passing {@code NoOpPepperService.INSTANCE} here is the
+   * deliberate opt-out and silences it.</p>
+   *
    * @param service the pepper keys, for example a
    *                {@code KeyStorePepperService} or a {@code FilePepperService}
    */

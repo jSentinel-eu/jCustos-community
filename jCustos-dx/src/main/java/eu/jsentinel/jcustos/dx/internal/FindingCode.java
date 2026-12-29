@@ -301,6 +301,16 @@ public enum FindingCode {
       GateClass.UNSAFE),
   /** JS-SEC-073: {@code .passwordReset(...)} is recorded, but nothing consumes it. */
   CREDENTIAL_RESET_RECORDED_NOT_WIRED("dx/credential-reset-recorded-not-wired", GateClass.UNSAFE),
+  /**
+   * SC171 (CWE-916): {@code .modern()} or {@code .pbkdf2Defaults()} builds the password pipeline
+   * without {@code .pepper(...)}, so every hash is written without the secret salt of ASVS 4.0.3
+   * V2.4.5. Running without a pepper is allowed, so the finding never refuses the start; an
+   * explicit {@code .pepper(NoOpPepperService.INSTANCE)} is the deliberate opt-out and stays
+   * silent, as does a pipeline handed over through {@code .hashing(...)}.
+   *
+   * @since 00.87.00
+   */
+  CREDENTIALS_NO_PEPPER("credentials/no-pepper", GateClass.PRODUCTION_NOTICE),
   /** A composed pepper whose active key does not resolve. */
   CREDENTIALS_PEPPER_ACTIVE_KEY_UNRESOLVABLE("credentials/pepper-active-key-unresolvable",
       GateClass.FATAL),

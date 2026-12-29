@@ -159,6 +159,7 @@ class FindingCodeGateTableTest {
         "dx/credential-change-recorded-not-wired", "WWWE");
     row(FindingCode.CREDENTIAL_RESET_RECORDED_NOT_WIRED, "dx/credential-reset-recorded-not-wired",
         "WWWE");
+    row(FindingCode.CREDENTIALS_NO_PEPPER, "credentials/no-pepper", "IIWW");
     row(FindingCode.CREDENTIALS_PEPPER_ACTIVE_KEY_UNRESOLVABLE,
         "credentials/pepper-active-key-unresolvable", "EEEE");
     row(FindingCode.CREDENTIALS_KDF_BUDGET_EXCEEDS_HEAP, "credentials/kdf-budget-exceeds-heap",

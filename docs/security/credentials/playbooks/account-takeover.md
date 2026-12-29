@@ -1,6 +1,6 @@
 # Playbook — Account Takeover and Off-boarding
 
-Status: draft — V00.84.30
+Status: V00.84.30, updated V00.87.00 (SC169: second factors)
 CWE: CWE-613 (Insufficient Session Expiration), CWE-284 (Improper
 Access Control), CWE-640 (Weak Password Recovery Mechanism)
 
@@ -32,6 +32,14 @@ One or more of:
   (`TokenService`, e.g. via `.refreshTokens(...)` in the DX
   bootstrap), API keys (`ApiKeyAuthenticationService` over an
   `ApiKeyStore`), password-reset links (`PasswordResetService`).
+- Since 00.86.00 the account may also hold factors an attacker can
+  enrol himself during the takeover - a password sign-in is a fresh
+  enough proof (`FreshProofCheck`): security keys and passkeys
+  (`WebAuthnCredentialStore`, administered through
+  `SecurityKeyAdministration`), a TOTP credential
+  (`TotpAdministration`) and recovery codes (`RecoveryCodeService`).
+  **A status change and a password reset remove none of these**; step
+  3a does.
 - If it embeds the enterprise OAuth 2.1 authorisation server
   (`jCustos-oauth2-server`): its grants and refresh tokens, which MCP
   clients such as Claude and ChatGPT renew for up to 30 days. The
@@ -60,6 +68,23 @@ of the change when they are wired for it:
 | Enterprise authorisation server: `CredentialChangeListener.composite(revokingListener, server.credentialChangeListener(personOf))` | since 00.87.00 (SC023): every grant of the person ends on every cause - also a password reset, a TOTP or security-key reset after which the account returns to `ACTIVE`, and the status changes above - with `GrantRevocationReason.CREDENTIAL_CHANGED`; a code or sign-in begun before the change creates no grant. A failure of the revocation fails the composite, and with it the fail-closed flows |
 | Enterprise authorisation server: `Builder.personGate(PersonGate.fromSignInGate(new CredentialStatusSignInGate(store), tenant, subject))` | since 00.87.00 (SC025): a refresh or code exchange for an account whose status blocks sign-in revokes the grant (`PERSON_INACTIVE`, `invalid_grant`); an unreadable credential store answers `503` and revokes nothing (RF04) |
 | `ApiKeyAuthenticationService.withSignInGate(CredentialStatusSignInGate)` | since 00.87.00 (SC007): a key of an account whose status blocks sign-in is denied (`ApiKeyDenied` reason `AccountInactive`), without revoking it - also while the account is `MUST_CHANGE` or `RESET_PENDING`, until it is active again; an unreadable credential store refuses the key without the audit (RF04). The DX bootstrap warns about `.apiKeys(service)` without a gate (`dx/api-keys-without-account-check`) |
+
+**Second factors stay enrolled.** No row of the table removes a
+security key, a passkey, a TOTP credential or a recovery code.
+`SubjectSignInGate` refuses them only while the status blocks sign-in.
+Once the account is `ACTIVE` again - step 4 returns it there when the
+reset link is consumed - a passkey the attacker registered signs the
+account in without any password wherever the account rule allows the
+passwordless mode (`SecurityKeyMode.PASSWORDLESS`, or `EITHER`, the
+default for optional roles and the recommendation for administrators;
+over REST a request without `interimToken`). A TOTP credential the
+attacker enrolled locks the owner out, because the account then asks
+for a code only the attacker holds, and keeps the attacker ready for
+the next leaked password; the shipped adapters accept TOTP codes and
+recovery codes only after the password. An application that wires
+`RecoveryCodeService.redeem` after the user name alone (the
+passwordless mode of its contract) gives the attacker's recovery codes
+a direct way back.
 
 `MUST_CHANGE` and `RESET_PENDING` revoke nothing: the first still lets
 the owner sign in to change the password, the second is set by an
@@ -144,7 +169,53 @@ step 2 reported a failure, revokes explicitly through its admin path:
 
 Revoking twice is harmless; the security version then rises by two.
 
+### 3a. Remove what the attacker enrolled
+
+Always after `COMPROMISED`, and **before** the reset link of step 4 is
+consumed - consuming it returns the account to `ACTIVE`. Recommended
+after `DISABLED` (off-boarding) as well. The administration calls
+below follow the four-eyes rule (an administrator never resets their
+own account), need a fresh second-factor proof in the administrator's
+session and a reason - give the incident id.
+
+- **Security keys and passkeys:** document the incident with
+  `SecurityKeyAdministration.overview(tenant, subject)`, then always
+  `resetKeys(tenant, subject, action)` - through
+  `AdministrationEndpoints` (REST) or `SecurityKeyAdministrationView`
+  (Vaadin). Sorting out single "unknown" keys with `removeKey` is not
+  reliable after a takeover: a key the attacker registered in the
+  owner's session cannot be told from one of the owner's own.
+  `resetKeys` removes every key, retires the recovery codes, revokes
+  sessions, tokens and step-up assurances (RF01) and issues an
+  enrolment link. The redemption of that link does not read the
+  account status: hand it to the verified owner out of band only.
+- **TOTP:** `TotpAdministration.reset(tenant, subject, action)` -
+  through `TotpRestHandler` (`POST /admin/second-factors/totp/reset`)
+  or `TotpAdministrationView`. `NotEnrolled` is an acceptable outcome;
+  the sessions are revoked all the same. The service needs
+  `withChangeListener(RevokingCredentialChangeListener)`, otherwise it
+  answers `Unavailable` and changes nothing.
+- **Recovery codes:** an account with security keys has them retired
+  by `resetKeys`. `TotpAdministration.reset` leaves them alone; for an
+  account with TOTP only call `RecoveryCodeService.retireAll(tenant,
+  subject)` from the application's admin path - there is no
+  administration endpoint for it. `remaining(tenant, subject)` is `0`
+  afterwards.
+- **API keys:** revoked by the listener with `Builder.apiKeys(...)`
+  (step 2); otherwise by hand as in step 3 - `ApiKeyStore.revoke` for
+  every active record of `ApiKeyStore.listBySubject(tenant, subject)`.
+- **Grants of the enterprise authorisation server:** ended by the
+  server's adapter in the composite listener (table above); otherwise
+  `OAuth2AuthorizationServer.revokeGrantsOf(personId)` as in step 3.
+- **Step-up assurances** of old sessions are orphaned once the security
+  version rises and are cleaned up with `Builder.stepUp(...)` (SC046);
+  they are housekeeping, not a way back.
+
 ### 4. Restore the account
+
+Only after step 3a: consuming the reset link returns a `COMPROMISED`
+account to `ACTIVE`, and from then on every factor still enrolled
+signs it in.
 
 - `COMPROMISED`: the owner or an operator requests a new reset link;
   consuming it writes a new secret and returns the account to
@@ -153,12 +224,18 @@ Revoking twice is harmless; the security version then rises by two.
 - `DISABLED`: re-enable with `transition(user, DISABLED, ACTIVE, ...)`
   or, safer, `DISABLED -> MUST_CHANGE`. Links requested before the
   account was disabled stay dead when a reset store is wired.
+- Afterwards the owner enrols the security keys again through the
+  enrolment link of `resetKeys`, sets up TOTP again and generates new
+  recovery codes (`RecoveryCodeService.regenerate`).
 
 ## Rollback boundary
 
 - The status change is reversible through the lifecycle state machine.
 - The revocation is **not**: revoked tokens and drifted sessions stay
   invalid, the owner signs in again after the account is restored.
+- Removed security keys and passkeys, reset TOTP credentials, retired
+  recovery codes, revoked API keys and ended grants do not come back;
+  the owner enrols or issues them again.
 
 ## Operator checklist
 
@@ -170,6 +247,14 @@ Revoking twice is harmless; the security version then rises by two.
 - [ ] `Report.revocationFailures()` is `0`, or the failed accounts were
       revoked by hand (step 3).
 - [ ] Open reset links retired (`DISABLED`, `COMPROMISED`).
+- [ ] Security keys and passkeys reset (`resetKeys`), enrolment link
+      handed to the verified owner out of band (step 3a).
+- [ ] TOTP reset (`TotpAdministration.reset`).
+- [ ] Recovery codes retired (`resetKeys`, or `retireAll` for an
+      account with TOTP only).
+- [ ] API keys of the account revoked.
+- [ ] Authorisation-server grants of the person revoked (enterprise).
+- [ ] Account returned to `ACTIVE` only after these steps.
 - [ ] Post-incident review with `audit-review-checklist.md`.
 
 ## What the framework does not do
@@ -183,6 +268,11 @@ Revoking twice is harmless; the security version then rises by two.
   has to be composed with it (see the table above). Access tokens the
   server's clients already hold end only when the product's
   `AccessTokenIssuer` drops them in `grantRevoked`.
+- It does **not** remove security keys, passkeys, TOTP credentials or
+  recovery codes on a status change or a password reset; an attacker
+  who enrolled one during the takeover keeps it until step 3a. API keys
+  and authorisation-server grants end only with the wiring of the
+  table above, or by hand (step 3).
 - It does **not** end sessions that are not version-checked; an
   adapter without the version check keeps such a session until it
   expires or is invalidated through the session store.

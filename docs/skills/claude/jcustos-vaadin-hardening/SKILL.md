@@ -403,7 +403,11 @@ pass `otherSecondFactors(OtherSecondFactors.totp(totpStore))` to the
 ceremony service builder when TOTP is offered. Without that
 wiring, call `VersionBumper.bump(user)` after the status change and revoke
 the tokens by hand - see
-`docs/security/credentials/playbooks/account-takeover.md`.
+`docs/security/credentials/playbooks/account-takeover.md`. Neither a status
+change nor a password reset removes security keys, passkeys, TOTP or
+recovery codes the attacker enrolled: reset the second factors and revoke
+API keys and grants (step 3a of the playbook) before the account returns
+to `ACTIVE`.
 
 ### Sign out everywhere
 

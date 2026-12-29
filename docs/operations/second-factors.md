@@ -195,8 +195,9 @@ again; re-sealing alone does not help, because the secret itself is known.
 
 ## Recovery codes
 
-Recovery codes need no keys of their own: they are hashed with the password pipeline (pepper and
-KDF), labelled `RECOVERY_CODE`. Roles with a hardware requirement have none (decision WebAuthn-5);
+Recovery codes need no keys of their own: they are hashed with the password pipeline (salted KDF,
+and the pepper when the pipeline is built with one - every factory defaults to no pepper, SC171),
+labelled `RECOVERY_CODE`. Roles with a hardware requirement have none (decision WebAuthn-5);
 for them the administrative reset and the emergency access remain. The number per generation is
 `jcustos.webauthn.recovery-code-count`. A pepper rotation needs no action for the codes: like
 passwords, they stay verifiable as long as the retired pepper key is kept.
@@ -479,6 +480,17 @@ tenants. The lockout view and the REST administration list each lockout under it
 only the lockout of the tenant given; an address lockout is listed under `default`. Adapters that
 ask whether the TOTP path is locked use `TotpVerificationService.lockout(tenant, attempt)`; the
 variant without a tenant is deprecated. Installations with one tenant are unchanged.
+
+## After an account takeover
+
+A status change (`COMPROMISED`, `DISABLED`, `LOCKED`) and a password reset remove no second
+factor. A passkey, a TOTP credential or recovery codes that an attacker enrolled with the stolen
+password stay enrolled; a passkey signs the account in again without the password as soon as the
+account is `ACTIVE` and its rule allows the passwordless mode (`PASSWORDLESS`, `EITHER`). Before the
+account returns to `ACTIVE`, reset its security keys (`resetKeys`, which also retires the recovery
+codes and issues an enrolment link for the owner) and its TOTP (`TotpAdministration.reset`), and
+retire the recovery codes of an account with TOTP only (`RecoveryCodeService.retireAll`) - step 3a
+of `docs/security/credentials/playbooks/account-takeover.md` (SC169).
 
 ## Known limits
 

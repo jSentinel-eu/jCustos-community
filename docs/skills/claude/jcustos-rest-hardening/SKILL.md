@@ -196,7 +196,11 @@ uses `PasswordResetService`: open reset links are then retired after
 re-enabled. Incident steps, including revoking by hand
 (`JCustosVersionStore.increment`, `StoreBackedRememberMeService.revokeAll`,
 `TokenService.revokeAll`, `ResetTokenStore.retireOpenTokens`), are in the
-playbook `docs/security/credentials/playbooks/account-takeover.md`.
+playbook `docs/security/credentials/playbooks/account-takeover.md`. Neither a
+status change nor a password reset removes security keys, passkeys, TOTP or
+recovery codes the attacker enrolled: reset the second factors and revoke
+API keys and grants (step 3a of the playbook) before the account returns
+to `ACTIVE`.
 
 **Password change and reset are audited (SB23).** Since 00.84.30
 `PasswordChangeService` publishes `PasswordChanged` or

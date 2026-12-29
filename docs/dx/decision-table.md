@@ -68,6 +68,12 @@
   `.modern().pepper(p)` or `.pbkdf2Defaults().pepper(p)` (composed since
   00.84.00), or build the instance with the pepper
   (`BouncyCastleHashingServices.modern(policy, limiter, pepper)`).
+- Don't leave `.modern()` or `.pbkdf2Defaults()` without `.pepper(...)` in
+  production unawares: since 00.87.00 the bootstrap reports
+  `credentials/no-pepper` (WARNING in PRODUCTION and STRICT, INFO otherwise;
+  the start is never refused, SC171). Add `.pepper(p)` with its key kept
+  apart from the hashes, or opt out deliberately with
+  `.pepper(NoOpPepperService.INSTANCE)`.
 - Don't run `.modern()` (Argon2id, 64 MiB per derivation) on a heap sized
   for PBKDF2. Since 00.84.30 the KDF limiter bounds the memory of
   concurrent derivations to half of the heap (SB21): on 512 MiB it runs

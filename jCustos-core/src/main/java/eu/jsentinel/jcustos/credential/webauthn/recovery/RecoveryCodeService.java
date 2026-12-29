@@ -87,8 +87,11 @@ public interface RecoveryCodeService {
 
   /**
    * Retires every open code of the account - for the administrative reset (Architecture 5.8),
-   * the redemption of an emergency enrolment link (SC040, since 00.87.00) or when the account is
-   * locked. Not audited here; the caller audits what caused it.
+   * the redemption of an emergency enrolment link (SC040, since 00.87.00), or by the
+   * application's admin path after an account takeover (step 3a of the playbook
+   * {@code account-takeover.md}, SC169). No status change calls it: an account that is locked,
+   * disabled or compromised keeps its codes until this method or a security-key reset retires
+   * them. Not audited here; the caller audits what caused it.
    *
    * @param tenant  the tenant; non-null
    * @param subject the account; non-null

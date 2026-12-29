@@ -324,6 +324,98 @@ class CredentialBootstrapTest {
         .anyMatch(w -> w.code().startsWith("credentials/pepper")), verifyOnly.warnings().toString());
   }
 
+  private static List<JCustosBootstrapWarning> noPepper(JCustosRuntime runtime) {
+    return runtime.warnings().stream()
+        .filter(w -> "credentials/no-pepper".equals(w.code()))
+        .toList();
+  }
+
+  @Test
+  @DisplayName("SC171: .pbkdf2Defaults() without .pepper(...) reports credentials/no-pepper, WARNING in PRODUCTION")
+  void pbkdf2DefaultsWithoutPepperIsReported() {
+    JCustosRuntime production = new TestBootstrap()
+        .credentials(c -> c.pbkdf2Defaults())
+        .mode(JCustosBootstrapMode.PRODUCTION)
+        .install();
+    List<JCustosBootstrapWarning> findings = noPepper(production);
+    assertEquals(1, findings.size(), production.warnings().toString());
+    assertEquals(Severity.WARNING, findings.getFirst().severity());
+    assertTrue(findings.getFirst().message().contains(".pbkdf2Defaults()"),
+        findings.getFirst().message());
+    assertTrue(JCustosServiceResolver.credentialHashingService()
+        .hash("correct horse battery staple".toCharArray()).pepperKeyId().isEmpty(),
+        "the finding describes the pipeline: its hashes carry no pepper key");
+
+    JCustosServiceResolver.resetAll();
+    JCustosRuntime development = new TestBootstrap()
+        .credentials(c -> c.pbkdf2Defaults())
+        .mode(JCustosBootstrapMode.DEVELOPMENT)
+        .install();
+    List<JCustosBootstrapWarning> info = noPepper(development);
+    assertEquals(1, info.size(), development.warnings().toString());
+    assertEquals(Severity.INFO, info.getFirst().severity());
+  }
+
+  @Test
+  @DisplayName("SC171: .modern() without .pepper(...) in STRICT boots and reports credentials/no-pepper as WARNING")
+  void modernWithoutPepperIsReportedButBootsStrict() {
+    JCustosRuntime runtime = new TestBootstrap()
+        .credentials(c -> c.modern())
+        .audit(a -> a.logging())
+        .mode(JCustosBootstrapMode.STRICT)
+        .install();
+    List<JCustosBootstrapWarning> findings = noPepper(runtime);
+    assertEquals(1, findings.size(), runtime.warnings().toString());
+    assertEquals(Severity.WARNING, findings.getFirst().severity());
+    assertTrue(findings.getFirst().message().contains(".modern()"), findings.getFirst().message());
+  }
+
+  @Test
+  @DisplayName("SC171: a real pepper, the explicit NoOpPepperService and a handed-over pipeline report no credentials/no-pepper")
+  void pepperedOptedOutAndHandedOverAreSilent() {
+    PepperService pepper = InMemoryPepperService.withActiveKey("pepper-2026", pepperKey((byte) 0x21));
+    JCustosRuntime peppered = new TestBootstrap()
+        .credentials(c -> c.pbkdf2Defaults().pepper(pepper))
+        .mode(JCustosBootstrapMode.PRODUCTION)
+        .install();
+    assertEquals(List.of(), noPepper(peppered));
+    assertFalse(peppered.warnings().stream()
+        .anyMatch(w -> "credentials/pepper-active-key-unresolvable".equals(w.code())),
+        peppered.warnings().toString());
+    assertEquals("pepper-2026", JCustosServiceResolver.credentialHashingService()
+        .hash("correct horse battery staple".toCharArray()).pepperKeyId().orElseThrow());
+
+    JCustosServiceResolver.resetAll();
+    JCustosRuntime modernPeppered = new TestBootstrap()
+        .credentials(c -> c.modern().pepper(pepper))
+        .mode(JCustosBootstrapMode.PRODUCTION)
+        .install();
+    assertEquals(List.of(), noPepper(modernPeppered));
+
+    JCustosServiceResolver.resetAll();
+    JCustosRuntime optedOut = new TestBootstrap()
+        .credentials(c -> c.pbkdf2Defaults().pepper(NoOpPepperService.INSTANCE))
+        .mode(JCustosBootstrapMode.PRODUCTION)
+        .install();
+    assertEquals(List.of(), noPepper(optedOut), "the explicit NoOpPepperService is a deliberate"
+        + " opt-out");
+
+    JCustosServiceResolver.resetAll();
+    JCustosRuntime modernOptedOut = new TestBootstrap()
+        .credentials(c -> c.modern().pepper(NoOpPepperService.INSTANCE))
+        .mode(JCustosBootstrapMode.PRODUCTION)
+        .install();
+    assertEquals(List.of(), noPepper(modernOptedOut));
+
+    JCustosServiceResolver.resetAll();
+    JCustosRuntime handedOver = new TestBootstrap()
+        .credentials(c -> c.hashing(PasswordHashingServices.defaults()).pbkdf2Defaults())
+        .mode(JCustosBootstrapMode.PRODUCTION)
+        .install();
+    assertEquals(List.of(), noPepper(handedOver),
+        "a pipeline handed over through .hashing(...) is the caller's choice");
+  }
+
   @Test
   @DisplayName("RoleBootstrap-style API check: V00.73 CredentialBootstrap has the 8 documented methods")
   void apiSurface() {

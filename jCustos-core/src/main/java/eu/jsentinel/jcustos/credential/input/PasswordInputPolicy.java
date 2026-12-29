@@ -100,6 +100,9 @@ public record PasswordInputPolicy(
   /** Maximum length of {@link #defaults()} and {@link #asvsLevel1()}, in UTF-16 code units. */
   private static final int DEFAULT_MAX_LENGTH = 1024;
 
+  /** Maximum length of {@link #asvsWithUpperBound()}: ASVS 4.0.3 V2.1.2 denies more than 128. */
+  private static final int ASVS_MAX_LENGTH = 128;
+
   /**
    * The default policy: 12..1024 characters, NFKC normalisation on, control
    * characters allowed - the same rules as {@link #asvsLevel1()}.
@@ -118,12 +121,17 @@ public record PasswordInputPolicy(
   }
 
   /**
-   * OWASP ASVS 4.0.3 level 1 for password input (V2.1.1, V2.1.2, V2.1.4): at
-   * least 12 code points, at most 1024 UTF-16 code units (V2.1.2 requires
-   * that at least 64 characters are permitted), every printable Unicode character allowed,
-   * NFKC normalisation on (NIST SP 800-63B §5.1.1.2). Control characters are
-   * allowed so that a newline or tab inside a passphrase stays legal. The
-   * standards mappings name this method for ASVS 2.1.1 and 2.1.2.
+   * OWASP ASVS 4.0.3 level 1 minimum for password input (V2.1.1, V2.1.4): at
+   * least 12 code points, at most 1024 UTF-16 code units, every printable
+   * Unicode character allowed, NFKC normalisation on (NIST SP 800-63B
+   * §5.1.1.2). Control characters are allowed so that a newline or tab inside a
+   * passphrase stays legal. The standards mappings name this method for ASVS
+   * 2.1.1.
+   *
+   * <p>V2.1.2 is met only in its first half: passwords of 64 characters and
+   * more are permitted, but passwords of more than 128 characters are not
+   * denied - NIST SP 800-63B permits long passphrases, and the default keeps
+   * them. {@link #asvsWithUpperBound()} denies them as well (SC170).</p>
    *
    * @return the ASVS level 1 policy
    * @since 00.87.00
@@ -132,5 +140,28 @@ public record PasswordInputPolicy(
   public static PasswordInputPolicy asvsLevel1() {
     return new PasswordInputPolicy(
         ASVS_MIN_LENGTH, DEFAULT_MAX_LENGTH, true, Normalizer.Form.NFKC, false);
+  }
+
+  /**
+   * {@link #asvsLevel1()} with the upper bound of OWASP ASVS 4.0.3 V2.1.2: at
+   * least 12 code points, at most 128 UTF-16 code units, NFKC normalisation on,
+   * control characters allowed. A deployment whose assessment demands both
+   * halves of V2.1.2 passes this policy to {@code PasswordChangeService},
+   * {@code PasswordResetService} and its registration; the standards mappings
+   * name it for ASVS 2.1.2.
+   *
+   * <p>The bound applies where a password is set, changed or reset - the
+   * hashing pipeline takes only the normalisation of its input policy, so a
+   * stored password longer than 128 characters keeps verifying until it is
+   * changed. The maximum counts UTF-16 code units, so a password of supplementary
+   * characters reaches it with fewer code points.</p>
+   *
+   * @return the ASVS policy with the 128-character upper bound
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static PasswordInputPolicy asvsWithUpperBound() {
+    return new PasswordInputPolicy(
+        ASVS_MIN_LENGTH, ASVS_MAX_LENGTH, true, Normalizer.Form.NFKC, false);
   }
 }

@@ -119,12 +119,12 @@ import java.util.Optional;
  *       {@link SecurityKeyAdministration#confirmFreshProof} and repeats the pending change.</li>
  *   <li><strong>Enrolment link.</strong> The link is shown once - as the URL of
  *       {@link #enrolmentUrlOf(String)}, or as the bare token when that hook gives none - for the
- *       administrator to pass on outside the system (ASVS 2.5.5 remains the operator's task). The
- *       destroyable secret of the link is destroyed as soon as the text is built; the text itself
- *       stays on the page - and with it in the component state of the session - until
- *       {@link #BTN_HIDE_LINK_ID} removes it or the view is detached. The view keeps no copy of
- *       it in a serialisable field, but an application that serialises or replicates sessions
- *       holds the shown text for that time.</li>
+ *       administrator to pass on outside the system (a secure channel, ASVS 2.5.1, is the
+ *       operator's). The destroyable secret of the link is destroyed as soon as the text is
+ *       built; the text itself stays on the page - and with it in the component state of the
+ *       session - until {@link #BTN_HIDE_LINK_ID} removes it or the view is detached. The view
+ *       keeps no copy of it in a serialisable field, but an application that serialises or
+ *       replicates sessions holds the shown text for that time.</li>
  *   <li><strong>Accounts.</strong> {@link #listedAccounts()} may name the accounts the page
  *       lists with their key count and standing; by default it names none and the administrator
  *       looks an account up by its subject id.</li>

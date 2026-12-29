@@ -3235,6 +3235,36 @@ The five log lines of `MyLoginView` in `demo-vaadin` and `demo-vaadin-rest-clien
 | Docs | Header and usage of `deploy-jsentinel.sh`; `docs/security/release-verification.md`. |
 | Tests | `scripts/tests/test_verify_published.py` (9), with synthetic releases 0.0.1 and 0.0.2 of `jCustos-core` in all six kinds of file, signed by a throw-away key and served by a loopback HTTP server: the signed 0.0.1 files under 0.0.2 fail with "carries a valid release signature, but is not that artefact" for all six; a POM of another module and a Javadoc jar of another version fail; a sources jar with a foreign signature and a Javadoc jar without one fail; a jar of a second build fails against the build output (and no manifest is written) and against a manifest; the complete release passes without, with the build output (6 of 6, 12 manifest lines) and with the manifest, and a re-signed jar fails against the manifest; `--manifest` needs a file and `--verify-published`, and `JCUSTOS_VERIFY_BASE_URL` is refused outside it. Against the function before this change all six behavioural tests fail. |
 
+### The account-takeover playbook removes the second factors the attacker enrolled (SC169, CWE-613, CWE-1059)
+
+| Area | Change |
+|---|---|
+| Problem | Since 00.86.00 an attacker with a stolen password can enrol security keys, passkeys, TOTP and recovery codes. `account-takeover.md` was written for 00.84.30 and named none of them: neither a status change nor a password reset removes them, so after the account returned to `ACTIVE` a passkey the attacker registered signed it in again without any password, and his recovery codes kept working. |
+| `docs/security/credentials/playbooks/account-takeover.md` | New step 3a "Remove what the attacker enrolled": `SecurityKeyAdministration.resetKeys` (REST `AdministrationEndpoints`, `SecurityKeyAdministrationView`), why not `removeKey`, the enrolment link handed out of band, `TotpAdministration.reset` (`POST /admin/second-factors/totp/reset`, `TotpAdministrationView`, needs `withChangeListener`), `RecoveryCodeService.retireAll` for TOTP-only accounts, API keys and grants. Step 4 restores the account only after step 3a and has the owner generate new recovery codes; rollback boundary, operator checklist and "What the framework does not do" name the second factors. |
+| Docs | `README.md`, `docs/operations/second-factors.md` (section "After an account takeover"), the hardening skills `jcustos-rest-hardening` and `jcustos-vaadin-hardening` (prose), `FEATURES.md`, the Javadoc of `RecoveryCodeService.retireAll`. |
+| Tests | `AccountTakeoverSecondFactorTest` (2, `jCustos-core`): a `COMPROMISED` status leaves the attacker's TOTP credential and recovery codes in place; `TotpAdministration.reset` and `retireAll` remove them and his code is refused. `AccountTakeoverPasskeyHttpTest` (3, `jCustos-webauthn-rest`, loopback HTTP): without step 3a the attacker's passkey signs the restored account in without a password; `resetKeys` by a second administrator with a fresh proof removes it and the recovery codes. `AccountTakeoverPlaybookTest` (6, `jCustos-dx`): step 3a, step 4, checklist and limits name every removal, and every factor cause of `CredentialChangeListener.Cause` has its administration call in the playbook. |
+
+### The ASVS and NIST mappings follow the standards' numbering again (SC170, SC171, CWE-1059, CWE-521, decisions SC170-D1 to SC170-D4, SC171-D1)
+
+| Area | Change |
+|---|---|
+| Problem | Several rows of `asvs-v2-mapping.md` carried the text of another ASVS 4.0.3 requirement under their number and were marked ✅ (2.1.6, 2.1.7 "k-anonymity", 2.2.2, 2.2.5, 2.3.x, 2.4.1 "pepper required" to 2.4.5 as a list of algorithms, 2.5.x, 2.10.x; 2.10.4 was missing). `nist-800-63b-mapping.md` cited 6.1.2.4, 6.1.2.6 and 6.1.5, which do not exist, an "§7 Audit and Records" (§7 is Session Management) and 8.1.1 to 8.1.6 (§8.1 is a table). Real gaps stood behind ✅: the breach check at login, the 128-character bound, the pepper that every factory leaves off. |
+| `asvs-v2-mapping.md` | Rebuilt row by row from ASVS 4.0.3 V2 and assessed against the code. Changed status: **2.1.2 ✅ → ⚙️** (`defaults()` permits 1024 and denies nothing above 128; `asvsWithUpperBound()` does), **2.1.7 ✅ → ❌** (no check at login), **2.4.5 → ⚙️** (pepper opt-in), 2.2.5, 2.5.1, 2.5.4, 2.5.7, 2.10.1, 2.10.2, 2.10.4 ⚙️, 2.3.3 ❌. 2.4.2 to 2.4.4 now state the values of the providers (16-byte salt, 600 000 PBKDF2 iterations, bcrypt cost 12, at least 10). |
+| `nist-800-63b-mapping.md` | §6 anchored at 6.1.1, 6.1.2.1, 6.1.2.3, 6.1.3, 6.1.4, 6.2 and 6.4; §7 holds 7.2 Reauthentication; the audit rows carry no section number; §8 is one table "8.1" with the threats of table 8-1. The memorized-secret storage row is split: KDF and salt ✅, pepper ⚙️. |
+| `traceability-matrix.md`, `gaps.md` | The standards column and the gap sources use the corrected numbers; new gap rows for 2.1.7 (login), 2.1.2 (deliberate deviation), 2.4.5 (opt-in), 2.3.3, and the rows that 00.87.00 closed (2.1.1 by SL047, 2.1.4 by SL045). Module names `jCustos-crypto-bc` and `jCustos-credentials-hibp` instead of the jSentinel names. |
+| `PasswordInputPolicy.asvsWithUpperBound()` (new, experimental) | 12 to 128 characters, NFKC: both halves of ASVS 2.1.2. The bound applies where a password is set, changed or reset; the hashing pipeline takes only the normalisation, so a stored longer password keeps verifying until it is changed. The Javadoc of `asvsLevel1()` no longer claims 2.1.2. |
+| `credentials/no-pepper` (new finding, SC171-D1) | `.modern()` or `.pbkdf2Defaults()` without `.pepper(...)` is reported: INFO in the development modes, WARNING in PRODUCTION and STRICT; the start is never refused. `.pepper(NoOpPepperService.INSTANCE)` is the deliberate opt-out and stays silent, as does a pipeline handed over through `.hashing(...)`. |
+| Docs | `SecurityKeyAdministrationView` Javadoc (ASVS 2.5.1 instead of 2.5.5), `CredentialBootstrap.pepper` Javadoc, `docs/dx/decision-table.md`, `FEATURES.md`. |
+| Tests | `CredentialStandardsMappingTest` (8, `jCustos-core`): every ASVS row is a requirement of 4.0.3 and names it, a mapped section has all its rows, every NIST row and every reference of the matrix and the gap list exists in SP 800-63B-3 or ASVS 4.0.3 (lists from the standards' texts in `src/test/resources/standards`); 2.1.1, 2.1.2, 2.1.7, 2.4.2, 2.4.3 and 2.4.5 state what the code does; `asvsWithUpperBound()` refuses 11 and 129 characters and accepts 12 and 128. All eight fail against the mappings of 00.86.00. `CredentialBootstrapTest` (3 new): the finding in PRODUCTION, DEVELOPMENT and STRICT, none with a real pepper, the explicit opt-out or a handed-over pipeline. `FindingCodeGateTableTest`: row `credentials/no-pepper`. |
+
+### The README's layer-1 listener turns deny-by-default on (SC173, CWE-1188, CWE-862)
+
+| Area | Change |
+|---|---|
+| Problem | The bootstrap listener in `README.md` called `developmentDefaults()` without `.denyByDefault(true)` and without `.logout(...)`; `developmentDefaults()` sets the mode only, so a project copied from it left every route without a security annotation public. The skill template `JCustosBootstrapInitListener.java.tmpl` sets both. |
+| `README.md` | The listener adds `.denyByDefault(true)` and `.logout(logoutService(authn))`, as the skill renders it; the paragraph below names the template and says that without the call every unannotated route is public and that `DEVELOPMENT` reports that only as the INFO `authorization/allow-by-omission` (SL120). |
+| Tests | `ReadmeBootstrapSnippetTest` (3, `demo-jcustos-vaadin`): the layer-1 listener of the README turns deny-by-default on, and so does every Java block with `developmentDefaults()` in `README.md`, `docs/**/*.md` and the skill templates. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -3475,6 +3505,11 @@ maintainer's confirmation:
 | SC163-D1 (`742359a6`) | How is the npm build of the six Vaadin demos secured (SA43 step 2)? | (a) Committed lockfiles, `ciBuild`, a pinned Node.js and a binding gate stage; prepared in this release, the lockfiles follow (recommended, proposed) |
 | SC167-D1 (`26ddac64`) | Is the Maven wrapper of the umbrella directory removed or aligned with the editions? | (b) Aligned: wrapper 3.3.4 with the same `distributionUrl` and `distributionSha256Sum`, checked by the gate (recommended, proposed) |
 | SC113-D1 (`693af007`) | How do the reference user directories treat spellings of an account name? | (a) One account per canonical name, as the login throttle counts it; the registered spelling is kept, a storage with colliding accounts refuses the start |
+| SC170-D1 (`8ffb470a`) | Is `CompromisedPasswordPolicy.checkOnLogin` implemented or marked as without effect? | (b) Marked: deprecated for removal with the WARN `credential/compromised-check-on-login-not-supported` (delivered by SL035); ASVS 2.1.7 is ❌ in the mapping and a gap |
+| SC170-D2 (`712de89c`) | How does jCustos offer the length bounds of ASVS 2.1.1/2.1.2? | (a) An additional preset, `PasswordInputPolicy.asvsWithUpperBound()` (12..128); `defaults()` keeps 1024 (its minimum of 12 came with SL047) |
+| SC170-D3 (`ef567289`) | Do the mappings keep ASVS 4.0.3 or move to ASVS 5.0? | (a) Keep 4.0.3 and re-derive the rows from its text |
+| SC170-D4 (`9495edc2`) | Is the Unicode normalisation wired or the documentation corrected? | Wired by SL045 (NFKC before hashing and verifying); the mappings state that |
+| SC171-D1 (`c46ab18d`) | Does the DX bootstrap report a pipeline without a pepper? | (a) Yes, `credentials/no-pepper` as PRODUCTION_NOTICE; an explicit `NoOpPepperService` stays silent |
 
 ## Upgrading
 
@@ -5681,3 +5716,21 @@ deploying, check:
 - **`DemoUser.toString()` in `demo-rest` (SC118), behaviour change.** It prints
   `passwordHash=***`. Code that parsed the generated form for the hash has to read
   `passwordHash()` instead.
+- **Password pipeline without a pepper (SC171), new finding.** `.credentials(c -> c.modern())`
+  or `.pbkdf2Defaults()` without `.pepper(...)` now reports `credentials/no-pepper`: INFO in the
+  development modes, WARNING in PRODUCTION and STRICT; no mode refuses the start. Tests that
+  assert the complete list of findings see one more entry. Enable the pepper with
+  `.pepper(KeyStorePepperService.fromKeyStore(...)...)` (key apart from the hashes,
+  `pkcs11-hsm-pepper-key.md`) or opt out deliberately with `.pepper(NoOpPepperService.INSTANCE)`.
+- **Standards mappings (SC170).** An assessment that took ASVS 2.1.2, 2.1.7 or 2.4.5 from the
+  previous mappings as met has to re-assess them: the breach check runs on set, change and reset,
+  not at login (`checkOnLogin` stays without effect); `defaults()` does not deny passwords above
+  128 characters - pass `PasswordInputPolicy.asvsWithUpperBound()` to the change and reset
+  services and your registration where an assessment demands it; the pepper is opt-in. The NIST
+  rows of §6 to §8 carry new numbers.
+- **Account takeover (SC169).** Add step 3a of `account-takeover.md` to your incident runbook:
+  reset the security keys and TOTP of the account, retire its recovery codes, revoke its API keys
+  and grants before it returns to `ACTIVE`.
+- **Bootstrap listener copied from the README (SC173).** A listener taken from the previous
+  README lacks `.denyByDefault(true)`: every route without a security annotation is public. Add
+  the call and mark the public views with `@PublicRoute`; add `.logout(...)` as well.

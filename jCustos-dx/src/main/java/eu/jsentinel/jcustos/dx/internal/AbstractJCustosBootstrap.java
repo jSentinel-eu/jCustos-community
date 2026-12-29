@@ -2551,6 +2551,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     PasswordHashingService handedOver = cred.hashingService();
     PepperService pepper = cred.pepperService();
     boolean pepperComposed = false;
+    boolean builtWithoutPepper = false;
 
     // .modern() probe: load BouncyCastleHashingServices.modern(...) reflectively
     if (cred.modernRequested()) {
@@ -2574,6 +2575,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       if (cred.hashingService() == null) {
         cred.hashingService((PasswordHashingService) loaded);
         pepperComposed = pepper != null;
+        builtWithoutPepper = pepper == null;
       }
     }
 
@@ -2589,6 +2591,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
             : PasswordHashingServices.defaults(Pbkdf2Defaults.referencePolicy(),
                 new SemaphoreKdfExecutionLimiter(KdfResourceBudget.defaults()), pepper));
         pepperComposed = pepper != null;
+        builtWithoutPepper = pepper == null;
       }
     }
 
@@ -2627,6 +2630,16 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       } else {
         reportPepperNotWired(pepper.getClass(), handedOver != null, warnings);
       }
+    }
+    if (builtWithoutPepper) {
+      // SC171: the pipeline this pass built hashes without a secret salt
+      report(warnings, FindingCode.CREDENTIALS_NO_PEPPER,
+          (cred.modernRequested() ? ".modern()" : ".pbkdf2Defaults()")
+              + " builds the password pipeline without .pepper(...): every hash is written"
+              + " without a secret salt (ASVS 4.0.3 V2.4.5), and a stolen hash store can be"
+              + " attacked offline without the key.",
+          "Add .pepper(KeyStorePepperService.fromKeyStore(...)) and keep its key apart from the"
+              + " hashes, or opt out deliberately with .pepper(NoOpPepperService.INSTANCE).");
     }
     if (cred.credentialStore() != null) {
       reportRecordedNotWired(FindingCode.CREDENTIAL_STORE_RECORDED_NOT_WIRED,
