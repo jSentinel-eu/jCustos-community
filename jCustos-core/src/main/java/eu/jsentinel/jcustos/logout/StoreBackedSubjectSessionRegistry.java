@@ -203,6 +203,18 @@ public final class StoreBackedSubjectSessionRegistry implements SubjectSessionRe
     this.versionStore = versionStore;
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * @return the tenant given at construction, {@link TenantId#DEFAULT} for {@code null}
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public TenantId boundTenant() {
+    return tenant;
+  }
+
   @Override
   public void register(SubjectId subjectId, String sessionId) {
     register(tenant, subjectId, sessionId);

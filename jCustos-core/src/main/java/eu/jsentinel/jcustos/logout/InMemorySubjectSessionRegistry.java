@@ -199,6 +199,19 @@ public final class InMemorySubjectSessionRegistry implements SubjectSessionRegis
   }
 
   /**
+   * {@inheritDoc}
+   *
+   * @return the tenant given at construction, {@link TenantId#DEFAULT} for {@code null}; the
+   *     same as {@link #tenant()}
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public TenantId boundTenant() {
+    return boundTenant;
+  }
+
+  /**
    * The number of registrations forgotten so far because a principal reached its bound
    * (SL053). Since RF07 the total bound refuses instead of forgetting, see
    * {@link #refusalCount()}.

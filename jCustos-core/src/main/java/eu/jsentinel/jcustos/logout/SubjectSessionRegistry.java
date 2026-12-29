@@ -65,6 +65,24 @@ public interface SubjectSessionRegistry {
   void register(SubjectId subjectId, String sessionId);
 
   /**
+   * The tenant the methods without a tenant address (SL055, RF09).
+   *
+   * <p>{@link SubjectClearingLogoutService} keys the sessions a listener failed for by tenant
+   * and subject; it uses this tenant for the logouts without a tenant, so that a logout without
+   * a tenant and one with the bound tenant reach the same incomplete sessions. The default
+   * returns {@link TenantId#DEFAULT}, the only tenant the tenant-less defaults of this interface
+   * serve. An implementation bound to another tenant overrides it, as
+   * {@link InMemorySubjectSessionRegistry} and {@link StoreBackedSubjectSessionRegistry} do.
+   *
+   * @return the bound tenant; never {@code null}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default TenantId boundTenant() {
+    return TenantId.DEFAULT;
+  }
+
+  /**
    * Records that {@code sessionId} belongs to {@code subjectId} of {@code tenant} (SL055).
    *
    * <p>The default serves {@link TenantId#DEFAULT} through

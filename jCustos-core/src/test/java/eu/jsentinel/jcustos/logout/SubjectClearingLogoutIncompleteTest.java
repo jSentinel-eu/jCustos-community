@@ -199,6 +199,114 @@ class SubjectClearingLogoutIncompleteTest {
     assertFalse(event.toString().contains(S1), event.toString());
   }
 
+  @Test
+  @DisplayName("RF09: a logout without a tenant left s1 incomplete, the repeat with the bound tenant DEFAULT reaches it")
+  void withoutTenantThenBoundTenant_reachesTheIncompleteSession() {
+    InMemorySubjectSessionRegistry registry = new InMemorySubjectSessionRegistry();
+    registry.register(S, S1);
+    SubjectClearingLogoutServiceTest.RecordingAudit audit =
+        new SubjectClearingLogoutServiceTest.RecordingAudit();
+    SubjectClearingLogoutService<String> service = new SubjectClearingLogoutService<>(
+        new InMemorySubjectStore(), String.class, registry, audit);
+    TokenStoreListener tokens = new TokenStoreListener(S1);
+    service.addListener(tokens);
+
+    AuditSinkFailureProbe.captureStdErr(() -> {
+      service.logout(S, LogoutScope.AllSessionsOfSubject);
+      return null;
+    });
+    tokens.down.clear();
+    audit.events.clear();
+    LogoutOutcome second =
+        service.logoutWithOutcome(TenantId.DEFAULT, S, LogoutScope.AllSessionsOfSubject);
+
+    assertEquals(List.of(S1), second.endedSessions(),
+        "the repeat through the overload with the bound tenant must reach s1: " + second);
+    assertTrue(second.complete());
+    assertEquals(List.of(S1, S1), tokens.attempts, "the listener hears s1 twice");
+    assertEquals(List.of(S1), tokens.revoked);
+    assertEquals(1, performedFor(audit.events, S1), audit.events.toString());
+  }
+
+  @Test
+  @DisplayName("RF09: a logout with the bound tenant DEFAULT left s1 incomplete, the repeat without a tenant reaches it")
+  void boundTenantThenWithoutTenant_reachesTheIncompleteSession() {
+    InMemorySubjectSessionRegistry registry = new InMemorySubjectSessionRegistry();
+    registry.register(S, S1);
+    SubjectClearingLogoutServiceTest.RecordingAudit audit =
+        new SubjectClearingLogoutServiceTest.RecordingAudit();
+    SubjectClearingLogoutService<String> service = new SubjectClearingLogoutService<>(
+        new InMemorySubjectStore(), String.class, registry, audit);
+    TokenStoreListener tokens = new TokenStoreListener(S1);
+    service.addListener(tokens);
+
+    LogoutOutcome first = AuditSinkFailureProbe.captureStdErr(() -> service.logoutWithOutcome(
+        TenantId.DEFAULT, S, LogoutScope.AllSessionsOfSubject)).result();
+    assertEquals(List.of(S1), first.incompleteSessions());
+    tokens.down.clear();
+    LogoutOutcome second = service.logoutWithOutcome(S, LogoutScope.AllSessionsOfSubject);
+
+    assertEquals(List.of(S1), second.endedSessions(),
+        "the repeat without a tenant must reach s1: " + second);
+    assertEquals(List.of(S1, S1), tokens.attempts, "the listener hears s1 twice");
+  }
+
+  @Test
+  @DisplayName("RF09: a store-backed registry bound to acme shares the key with acme, not with DEFAULT")
+  void storeBackedBoundToAcme_sharesTheKeyWithAcmeOnly() {
+    TenantId acme = TenantId.of("acme-rf09");
+    InMemorySessionStore store = new InMemorySessionStore();
+    Clock clock = Clock.fixed(Instant.parse("2026-12-29T10:00:00Z"), ZoneOffset.UTC);
+    StoreBackedSubjectSessionRegistry registry =
+        new StoreBackedSubjectSessionRegistry(store, acme, clock);
+    assertEquals(acme, registry.boundTenant());
+    registry.register(S, S1);
+    SubjectClearingLogoutService<String> service = new SubjectClearingLogoutService<>(
+        new InMemorySubjectStore(), String.class, registry,
+        new SubjectClearingLogoutServiceTest.RecordingAudit());
+    TokenStoreListener tokens = new TokenStoreListener(S1);
+    service.addListener(tokens);
+
+    AuditSinkFailureProbe.captureStdErr(
+        () -> service.logoutWithOutcome(S, LogoutScope.AllSessionsOfSubject));
+    tokens.down.clear();
+
+    // the same subject id in another tenant is another principal: s1 is not its session
+    LogoutOutcome otherTenant = AuditSinkFailureProbe.captureStdErr(() -> service
+        .logoutWithOutcome(TenantId.DEFAULT, S, LogoutScope.AllSessionsOfSubject)).result();
+    assertTrue(otherTenant.endedSessions().isEmpty(), otherTenant.toString());
+    assertEquals(List.of(S1), tokens.attempts);
+
+    LogoutOutcome bound =
+        service.logoutWithOutcome(acme, S, LogoutScope.AllSessionsOfSubject);
+    assertEquals(List.of(S1), bound.endedSessions(), bound.toString());
+    assertEquals(List.of(S1, S1), tokens.attempts);
+  }
+
+  @Test
+  @DisplayName("RF09: a registry that does not know tenants is bound to DEFAULT")
+  void registryWithoutTenants_isBoundToDefault() {
+    SubjectSessionRegistry tenantless = new SubjectSessionRegistry() {
+      @Override public void register(SubjectId subjectId, String sessionId) {
+      }
+
+      @Override public void unregister(SubjectId subjectId, String sessionId) {
+      }
+
+      @Override public java.util.Collection<String> sessionsOf(SubjectId subjectId) {
+        return List.of();
+      }
+
+      @Override public java.util.Collection<String> clearAll(SubjectId subjectId) {
+        return List.of();
+      }
+    };
+    assertEquals(TenantId.DEFAULT, tenantless.boundTenant());
+    assertEquals(TenantId.of("acme-rf09"),
+        new InMemorySubjectSessionRegistry(TenantId.of("acme-rf09")).boundTenant());
+    assertEquals(TenantId.DEFAULT, new InMemorySubjectSessionRegistry(null).boundTenant());
+  }
+
   private static long performedFor(List<AuditEvent> events, String sessionId) {
     return events.stream()
         .filter(LogoutPerformed.class::isInstance)
@@ -220,12 +328,17 @@ class SubjectClearingLogoutIncompleteTest {
     static final String MESSAGE = "token store unreachable";
     final Set<String> down = ConcurrentHashMap.newKeySet();
     final List<String> revoked = new ArrayList<>();
+    /** Every session the listener was told about, whether it could revoke it or not. */
+    final List<String> attempts = new ArrayList<>();
 
     TokenStoreListener(String... unreachableFor) {
       down.addAll(List.of(unreachableFor));
     }
 
     @Override public void onLogout(SubjectId subjectId, String sessionId, LogoutScope scope) {
+      if (sessionId != null) {
+        attempts.add(sessionId);
+      }
       if (sessionId != null && down.contains(sessionId)) {
         throw new IllegalStateException(MESSAGE + " for " + sessionId);
       }

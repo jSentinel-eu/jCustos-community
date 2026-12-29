@@ -99,7 +99,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link #logoutWithOutcome(TenantId, SubjectId, LogoutScope)} clear the registry through
  * {@link SubjectSessionRegistry#clearAll(TenantId, SubjectId)}, so only the sessions of the
  * subject in that tenant are ended; the methods without a tenant clear the tenant the registry
- * is bound to. Incomplete sessions are remembered per tenant and subject.
+ * is bound to. Incomplete sessions are remembered per tenant and subject; for the methods
+ * without a tenant the tenant is {@link SubjectSessionRegistry#boundTenant()} (RF09, since
+ * 00.87.00), so a logout without a tenant and one with the bound tenant reach the same
+ * incomplete sessions. Until then the former remembered them under a key of their own, and a
+ * repeated logout through the other overload neither notified the listeners for them again
+ * nor reported them.
  *
  * @param <U> subject type (only used when scope is CurrentSession,
  *            for the SubjectStore wipe)
@@ -172,7 +177,11 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
    */
   private final Map<Principal, Set<String>> incomplete = new LinkedHashMap<>();
 
-  /** SL055: a subject in a tenant; {@code tenant == null} is the registry's bound tenant. */
+  /**
+   * SL055: a subject in a tenant. RF09: the tenant is never {@code null} - a logout without a
+   * tenant uses the registry's {@link SubjectSessionRegistry#boundTenant() bound tenant}, so both
+   * overloads share the key.
+   */
   private record Principal(TenantId tenant, SubjectId subject) {
   }
   private final RateLimitedWarning forgottenWarnings =
@@ -319,7 +328,9 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
   private LogoutOutcome outcome(TenantId tenant, SubjectId subjectId, LogoutScope scope) {
     Objects.requireNonNull(subjectId, "subjectId");
     Objects.requireNonNull(scope, "scope");
-    Principal principal = new Principal(tenant, subjectId);
+    // RF09 (CWE-613): the methods without a tenant clear the bound tenant, so their incomplete
+    // sessions are remembered under it - not under a null tenant the other overload never meets
+    Principal principal = new Principal(tenant == null ? boundTenant() : tenant, subjectId);
 
     // SL057: the registry is cleared first, so a store-backed registry revokes the framework
     // session at once; the sessions a listener failed for earlier are targeted again.
@@ -386,6 +397,11 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
       throw listenerFailure;
     }
     return new LogoutOutcome(ended, failed, listenerFailures);
+  }
+
+  /** RF09: the registry's bound tenant; a registry answering {@code null} counts as DEFAULT. */
+  private TenantId boundTenant() {
+    return Objects.requireNonNullElse(registry.boundTenant(), TenantId.DEFAULT);
   }
 
   private static Collection<String> currentSession() {
