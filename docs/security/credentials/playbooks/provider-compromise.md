@@ -1,6 +1,7 @@
 # Playbook — Cryptographic Provider Compromise
 
-Status: draft — V00.71.00
+Status: draft — V00.71.00; containment for BouncyCastle revised for
+V00.87.00 (SC180)
 CWE: CWE-937 (Use of Components with Known Vulnerabilities),
 CWE-693 (Protection Mechanism Failure), CWE-320 (Key Management
 Errors)
@@ -36,12 +37,46 @@ Errors)
 - For BouncyCastle CVEs:
   - Pin the unaffected version in the consuming project's POM and
     redeploy.
-  - If no fixed version is available, temporarily remove
-    `jCustos-crypto-bc` from the classpath. The core falls back
-    to PBKDF2 (JDK-only). Existing Argon2id / bcrypt / scrypt
-    envelopes will fail verification cleanly — fall back to the
-    reset flow (see `../../playbooks/reset-abuse.md` for guidance
-    on the volume that triggers).
+  - If no fixed version is available, switch the wiring to PBKDF2
+    **before** you remove the module, then remove
+    `jCustos-crypto-bc` from the classpath and redeploy:
+    - DX bootstrap: `.credentials(c -> c.modern().pepper(p))`
+      becomes `.credentials(c -> c.pbkdf2Defaults().pepper(p))` with
+      the **same** `PepperService`.
+    - A pipeline you build yourself: replace
+      `BouncyCastleHashingServices.modern(...)` by
+      `PasswordHashingServices.defaults(Pbkdf2Defaults.referencePolicy(),
+      new SemaphoreKdfExecutionLimiter(KdfResourceBudget.defaults()),
+      pepper)`.
+  - There is **no** automatic fallback (V00.87.00, SC180). `.modern()`
+    without the module is `credentials/modern-without-bc` (ERROR):
+    in STRICT the application does not start; in the other modes the
+    bootstrap registers no pipeline, and
+    `JCustosServiceResolver.credentialHashingService()` returns the
+    PBKDF2 default pipeline **without the pepper** - every password
+    set or reset in that state is stored without it. Since V00.87.00
+    the bootstrap reports that as well
+    (`dx/credential-pepper-recorded-not-wired`, and
+    `credentials/missing-hashing` when a password change or reset
+    service is recorded). Code that calls
+    `BouncyCastleHashingServices` directly no longer links without the
+    module (`NoClassDefFoundError`). Removing the module without
+    switching the wiring is therefore an outage or a silent loss of
+    the pepper, not a containment.
+  - Existing Argon2id / bcrypt / scrypt envelopes then answer
+    `INVALID_CREDENTIALS` (the dummy path evens out the timing); these
+    accounts need the reset flow (see [reset-abuse.md](reset-abuse.md)
+    for the thresholds and for the volume of reset requests to
+    expect). PBKDF2 envelopes the `modern()` pipeline already wrote
+    keep verifying, as long as the `policyVersion` of the PBKDF2 policy
+    is not lower than that of the stored envelopes (both reference
+    policies carry `policyVersion(1)`; otherwise
+    `NewerPolicyVersionException`, see `rollback-boundaries.md`).
+  - Return: once a fixed version is available, add the module again
+    and switch back to `.modern().pepper(p)`. The PBKDF2 envelopes
+    written during the incident keep verifying under
+    `modernPolicy()` and are re-encoded as Argon2id at the next
+    sign-in.
 - For a faulty password-hash provider that has to stay registered -
   typically a second provider for an algorithm that another,
   unaffected provider also serves, under its own provider id (since
@@ -111,7 +146,9 @@ provider verifies existing envelopes normally.
 
 - [ ] Identify the provider in the deployment SBOM.
 - [ ] Decide containment: pin, remove, upgrade, or (since 00.87.00)
-      drop the provider from the policy's acceptable providers.
+      drop the provider from the policy's acceptable providers. Before
+      removing `jCustos-crypto-bc`, switch `.modern()` to
+      `.pbkdf2Defaults()` with the same pepper (SC180).
 - [ ] Before dropping or removing a provider: scan the credential
       store, the password-history store and the emergency PUKs for its
       hashes and purge the history entries concerned.

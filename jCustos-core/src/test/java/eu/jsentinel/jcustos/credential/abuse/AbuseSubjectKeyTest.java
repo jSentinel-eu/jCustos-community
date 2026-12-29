@@ -171,7 +171,7 @@ class AbuseSubjectKeyTest {
   }
 
   @Test
-  @DisplayName("through the reset service: the seventh request for one account is refused although every request spells the name differently")
+  @DisplayName("through the reset service: the fourth request for one account is refused (the delay since SC183) although every request spells the name differently")
   void resetServiceThrottlesPerAccount() {
     CredentialTestKit kit = new CredentialTestKit();
     kit.register("alice", "correct horse battery", CredentialStatus.ACTIVE);
@@ -181,14 +181,17 @@ class AbuseSubjectKeyTest {
         .withAbuseDetection(new InMemoryAbuseDetectionService(
             AbuseLimitsPolicy.defaults(), kit.audit));
 
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 3; i++) {
       assertInstanceOf(ResetTokenCreationResult.Created.class,
           reset.issue(SPELLINGS.get(i), Duration.ofMinutes(15), "2001:db8::" + (i + 1)),
           "request " + (i + 1) + " as '" + SPELLINGS.get(i) + "'");
       kit.clock.advance(Duration.ofSeconds(1));
     }
 
-    assertSame(ResetTokenCreationResult.Blocked.INSTANCE,
-        reset.issue(SPELLINGS.get(6), Duration.ofMinutes(15), "2001:db8::7"));
+    for (int i = 3; i < SPELLINGS.size(); i++) {
+      assertSame(ResetTokenCreationResult.Blocked.INSTANCE,
+          reset.issue(SPELLINGS.get(i), Duration.ofMinutes(15), "2001:db8::" + (i + 1)),
+          "request " + (i + 1) + " as '" + SPELLINGS.get(i) + "'");
+    }
   }
 }

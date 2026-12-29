@@ -197,6 +197,19 @@ Projects generated from an earlier version: take
 `PersistentUserDirectory.java.tmpl` and
 `EclipseStoreUserDirectoryPersistence.java.tmpl` again.
 
+## One tenant per credential layer (SC181)
+
+The credential layer - `CredentialStore`, `PasswordHistoryStore`,
+`ResetTokenStore`, `credential.reset.PasswordResetService`,
+`PasswordChangeService`, `CredentialLifecycleService` and
+`MassCredentialStatusChange` - is keyed by user name and serves one tenant
+per instance, as does `AdministratorAccountStore`. The generated application
+is single-tenant and needs nothing. A multi-tenant application keeps a
+separate credential layer per tenant - with a separate
+`EclipseStoreJCustosStorage`, because every `resetTokenStore()` of one
+storage works on the same table - or qualifies the user name with the
+tenant before it reaches the layer.
+
 ## One account per canonical name (SC113)
 
 The login throttle counts failures per canonical user name

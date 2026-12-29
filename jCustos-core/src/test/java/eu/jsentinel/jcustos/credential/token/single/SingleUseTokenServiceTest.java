@@ -363,15 +363,52 @@ class SingleUseTokenServiceTest {
     }
 
     @Test
-    @DisplayName("a delayed request is issued; the delay is the adapter's")
-    void delayedRequestIsIssued() {
+    @DisplayName("SC183: a delayed request is refused like a blocked one, keeps the open link and counts as a failure")
+    void delayedRequestIsRefusedAndCounted() {
       InMemoryAbuseDetectionService throttle =
-          new InMemoryAbuseDetectionService(policy(1, 0, 0), audit);
-      SingleUseTokenService<BasicSingleUseToken> service = reset()
-          .withAbuseDetection(throttle, AbuseAttemptType.RESET_REQUEST);
-      issue(service, ALICE);
+          new InMemoryAbuseDetectionService(policy(1, 0, 3), audit);
+      InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>();
+      SingleUseTokenService<BasicSingleUseToken> service =
+          service(store, TokenFormat.selectorVerifier(), SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM)
+              .withAbuseDetection(throttle, AbuseAttemptType.RESET_REQUEST);
+      SecretValue open = issue(service, ALICE);
       assertInstanceOf(AbuseDecision.Delay.class, throttle.evaluate(attempt(ALICE)));
-      assertTrue(service.issue(ALICE, TTL, "198.51.100.7", FACTORY).isSuccess());
+      audit.events.clear();
+
+      for (int i = 0; i < 2; i++) {
+        assertInstanceOf(IssueRefusal.Throttled.class,
+            issueRefusal(service.issue(ALICE, TTL, "198.51.100.7", FACTORY)), "request " + i);
+      }
+
+      assertEquals(1, store.size(), "no token was minted for a delayed request");
+      assertTrue(service.validate(TenantId.DEFAULT, open).isSuccess(),
+          "the open link stays valid");
+      assertTrue(auditTrail().contains("refused:" + IssueRefusal.THROTTLED_CODE));
+      // counted, not given back: the two refusals pushed the owner from the delay to the block
+      assertInstanceOf(AbuseDecision.Block.class, throttle.evaluate(attempt(ALICE)));
+    }
+
+    @Test
+    @DisplayName("SC183: a delay is reported back once, as a failure")
+    void delayIsReportedAsFailure() {
+      List<AttemptOutcome> outcomes = new CopyOnWriteArrayList<>();
+      AbuseDetectionService delaying = new AbuseDetectionService() {
+        @Override
+        public AbuseDecision evaluate(AbuseAttemptContext context) {
+          return new AbuseDecision.Delay(Duration.ofSeconds(1), AbuseDimension.USERNAME);
+        }
+
+        @Override
+        public void recordOutcome(AbuseAttemptContext context, AttemptOutcome outcome) {
+          outcomes.add(outcome);
+        }
+      };
+      SingleUseTokenService<BasicSingleUseToken> service = reset()
+          .withAbuseDetection(delaying, AbuseAttemptType.RESET_REQUEST);
+
+      assertInstanceOf(IssueRefusal.Throttled.class,
+          issueRefusal(service.issue(ALICE, TTL, null, FACTORY)));
+      assertEquals(List.of(AttemptOutcome.FAILURE), outcomes);
     }
 
     @Test

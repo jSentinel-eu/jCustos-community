@@ -118,6 +118,11 @@ import java.util.Optional;
  * {@code enrolmentLinks(...)} withdraws them for every credential moved to
  * {@link CredentialStatus#DISABLED} or {@link CredentialStatus#COMPROMISED} (SC045); a failure
  * of that step under {@code failClosed()} is counted in {@link Report#revocationFailures()}.</p>
+ *
+ * <p>Tenancy (SC181): the change takes user names and serves one tenant per instance, like the
+ * {@link eu.jsentinel.jcustos.credential.store.CredentialStore} below its lifecycle service -
+ * see the section "Tenancy" there. An emergency change in a multi-tenant application runs once
+ * per tenant's credential layer.</p>
  */
 public final class MassCredentialStatusChange implements HasLogger {
 

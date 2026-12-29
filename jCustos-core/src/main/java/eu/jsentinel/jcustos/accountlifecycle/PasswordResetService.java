@@ -132,7 +132,10 @@ import static java.util.Objects.requireNonNull;
  * @deprecated since 00.86.00 (ER07-B, decision ER07-B-1): for a "forgot password" flow use
  *     {@link eu.jsentinel.jcustos.credential.reset.PasswordResetService}, which resolves the
  *     account itself, checks the new password and replaces it. This service stays available
- *     and maintained; no removal is scheduled.
+ *     and maintained; no removal is scheduled. The successor knows no tenant (SC181): it serves
+ *     one tenant per instance over stores keyed by user name. A multi-tenant application runs
+ *     it once per tenant with its own stores, or keeps this tenant-bound service until the
+ *     successor takes a tenant.
  */
 @ExperimentalJCustosApi
 @Deprecated(since = "00.86.00")
@@ -220,8 +223,13 @@ public final class PasswordResetService implements HasLogger {
    * open link stays valid and nothing is sent; since 00.86.00 the refusal is
    * audited ({@link PasswordResetRejected.Reason#THROTTLED}). The
    * service cannot run a step-up itself, so it fails closed.
-   * {@link AbuseDecision.Delay} lets the request pass; the pause is the
-   * adapter's to apply. The service reports every admitted request back
+   * Since 00.87.00 (SC183, CWE-799, decision SC183-D1)
+   * {@link AbuseDecision.Delay} refuses the request in the same way and
+   * counts it as a failure: the service cannot pause, and its result cannot
+   * tell the adapter about a pause. With {@code AbuseLimitsPolicy.defaults()}
+   * a subject gets three links and a client address ten per hour; until
+   * 00.86.00 a delayed request was issued and the limits were six and thirty.
+   * The service reports every admitted request back
    * through {@link AbuseDetectionService#complete} (or
    * {@link AbuseDetectionService#abandon} for a step-up refusal), so the
    * adapter must not record {@code RESET_REQUEST} a second time. With

@@ -149,9 +149,14 @@ chown jcustos:jcustos /etc/jcustos/totp-keys/totp-2026
 chmod 0400 /etc/jcustos/totp-keys/totp-2026
 ```
 
-The directory is writable only by its owner, each file is a regular file with a single name, owned
-by the service user, mode `0400` or `0600`, and no symbolic link; anything else refuses the start
-with `totp/cipher-key-rejected`, naming the file, never its content. The application loads the
+The directory is no symbolic link and, on POSIX, writable only by its owner; each file is a regular
+file and no symbolic link and, on POSIX, owned by the service user with mode `0400` or `0600`, with
+a single name where the filesystem reports the link count; anything else refuses the start with
+`totp/cipher-key-rejected`, naming the file, never its content. On a filesystem without POSIX
+attributes (Windows) owner and permissions are not checked: the start logs a WARN line per
+directory and file (JS-SEC-016) and loads the keys, and the operator restricts the ACLs to the
+service account (SC179, see "Filesystems without POSIX attributes (Windows)" in
+`docs/security/credentials/standards/pkcs11-hsm-pepper-key.md`). The application loads the
 keys with
 
 ```java
@@ -241,8 +246,9 @@ last retired generation is still refused as retired, older retired codes are rem
 next generation - so an account holds at most two generations. A fresh second factor still
 allows several generations within the five minutes the proof counts as fresh, each costing a KDF
 run per code: wire `DefaultRecoveryCodeService.withAbuseDetection(abuseDetection)` with the
-application's `AbuseDetectionService`; `AbuseLimitsPolicy.defaults()` allows six generations per
-account and hour (`AbuseAttemptType.RECOVERY_CODE_GENERATION`), a refused one is answered
+application's `AbuseDetectionService`; `AbuseLimitsPolicy.defaults()` allows three generations per
+account and hour (`AbuseAttemptType.RECOVERY_CODE_GENERATION`: delay from the fourth, which the
+service refuses like a block since 00.87.00, SC183; until then six), a refused one is answered
 `RecoveryCodeError.Throttled` and leaves the open codes valid. If the heap cannot hold the bound,
 lower `maxEntriesPerStore`; that also lowers the number of accounts that can hold codes.
 

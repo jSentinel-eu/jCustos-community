@@ -1480,6 +1480,12 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * {@code credential/reset-token-store-capacity-exceeded} and {@code replaceOpenTokens} with
    * {@code ResetTokenCapacityExceeded}, while an account may always replace its open link.</p>
    *
+   * <p>Tenancy (SC181): every call returns a new adapter over the <em>same</em> table, and
+   * links are kept apart by user name only. Two adapters of one storage are therefore not two
+   * stores: a link saved through one for {@code alice} is found through the other. A
+   * multi-tenant application opens a storage per tenant for its credential layer, or qualifies
+   * the user name with the tenant (see {@code CredentialStore}, section "Tenancy").</p>
+   *
    * @return reset-token store
    * @since 00.86.00
    */

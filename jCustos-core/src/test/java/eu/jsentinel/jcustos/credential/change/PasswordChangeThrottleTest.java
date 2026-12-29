@@ -28,8 +28,12 @@ import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.dependencies.core.net.MediaType;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.PasswordChangeRejected;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.CountingHashing;
 import eu.jsentinel.jcustos.credential.CredentialTestKit;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptContext;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDecision;
 import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
 import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
@@ -60,6 +64,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -70,8 +75,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * SL046 (CWE-307, CWE-799, CWE-208): with {@link PasswordChangeService#withAbuseDetection} the
  * change counts rejected current passwords per account and applies the shipped limit of
- * {@code PASSWORD_CHANGE} - three failures delay, six block within 15 minutes. A blocked attempt
- * runs no KDF, whatever the password. An unknown user name, a blocked credential and one that
+ * {@code PASSWORD_CHANGE} - three failures delay, six block within 15 minutes. Since SC183
+ * (decision SC183-D2) the service refuses a delayed attempt like a blocked one and counts it, so
+ * the fourth attempt is refused and the refusals reach the block. A refused attempt runs no KDF,
+ * whatever the password. An unknown user name, a blocked credential and one that
  * requires a reset cost one KDF run like a wrong password.
  *
  * <p>The throttle is the real {@link InMemoryAbuseDetectionService} over
@@ -84,6 +91,7 @@ class PasswordChangeThrottleTest {
   private static final String CURRENT = "the current password";
   private static final String NEXT = "a brand new password";
   private static final String CLIENT = "192.0.2.10";
+  private static final int DELAY_AT = 3;
   private static final int BLOCK_AT = 6;
 
   private final CredentialTestKit kit = new CredentialTestKit();
@@ -106,12 +114,12 @@ class PasswordChangeThrottleTest {
   }
 
   @Test
-  @DisplayName("six wrong current passwords are rejected; the seventh attempt is refused without a KDF run, even with the right password")
-  void seventhAttemptIsRefusedWithoutKdf() {
+  @DisplayName("three wrong current passwords are rejected; the fourth attempt is refused without a KDF run, even with the right password (SC183)")
+  void fourthAttemptIsRefusedWithoutKdf() {
     kit.register("alice", CURRENT, CredentialStatus.ACTIVE);
     PasswordChangeService service = throttled();
 
-    for (int i = 0; i < BLOCK_AT; i++) {
+    for (int i = 0; i < DELAY_AT; i++) {
       assertSame(PasswordChangeResult.CurrentPasswordRejected.INSTANCE,
           service.change(command("alice", "guess " + i, NEXT), CLIENT), "guess " + i);
     }
@@ -130,12 +138,41 @@ class PasswordChangeThrottleTest {
   }
 
   @Test
+  @DisplayName("SC183: the attempts refused on the delay count on, so the block is reached and lasts")
+  void delayedRefusalsReachTheBlock() {
+    kit.register("alice", CURRENT, CredentialStatus.ACTIVE);
+    PasswordChangeService service = throttled();
+    for (int i = 0; i < DELAY_AT; i++) {
+      service.change(command("alice", "guess " + i, NEXT), CLIENT);
+    }
+    for (int i = DELAY_AT; i < BLOCK_AT; i++) {
+      assertSame(PasswordChangeResult.VerificationUnavailable.INSTANCE,
+          service.change(command("alice", "guess " + i, NEXT), CLIENT), "attempt " + (i + 1));
+    }
+
+    // the refusals were counted as failures: the throttle now blocks the account
+    AbuseAttemptContext next = new AbuseAttemptContext(AbuseAttemptType.PASSWORD_CHANGE,
+        Optional.of("alice"), Optional.of(CLIENT), TenantId.DEFAULT, kit.clock.instant());
+    assertInstanceOf(AbuseDecision.Block.class, throttle.evaluate(next),
+        "given back instead of counted, the refusals would have left the account on the delay");
+    assertSame(PasswordChangeResult.VerificationUnavailable.INSTANCE,
+        service.change(command("alice", CURRENT, NEXT), CLIENT));
+    assertTrue(kit.passwordIs("alice", CURRENT));
+    long throttled = kit.audit.events.stream()
+        .filter(PasswordChangeRejected.class::isInstance)
+        .map(PasswordChangeRejected.class::cast)
+        .filter(event -> event.reason() == PasswordChangeRejected.Reason.THROTTLED)
+        .count();
+    assertEquals(BLOCK_AT - DELAY_AT + 1, throttled, "every refusal is audited as THROTTLED");
+  }
+
+  @Test
   @DisplayName("other spellings of the account share one counter")
   void spellingsShareTheCounter() {
     kit.register("alice", CURRENT, CredentialStatus.ACTIVE);
     PasswordChangeService service = throttled();
 
-    for (int i = 0; i < BLOCK_AT; i++) {
+    for (int i = 0; i < DELAY_AT; i++) {
       String spelling = i % 2 == 0 ? "alice" : "ALICE";
       service.change(command(spelling, "guess " + i, NEXT), CLIENT);
     }
@@ -157,13 +194,14 @@ class PasswordChangeThrottleTest {
     assertInstanceOf(PasswordChangeResult.Succeeded.class,
         service.change(command("alice", CURRENT, NEXT), CLIENT));
 
-    // five failures, a success, five failures: without the reset the sixth would be blocked
-    for (int i = 0; i < BLOCK_AT - 1; i++) {
+    // two failures, a success, two failures: without the reset the success after them would
+    // be refused on the delay (SC183)
+    for (int i = 0; i < DELAY_AT - 1; i++) {
       service.change(command("alice", "guess " + i, CURRENT), CLIENT);
     }
     assertInstanceOf(PasswordChangeResult.Succeeded.class,
         service.change(command("alice", NEXT, CURRENT), CLIENT));
-    for (int i = 0; i < BLOCK_AT - 1; i++) {
+    for (int i = 0; i < DELAY_AT - 1; i++) {
       assertSame(PasswordChangeResult.CurrentPasswordRejected.INSTANCE,
           service.change(command("alice", "again " + i, NEXT), CLIENT));
     }
@@ -179,7 +217,7 @@ class PasswordChangeThrottleTest {
         new SemaphoreKdfExecutionLimiter(new KdfResourceBudget(1, Duration.ofMillis(20)));
     PasswordChangeService service = plain(PasswordHashingServices.defaults(fastPolicy(), limiter))
         .withAbuseDetection(throttle);
-    for (int i = 0; i < BLOCK_AT - 1; i++) {
+    for (int i = 0; i < DELAY_AT - 1; i++) {
       service.change(command("alice", "guess " + i, NEXT), CLIENT);
     }
 
@@ -191,8 +229,8 @@ class PasswordChangeThrottleTest {
     }
 
     assertSame(PasswordChangeResult.CurrentPasswordRejected.INSTANCE,
-        service.change(command("alice", "guess 6", NEXT), CLIENT),
-        "the shed attempts must not have pushed the counter to the block");
+        service.change(command("alice", "guess 3", NEXT), CLIENT),
+        "the shed attempts must not have pushed the counter to the delay");
     assertSame(PasswordChangeResult.VerificationUnavailable.INSTANCE,
         service.change(command("alice", CURRENT, NEXT), CLIENT));
   }
@@ -201,7 +239,7 @@ class PasswordChangeThrottleTest {
   @DisplayName("unknown user names are counted too, so a name that exists is not singled out by the throttle")
   void unknownNamesAreCounted() {
     PasswordChangeService service = throttled();
-    for (int i = 0; i < BLOCK_AT; i++) {
+    for (int i = 0; i < DELAY_AT; i++) {
       assertSame(PasswordChangeResult.NotFound.INSTANCE,
           service.change(command("nobody", "guess " + i, NEXT), CLIENT));
     }
@@ -260,7 +298,7 @@ class PasswordChangeThrottleTest {
   }
 
   @Test
-  @DisplayName("end to end over HTTP: from the seventh wrong request the endpoint answers 429, and a right request then changes nothing")
+  @DisplayName("end to end over HTTP: from the fourth wrong request the endpoint answers 429 (SC183), and a right request then changes nothing")
   void endToEndOverHttp() throws Exception {
     kit.register("alice", CURRENT, CredentialStatus.ACTIVE);
     ChangeEndpoint endpoint = new ChangeEndpoint(throttled());
@@ -272,13 +310,13 @@ class PasswordChangeThrottleTest {
     try (HttpClient client = HttpClient.newHttpClient()) {
       URI uri = URI.create("http://127.0.0.1:" + server.getAddress().getPort()
           + ChangeEndpoint.PATH);
-      for (int i = 0; i < BLOCK_AT; i++) {
+      for (int i = 0; i < DELAY_AT; i++) {
         assertEquals(HttpStatus.BAD_REQUEST.code(),
             post(client, uri, "session-of-alice", "guess " + i, NEXT), "request " + i);
       }
 
       assertEquals(HttpStatus.TOO_MANY_REQUESTS.code(),
-          post(client, uri, "session-of-alice", "guess 7", NEXT));
+          post(client, uri, "session-of-alice", "guess 4", NEXT));
       assertEquals(HttpStatus.TOO_MANY_REQUESTS.code(),
           post(client, uri, "session-of-alice", CURRENT, NEXT));
       assertTrue(kit.passwordIs("alice", CURRENT), "the right request after the block changed nothing");

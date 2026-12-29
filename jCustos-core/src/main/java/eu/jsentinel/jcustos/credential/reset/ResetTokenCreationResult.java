@@ -59,6 +59,8 @@ public sealed interface ResetTokenCreationResult
    * ({@link PasswordResetService#withAbuseDetection}) — the request was
    * refused by it (JS-SEC-121, CWE-799). A throttled request yields this
    * variant for unknown usernames as well, and it retires no open link.
+   * Since 00.87.00 (SC183) a delay of the throttle refuses the request too,
+   * so this variant also answers the requests from the delay threshold on.
    *
    * <p>Since 00.85.00 (NB04-1, CWE-203, CWE-770) a reset-token store that is
    * full of other open links also yields this variant instead of an

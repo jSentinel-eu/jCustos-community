@@ -198,14 +198,19 @@ import java.util.function.Function;
  * the attempt with {@link PasswordChangeResult.VerificationUnavailable} and the audit
  * reason {@link PasswordChangeRejected.Reason#THROTTLED}: the current password is not
  * verified, so a refused guess learns nothing and costs no KDF run (decision
- * SL046-D1). {@link AbuseDecision.Delay} lets the attempt pass; the pause is the
- * adapter's to apply. The service reports every admitted attempt back: a rejected
+ * SL046-D1). Since SC183 (CWE-799, decision SC183-D2) {@link AbuseDecision.Delay}
+ * refuses the attempt in the same way and counts it as {@link AttemptOutcome#FAILURE}:
+ * the service cannot pause, and {@link PasswordChangeResult} cannot tell the adapter
+ * about a pause, so a delay that let the attempt pass left only the block threshold in
+ * force. The service reports every admitted attempt back: a rejected
  * current password and an unknown user name as {@link AttemptOutcome#FAILURE}, a
  * verified current password as {@link AttemptOutcome#SUCCESS}, which clears the
  * account's failure counter; an attempt that says nothing about the current password
  * - a refused new password, a blocked credential, a shed verification (JS-SEC-126) -
  * is given back ({@link AbuseDetectionService#abandon}). {@link AbuseLimitsPolicy#defaults()}
- * delays from the third and blocks from the sixth failure within 15 minutes.</p>
+ * delays after three and blocks after six failures within 15 minutes, so an account gets
+ * three verified guesses of its current password per 15 minutes; the attempts refused on
+ * the delay count on until the block is reached.</p>
  *
  * <p>Without the seam nothing is counted. Up to 00.86.00 the class said "refusals are
  * not throttled: a change needs an authenticated session, and every guess of the
@@ -265,6 +270,9 @@ import java.util.function.Function;
  * {@link SessionHandlingDecision} is then only a recommendation to the
  * adapter — no new password is checked against a list, the history or the
  * context-aware rules, and nothing is throttled.</p>
+ *
+ * <p>Tenancy (SC181): the service addresses accounts by user name and serves one tenant per
+ * instance, like the {@link CredentialStore} it works on - see the section "Tenancy" there.</p>
  */
 public final class PasswordChangeService implements HasLogger {
 
@@ -525,10 +533,15 @@ public final class PasswordChangeService implements HasLogger {
         Optional.ofNullable(clientAddress), TenantId.DEFAULT, Instant.now(clock));
     AbuseDecision decision = abuseDetection.admit(attempt);
     if (decision instanceof AbuseDecision.Block
-        || decision instanceof AbuseDecision.RequireAdditionalCheck) {
+        || decision instanceof AbuseDecision.RequireAdditionalCheck
+        || decision instanceof AbuseDecision.Delay) {
       if (decision instanceof AbuseDecision.RequireAdditionalCheck) {
         // The service cannot run a step-up: refused, and the admission given back.
         abandonAttempt(abuseDetection, attempt);
+      } else if (decision instanceof AbuseDecision.Delay) {
+        // SC183 (CWE-799, decision SC183-D2): the service cannot pause and its result
+        // cannot carry the pause - refused, and counted, so the block stays reachable.
+        completeAttempt(abuseDetection, attempt, AttemptOutcome.FAILURE);
       }
       // Decision SL046-D1: "try again later" - no verification, no KDF run.
       return rejected(subjectOf(existing, command),

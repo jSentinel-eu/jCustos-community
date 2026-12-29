@@ -369,9 +369,10 @@ class ResetRequestLockoutTest {
     PasswordResetService reset = service(kit).withAbuseDetection(
         new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), kit.audit));
 
-    // Default per-username limit for RESET_REQUEST: block from the 6th request per hour.
+    // Default per-username limit for RESET_REQUEST: delay from the 4th request per hour, and
+    // since SC183 the service refuses a delayed request like a blocked one.
     String newest = null;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 3; i++) {
       newest = wire(reset.issue("alice", TTL, "2001:db8::" + (i + 1)));
       kit.clock.advance(Duration.ofSeconds(1));
     }
@@ -380,7 +381,7 @@ class ResetRequestLockoutTest {
     for (int i = 0; i < 50; i++) {
       assertSame(ResetTokenCreationResult.Blocked.INSTANCE,
           reset.issue("alice", TTL, "2001:db8::ff" + i),
-          "request " + (7 + i) + " within the hour must be refused");
+          "request " + (4 + i) + " within the hour must be refused");
       kit.clock.advance(Duration.ofSeconds(1));
     }
 
@@ -398,7 +399,7 @@ class ResetRequestLockoutTest {
     PasswordResetService reset = service(kit).withAbuseDetection(
         new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), kit.audit));
 
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 3; i++) {
       assertSame(ResetTokenCreationResult.UnknownUser.INSTANCE,
           reset.issue("nobody", TTL, "2001:db8::" + (i + 1)));
       kit.clock.advance(Duration.ofSeconds(1));

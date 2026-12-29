@@ -85,6 +85,18 @@ class DocsReferencesTest(unittest.TestCase):
         code, problems = self.run_on(CORRECTED)
         self.assertEqual((0, []), (code, problems))
 
+    def test_a_page_path_in_backticks_that_does_not_exist_is_reported(self):
+        # SC180: the provider-compromise playbook pointed to a playbook directory that does not
+        # exist, written in backticks; a path inside a code block is not a reference
+        page = ("# Provider compromise\n\n"
+                "- Fall back to the reset flow (see `../../playbooks/reset-abuse.md`).\n"
+                "- The trust page is `./trust.md#maintenance`, the FIPS page `../fips.md`.\n"
+                "\n```\ncat ../../playbooks/elsewhere.md\n```\n")
+        code, problems = self.run_on(page, files={"docs/security/fips.md": "# FIPS\n"})
+        self.assertEqual(1, code)
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("page ../../playbooks/reset-abuse.md does not exist", problems[0])
+
     def test_an_unresolved_qualified_name_and_a_test_path_are_reported(self):
         code, problems = self.run_on(
             "`eu.jsentinel.jcustos.standards.Missing` and\n"

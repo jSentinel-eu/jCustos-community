@@ -90,9 +90,21 @@ such a route is a probe with an oversized request path. The WARN line
    if any does, the leak is in the consuming application, not
    in the framework.
 4. **Correlate with abuse patterns.**
-   `AbusePatternSignal` events should match the throttle decisions
-   in `RateLimitExceeded`. Mismatches indicate a misconfigured
-   detector window.
+   Compare the distribution of `RateLimitExceeded` by scope
+   (`LOGIN/...`, `RESET_REQUEST/USERNAME`,
+   `RESET_REQUEST/CLIENT_ADDRESS`, `RESET_CONSUME/CLIENT_ADDRESS`)
+   with the refusals the services audit - `LoginFailed`,
+   `PasswordResetRejected` and `EmailVerificationRejected` with
+   their reasons and summed `refusals`. Many `UNKNOWN_USER` or
+   `INVALID_CREDENTIALS` refusals from few address buckets without a
+   matching `RateLimitExceeded` point to limits that are too loose
+   or a throttle that is not wired. No jCustos component publishes
+   `AbusePatternSignal` as an audit event (V00.87.00, SC182, decision
+   SC182-D1): the `AbusePatternMonitor` hands its signals only to the
+   `signalSink` the integrator wired. Without that wiring, no signals
+   mean "detector not wired", not "no pattern"; with it, compare the
+   integrator's signal records with `RateLimitExceeded` in the same
+   way.
 5. **Verify rehash health.**
    Successful verifications with `rehashRequired=true` should
    produce a matching `CredentialRehashed` event soon after. A

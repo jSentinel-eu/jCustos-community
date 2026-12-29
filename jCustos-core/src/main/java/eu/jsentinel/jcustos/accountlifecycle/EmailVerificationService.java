@@ -218,8 +218,13 @@ public final class EmailVerificationService implements HasLogger {
    * audited ({@link EmailVerificationRejected.Reason#THROTTLED}). On an address
    * change, call {@link #revokeAll(SubjectId)} first: a throttled request for the
    * new address leaves the link for the old one open (SC039).
-   * {@link AbuseDecision.Delay} lets the request pass; the pause is the
-   * adapter's to apply. The service reports every admitted request back
+   * Since 00.87.00 (SC183, CWE-799, decision SC183-D1)
+   * {@link AbuseDecision.Delay} refuses the request in the same way and
+   * counts it as a failure: the service cannot pause, and its result cannot
+   * tell the adapter about a pause. With {@code AbuseLimitsPolicy.defaults()}
+   * a subject gets three links and a client address ten per hour; until
+   * 00.86.00 a delayed request was issued and the limits were six and thirty.
+   * The service reports every admitted request back
    * through {@link AbuseDetectionService#complete} (or
    * {@link AbuseDetectionService#abandon}), so the adapter must not record
    * {@code VERIFICATION_REQUEST} a second time.</p>

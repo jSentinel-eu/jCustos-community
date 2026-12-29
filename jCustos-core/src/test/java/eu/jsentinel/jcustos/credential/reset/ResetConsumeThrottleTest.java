@@ -42,8 +42,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * SL046 (CWE-799, decision SL046-D2): with a throttle, the consume of reset links is limited per
- * client address by the shipped {@code RESET_CONSUME} limit - 30 consumes within 15 minutes. A
- * refused consume reads nothing and runs no KDF; without a client address nothing is counted.
+ * client address by the shipped {@code RESET_CONSUME} limit - a delay after 10 and a block after
+ * 30 consumes within 15 minutes; since SC183 the service refuses the delayed ones as well (see
+ * {@link ResetRequestDelayHandlingTest}). A refused consume reads nothing and runs no KDF; without
+ * a client address nothing is counted.
  *
  * <p>Real stores, the real throttle over {@link AbuseLimitsPolicy#defaults()}, the real hashing
  * pipeline behind a counting JDK proxy.</p>

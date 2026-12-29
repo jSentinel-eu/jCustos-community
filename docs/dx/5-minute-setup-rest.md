@@ -662,8 +662,9 @@ SingleUseTokenStore<RecoveryCodeRecord> recoveryCodeStore =     // EclipseStoreJ
 DefaultRecoveryCodeService codes = new DefaultRecoveryCodeService(recoveryCodeStore, hashing,
     RecoveryCodeEligibility.byRoles(evaluator, roleStore), stepUp, signInPaths)
     .withCodeCount(policy.recoveryCodeCount())                   // the SecurityKeyPolicy of the rules
-    .withAbuseDetection(abuseDetection);                         // 00.87.00 (SC109): a seventh
-                                                                 // generation per hour answers 429
+    .withAbuseDetection(abuseDetection);                         // 00.87.00 (SC109, SC183): a
+                                                                 // fourth generation per hour
+                                                                 // answers 429
 EnrolmentLinkStore links = ...;                     // also given to the ceremony service:
                                                     // .enrolmentLinks(links)
 EnrolmentLinkRedemption redemption = new EnrolmentLinkRedemption(links, signInPaths,

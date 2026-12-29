@@ -51,6 +51,13 @@ public sealed interface AbuseDecision
    * Honour the attempt but pause for {@code delay} first — a soft
    * brake that slows automated scanners without locking the user
    * out.
+   *
+   * <p>Only a caller that can pause applies it that way. Since 00.87.00
+   * (SC183, decisions SC183-D1 and SC183-D2) the services of the core that
+   * cannot pause and cannot hand the pause to their adapter - the reset,
+   * verification, single-use token, recovery-code, enrolment-link and
+   * password-change services with {@code withAbuseDetection(...)} - refuse
+   * a delayed attempt like a blocked one and count it as a failure.</p>
    */
   record Delay(Duration delay, AbuseDimension dimension)
       implements AbuseDecision {

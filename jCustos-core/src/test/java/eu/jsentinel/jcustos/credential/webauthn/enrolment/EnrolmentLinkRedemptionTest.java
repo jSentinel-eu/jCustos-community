@@ -421,6 +421,35 @@ class EnrolmentLinkRedemptionTest {
     }
 
     @Test
+    @DisplayName("SC183: with the shipped limit the eleventh link of one address within 15 minutes is delayed, and a delay refuses with its pause as the time to wait")
+    void delay_refusesLikeABlock() {
+      InMemoryAbuseDetectionService throttle =
+          new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), audit);
+      EnrolmentLinkRedemption throttled =
+          redemption.withAbuseDetection(throttle, AbuseAttemptType.RESET_CONSUME);
+      SecretValue link = issue(ALICE);
+      int delayAt = AbuseLimitsPolicy.defaults()
+          .limit(AbuseAttemptType.RESET_CONSUME, AbuseDimension.CLIENT_ADDRESS).orElseThrow()
+          .delayAt();
+
+      for (int i = 0; i < delayAt; i++) {
+        assertInstanceOf(EnrolmentRedemptionError.Rejected.class, failure(throttled.inspect(
+            TENANT, SecretValue.ofString("forged-link-" + i), ADDRESS, SESSION)));
+      }
+      int rejected = audited(EnrolmentLinkRejected.class).size();
+
+      EnrolmentRedemptionError.Throttled refused = assertInstanceOf(
+          EnrolmentRedemptionError.Throttled.class,
+          failure(throttled.redeem(TENANT, link, Optional.empty(), ADDRESS, SESSION)));
+
+      assertEquals(Duration.ofSeconds(1), refused.retryAfter(), "the delay of the policy");
+      assertEquals(rejected, audited(EnrolmentLinkRejected.class).size(),
+          "a delayed attempt is not checked and writes no audit record");
+      assertEquals(1, links.openFor(TENANT, ALICE).size(), "the link was not consumed");
+      success(throttled.redeem(TENANT, link, Optional.empty(), "198.51.100.9", SESSION));
+    }
+
+    @Test
     @DisplayName("without a throttle every presented link is checked, as before")
     void withoutThrottle_everyLinkIsChecked() {
       for (int i = 0; i < 5; i++) {

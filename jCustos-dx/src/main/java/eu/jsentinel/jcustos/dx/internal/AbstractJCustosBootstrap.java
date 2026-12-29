@@ -2542,6 +2542,17 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * as {@code dx/credential-<entry>-recorded-not-wired} (WARNING; STRICT → ERROR),
    * exactly like {@code .rateLimit(...)} since JS-SEC-055 — never as an
    * active service.</p>
+   *
+   * <p>{@code .modern()} without {@code jCustos-crypto-bc} is
+   * {@code credentials/modern-without-bc} (ERROR, STRICT refuses the start) and
+   * registers nothing - no PBKDF2 fallback, also not with
+   * {@code .pbkdf2Defaults()} or {@code .hashing(...)} beside it. Since 00.87.00
+   * (SC180, CWE-1188) the pass still reports what is left inert: a pepper as
+   * {@code dx/credential-pepper-recorded-not-wired}, the recorded credential
+   * entries, and {@code credentials/missing-hashing} when change or reset need
+   * a pipeline that was not registered. Until then the pass returned after
+   * {@code credentials/modern-without-bc}, and the pepper that the resolver's
+   * PBKDF2 default no longer applied went unreported.</p>
    */
   protected final void applyCredentialConfiguration(List<RegisteredJCustosService> services,
                                                     List<JCustosBootstrapWarning> warnings) {
@@ -2555,27 +2566,35 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     PepperService pepper = cred.pepperService();
     boolean pepperComposed = false;
     boolean builtWithoutPepper = false;
+    // SC180: an explicit .modern() that cannot be honoured registers no pipeline at all, but
+    // the findings below still name what is left inert
+    boolean modernUnavailable = false;
 
     // .modern() probe: load BouncyCastleHashingServices.modern(...) reflectively
     if (cred.modernRequested()) {
       Object loaded = loadModernHashingService(handedOver == null ? pepper : null);
       if (loaded == null) {
         report(warnings, FindingCode.CREDENTIALS_MODERN_WITHOUT_BC,
-            pepper == null
+            (pepper == null
                 ? ".modern() requires the jCustos-crypto-bc module on the classpath."
                 : ".modern() with .pepper(...) requires the jCustos-crypto-bc module, version"
-                    + " 00.84.00 or later, on the classpath.",
+                    + " 00.84.00 or later, on the classpath.")
+                + " No password pipeline is registered; until this is fixed"
+                + " JCustosServiceResolver.credentialHashingService() returns the PBKDF2 default"
+                + " pipeline without a pepper.",
             "Add the dependency:\n"
                 + "  <dependency>\n"
                 + "    <groupId>eu.jsentinel.jcustos</groupId>\n"
                 + "    <artifactId>jCustos-crypto-bc</artifactId>\n"
                 + "    <version>${jcustos.version}</version>\n"
-                + "  </dependency>");
-        // do not register anything further when the explicit modern
-        // request can't be honored
-        return;
-      }
-      if (cred.hashingService() == null) {
+                + "  </dependency>\n"
+                + "or, while BouncyCastle has to stay off the classpath, replace .modern() with"
+                + " .pbkdf2Defaults() and keep .pepper(...) (see"
+                + " docs/security/credentials/playbooks/provider-compromise.md).");
+        // never a silent fallback: nothing is registered when the explicit modern request
+        // can't be honoured
+        modernUnavailable = true;
+      } else if (cred.hashingService() == null) {
         cred.hashingService((PasswordHashingService) loaded);
         pepperComposed = pepper != null;
         builtWithoutPepper = pepper == null;
@@ -2583,7 +2602,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     }
 
     // .pbkdf2Defaults(): set BOTH worlds; never overwrite an explicit choice
-    if (cred.pbkdf2DefaultsRequested()) {
+    if (cred.pbkdf2DefaultsRequested() && !modernUnavailable) {
       if (cred.passwordHasher() == null) {
         cred.passwordHasher(new Pbkdf2PasswordHasher());
       }
@@ -2599,7 +2618,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     }
 
     // legacy hasher path
-    if (cred.passwordHasher() != null) {
+    if (cred.passwordHasher() != null && !modernUnavailable) {
       JCustosServiceResolver.setPasswordHashingService(cred.passwordHasher());
       services.add(new RegisteredJCustosService(
           PasswordHasher.class, cred.passwordHasher().getClass(),
@@ -2610,7 +2629,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // through its own resolver slot, never the legacy PasswordHasher setter —
     // so .modern() really activates Argon2id for everything that resolves
     // JCustosServiceResolver.credentialHashingService().
-    if (cred.hashingService() != null) {
+    boolean hashingRegistered = cred.hashingService() != null && !modernUnavailable;
+    if (hashingRegistered) {
       JCustosServiceResolver.setCredentialHashingService(cred.hashingService());
       services.add(new RegisteredJCustosService(
           PasswordHashingService.class, cred.hashingService().getClass(),
@@ -2630,6 +2650,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         services.add(new RegisteredJCustosService(
             PepperService.class, pepper.getClass(), ServiceSource.EXPLICIT.value(), false));
         pepperActiveKeyProblem(pepper).ifPresent(warnings::add);
+      } else if (modernUnavailable) {
+        reportPepperNotWiredWithoutModern(pepper.getClass(), warnings);
       } else {
         reportPepperNotWired(pepper.getClass(), handedOver != null, warnings);
       }
@@ -2666,13 +2688,33 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     }
 
     // STRICT-ERROR validation: change/reset need a hashing service
+    // SC180: what counts is the pipeline that was registered, not the one that was asked for
     boolean needsHashing = cred.passwordChangeService() != null
         || cred.passwordResetService() != null;
-    if (needsHashing && cred.hashingService() == null) {
+    if (needsHashing && !hashingRegistered) {
       report(warnings, FindingCode.CREDENTIALS_MISSING_HASHING,
-          "PasswordChangeService / PasswordResetService configured without .hashing(...).",
+          modernUnavailable
+              ? "PasswordChangeService / PasswordResetService configured, but no password"
+                  + " pipeline is registered: .modern() could not be honoured without"
+                  + " jCustos-crypto-bc."
+              : "PasswordChangeService / PasswordResetService configured without .hashing(...).",
           "Call .hashing(...) or .pbkdf2Defaults() before .passwordChange(...) / .passwordReset(...).");
     }
+  }
+
+  /**
+   * SC180: the pepper of a {@code .modern()} that cannot be honoured. No pipeline is registered,
+   * so {@code credentialHashingService()} falls back to the unpeppered PBKDF2 defaults.
+   */
+  private void reportPepperNotWiredWithoutModern(Class<?> impl,
+                                                 List<JCustosBootstrapWarning> warnings) {
+    report(warnings, FindingCode.CREDENTIAL_PEPPER_RECORDED_NOT_WIRED,
+        ".pepper(...) recorded " + impl.getName() + ", but .modern() registered no pipeline"
+            + " without jCustos-crypto-bc; credentialHashingService() falls back to the"
+            + " unpeppered PBKDF2 defaults, and every password set now is stored without the"
+            + " pepper (SC180).",
+        "Restore jCustos-crypto-bc, or replace .modern() with .pbkdf2Defaults() and keep this"
+            + " .pepper(...) (see docs/security/credentials/playbooks/provider-compromise.md).");
   }
 
   private void reportRecordedNotWired(FindingCode code, String call, Class<?> impl,

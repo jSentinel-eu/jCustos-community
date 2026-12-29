@@ -163,8 +163,12 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
    * the owner's key as user name, the client address and the owner's tenant, before the store
    * is touched. {@link AbuseDecision.Block} and {@link AbuseDecision.RequireAdditionalCheck}
    * refuse with {@link IssueRefusal.Throttled} (the service cannot run a step-up, so it fails
-   * closed); {@link AbuseDecision.Delay} lets the request pass. Every admitted request is
-   * reported back through {@link AbuseDetectionService#complete}, a step-up refusal through
+   * closed). Since 00.87.00 (SC183, CWE-799, decision SC183-D1) {@link AbuseDecision.Delay}
+   * refuses with {@link IssueRefusal.Throttled} as well and is reported as
+   * {@link AttemptOutcome#FAILURE}: the service cannot pause, and its result cannot hand a pause
+   * to the adapter, so a delay that let the request pass would leave only the block threshold in
+   * force. Until 00.86.00 a delayed request was issued. Every admitted request is reported back
+   * through {@link AbuseDetectionService#complete}, a step-up refusal through
    * {@link AbuseDetectionService#abandon}.
    *
    * @param abuseDetection the throttle; non-null
@@ -281,6 +285,12 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
     }
     if (decision instanceof AbuseDecision.RequireAdditionalCheck) {
       reportToThrottle("abandon", () -> abuseDetection.abandon(attempt));
+      return refuseIssue(owner, new IssueRefusal.Throttled());
+    }
+    if (decision instanceof AbuseDecision.Delay) {
+      // SC183 (CWE-799, decision SC183-D1): the service cannot pause and its result cannot
+      // carry the pause, so a delay is refused - and counted, so the block stays reachable.
+      reportToThrottle("complete", () -> abuseDetection.complete(attempt, AttemptOutcome.FAILURE));
       return refuseIssue(owner, new IssueRefusal.Throttled());
     }
     AttemptOutcome outcome = AttemptOutcome.FAILURE;

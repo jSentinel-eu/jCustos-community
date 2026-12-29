@@ -593,7 +593,8 @@ RecoveryCodeService recoveryCodes = new DefaultRecoveryCodeService(
 
 Since 00.87.00 (SC109) `withAbuseDetection` counts every new generation as
 `AbuseAttemptType.RECOVERY_CODE_GENERATION` per account: `AbuseLimitsPolicy.defaults()` allows
-six per hour, the seventh is answered `RecoveryCodeError.Throttled`, and `RecoveryCodesPanel`
+three per hour - the fourth is delayed, and the service refuses a delay like a block (SC183) -,
+the fourth is answered `RecoveryCodeError.Throttled`, and `RecoveryCodesPanel`
 shows `jcustos.webauthn.recovery.throttled`. The store keeps one retired generation per account,
 so a code of the generation just replaced is still refused as retired.
 

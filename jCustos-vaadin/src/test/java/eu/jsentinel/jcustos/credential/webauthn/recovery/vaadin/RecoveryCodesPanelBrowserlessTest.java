@@ -171,13 +171,13 @@ class RecoveryCodesPanelBrowserlessTest extends BrowserlessTest {
   }
 
   @Test
-  @DisplayName("SC109: a throttled new generation says so, not that the codes are unavailable")
+  @DisplayName("SC109, SC183: a throttled new generation (the fourth within the hour) says so, not that the codes are unavailable")
   void throttledGeneration() {
     RecoveryCodesTestView.service = kit.service.withAbuseDetection(
         new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), kit.audit));
     open();
     kit.freshProof(currentSession(), ALICE);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 3; i++) {
       generate();
     }
     List<String> lastShown = shownCodes();
@@ -187,7 +187,7 @@ class RecoveryCodesPanelBrowserlessTest extends BrowserlessTest {
 
     assertEquals("Too many attempts. Please try again later.",
         text(RecoveryCodesPanel.MESSAGE_ID));
-    assertEquals(6, kit.audit.all(RecoveryCodesGenerated.class).size());
+    assertEquals(3, kit.audit.all(RecoveryCodesGenerated.class).size());
     assertEquals(10, kit.service.remaining(TenantId.DEFAULT, ALICE),
         "the throttled request leaves the last generation open");
   }

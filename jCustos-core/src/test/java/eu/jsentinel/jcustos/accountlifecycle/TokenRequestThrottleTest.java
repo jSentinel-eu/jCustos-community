@@ -119,7 +119,9 @@ class TokenRequestThrottleTest {
       accepted++;
       result = service.request(VICTIM, TTL, CLIENT);
     }
-    assertEquals(6, accepted, "the default policy blocks the seventh request per subject and hour");
+    assertEquals(3, accepted,
+        "the default policy delays the fourth request per subject and hour, and the service"
+            + " refuses a delayed request (SC183)");
     assertInstanceOf(TokenRequestRefusal.Throttled.class, refusal(result));
     int notifications = sender.received.size();
     long requested = requestedEvents();
@@ -149,7 +151,9 @@ class TokenRequestThrottleTest {
         accepted++;
       }
     }
-    assertEquals(30, accepted, "the default policy blocks the 31st request per address and hour");
+    assertEquals(10, accepted,
+        "the default policy delays the 11th request per address and hour, and the service"
+            + " refuses a delayed request (SC183)");
     assertTrue(service.request(new SubjectId("subject-x"), TTL, "198.51.100.1").isSuccess(),
         "another address has its own budget");
   }
@@ -159,7 +163,7 @@ class TokenRequestThrottleTest {
   void legacyOverloadIsThrottledAsWell() {
     PasswordResetService service = resetService(new InMemorySingleUseTokenStore<>())
         .withAbuseDetection(throttle());
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 3; i++) {
       service.request(VICTIM, TTL);
     }
     IllegalStateException refused = assertThrows(IllegalStateException.class,
@@ -190,7 +194,7 @@ class TokenRequestThrottleTest {
       accepted++;
       result = verification.request(VICTIM, "victim@example.org", TTL, CLIENT);
     }
-    assertEquals(6, accepted);
+    assertEquals(3, accepted, "the delay refuses from the fourth request (SC183)");
     assertInstanceOf(TokenRequestRefusal.Throttled.class, refusal(result));
     int notifications = sender.received.size();
     int size = verificationStore.size();

@@ -415,12 +415,12 @@ class DefaultRecoveryCodeServiceTest {
     }
 
     @Test
-    @DisplayName("SC109: regenerate is throttled per account; a refused request changes nothing")
+    @DisplayName("SC109: regenerate is throttled per account (the delay refuses since SC183); a refused request changes nothing")
     void regenerateIsThrottledPerAccount() {
       DefaultRecoveryCodeService service = service().withAbuseDetection(
           new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), kit.audit));
       IssuedRecoveryCodes last = null;
-      for (int i = 0; i < 6; i++) {
+      for (int i = 0; i < 3; i++) {
         last = regenerate(service, ALICE);
       }
       int stored = store.size();
@@ -428,7 +428,7 @@ class DefaultRecoveryCodeServiceTest {
       freshTotp(ALICE);
       RecoveryCodeError.Throttled throttled = assertInstanceOf(RecoveryCodeError.Throttled.class,
           error(service.regenerate(TENANT, ALICE, SESSION)),
-          "the seventh generation within the hour is blocked");
+          "the fourth generation within the hour is delayed, and a delay refuses (SC183)");
 
       assertTrue(throttled.retryAfter().isPositive());
       assertEquals(stored, store.size(), "a throttled request stores no code");
@@ -438,7 +438,7 @@ class DefaultRecoveryCodeServiceTest {
           .isSuccess());
       assertTrue(service.regenerate(TENANT, BOB, sessionWithProof(BOB)).isSuccess(),
           "another account is served in the same window");
-      assertEquals(6, events(RecoveryCodesGenerated.class).stream()
+      assertEquals(3, events(RecoveryCodesGenerated.class).stream()
           .filter(event -> event.subjectId().equals(ALICE.value())).count());
     }
 

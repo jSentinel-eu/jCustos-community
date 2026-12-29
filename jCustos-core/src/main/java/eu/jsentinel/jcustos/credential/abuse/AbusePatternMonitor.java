@@ -57,6 +57,17 @@ import java.util.function.Predicate;
  * Higher-level abuse-pattern detector that sits next to the
  * {@link AbuseDetectionService}.
  *
+ * <h2>Wiring</h2>
+ * <p>A building block the integrator wires (SC182, CWE-778, decision SC182-D1): no code of
+ * jCustos builds a monitor, calls {@link #observe(AbuseAttemptContext, AttemptOutcome)} or
+ * publishes its signals - neither the DX bootstraps nor the {@code withAbuseDetection(...)} seams
+ * of the reset, verification and change services. The signals go only to the
+ * {@code signalSink} handed to the constructor; {@link AbusePatternSignal} is no
+ * {@link eu.jsentinel.jcustos.audit.AuditEvent}, so nothing reaches the audit trail unless that
+ * sink writes it there. An integrator who uses the monitor builds it next to the throttle, feeds
+ * it every attempt - the attempts the throttle refuses included, they are the burst - and gives it
+ * a sink that records the signals; the cool-down (see below) already bundles them per key.</p>
+ *
  * <h2>Patterns</h2>
  * <ul>
  *   <li>{@link AbusePattern#PASSWORD_SPRAYING} — same client touches

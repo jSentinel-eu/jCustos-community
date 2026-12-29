@@ -396,6 +396,12 @@ final class PepperSourceFiles {
       } catch (IOException unreadable) {
         throw new IllegalStateException(code + ": " + file + " cannot be read ("
             + unreadable.getClass().getSimpleName() + ")");
+      } catch (IllegalArgumentException | UnsupportedOperationException unsupported) {
+        // SC179 (CWE-755): a provider that does not take an option of the open - jdk.zipfs
+        // refuses NOFOLLOW_LINKS - fails like an unreadable file, with the documented exception
+        // and the code of the source, instead of escaping load() as a provider exception
+        throw new IllegalStateException(code + ": " + file + " cannot be read ("
+            + unsupported.getClass().getSimpleName() + ")");
       }
       if (buffer.position() > maxBytes) {
         throw new IllegalStateException(code + ": " + file + " is larger than " + maxBytes

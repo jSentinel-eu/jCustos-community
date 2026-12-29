@@ -130,6 +130,14 @@ import java.util.function.Predicate;
  * in. A presented link with a wrong verifier still runs the lapse check of JS-SEC-121, as an
  * expired link did up to 00.85.00.</p>
  *
+ * <h2>Tenancy (SC181)</h2>
+ * <p>The service serves one tenant per instance. It addresses accounts by user name over a
+ * {@link CredentialStore} and a {@link ResetTokenStore} that carry no tenant, counts its
+ * throttle attempts under {@link eu.jsentinel.jcustos.authorization.api.tenant.TenantId#DEFAULT}
+ * and redeems its links under that tenant. A multi-tenant application runs one service with its
+ * own stores per tenant, or qualifies the user name with the tenant before it reaches the
+ * service; see {@link CredentialStore}.</p>
+ *
  * <p>A reset request is unauthenticated, so it must not take anything away
  * from the account's owner (JS-SEC-121, CWE-645, CWE-640). Since 00.84.00 the
  * request therefore leaves the status of a usable credential untouched: the
@@ -178,8 +186,9 @@ import java.util.function.Predicate;
  * the token is parsed or anything is looked up. A consume the throttle refuses fails with
  * {@link PasswordResetConsumeResult.Failed} and the audit reason
  * {@link PasswordResetRejected.Reason#THROTTLED}, without a store access or a KDF run.
- * {@link eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy#defaults()} delays from
- * the tenth and blocks from the thirtieth consume of one address within 15 minutes. Without
+ * {@link eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy#defaults()} delays after
+ * ten and blocks after thirty consumes of one address within 15 minutes; since SC183 the
+ * delay refuses as well, so an address gets ten consumes per 15 minutes. Without
  * a client address - {@link #consume(String, SecretValue)} - the address dimension counts
  * nothing; until 00.86.00 the consume was never throttled, and the shipped limit for
  * {@code RESET_CONSUME} applied to nothing.</p>
@@ -462,9 +471,16 @@ public final class PasswordResetService implements HasLogger {
    * {@link ResetTokenCreationResult.Blocked} — the service cannot perform an
    * additional check itself, so it fails closed; an adapter that offers a
    * step-up evaluates the throttle itself and uses a service without this
-   * seam. {@link AbuseDecision.Delay} lets the request pass; the pause is the
-   * adapter's to apply. The service reports every request it admitted back to
-   * the throttle - through {@link AbuseDetectionService#complete}, or
+   * seam. Since 00.87.00 (SC183, CWE-799, decision SC183-D1)
+   * {@link AbuseDecision.Delay} refuses the request in the same way and counts
+   * it as {@link AttemptOutcome#FAILURE}: the service cannot pause, and
+   * {@link ResetTokenCreationResult} cannot tell the adapter about a pause, so
+   * a delay that let the request pass left only the block threshold in force.
+   * With {@code AbuseLimitsPolicy.defaults()} an account gets three links and
+   * a client address ten per hour; until 00.86.00 a delayed request was issued
+   * and the limits were six and thirty. The service reports every request it
+   * admitted back to the throttle - through
+   * {@link AbuseDetectionService#complete}, or
    * {@link AbuseDetectionService#abandon} for one it refuses on a step-up
    * decision - so the adapter must not record {@code RESET_REQUEST} a second
    * time. Since 00.84.30 (SB02, CWE-367) the request is admitted through
@@ -690,6 +706,14 @@ public final class PasswordResetService implements HasLogger {
           PasswordResetRejected.Reason.THROTTLED);
       return ResetTokenCreationResult.Blocked.INSTANCE;
     }
+    if (decision instanceof AbuseDecision.Delay) {
+      // SC183 (CWE-799, decision SC183-D1): the service cannot pause and its result
+      // cannot carry the pause - refused, and counted, so the block stays reachable.
+      completeAttempt(attempt, AttemptOutcome.FAILURE);
+      refused(now, LogFieldScrubber.scrubAndBound(username), null,
+          PasswordResetRejected.Reason.THROTTLED);
+      return ResetTokenCreationResult.Blocked.INSTANCE;
+    }
     // XR09-6 (CWE-755): an exception between admission and outcome counts as a
     // failure - given back instead, input that makes the issue throw would buy
     // free requests.
@@ -901,8 +925,11 @@ public final class PasswordResetService implements HasLogger {
    * ({@link #withAbuseDetection(AbuseDetectionService)}) every call is admitted as
    * {@link AbuseAttemptType#RESET_CONSUME} with the client address before the token is parsed;
    * a refused call fails with {@link PasswordResetConsumeResult.Failed} and the audit reason
-   * {@link PasswordResetRejected.Reason#THROTTLED} (SL046, CWE-799). The service reports every
-   * admitted call back, so the adapter must not record {@code RESET_CONSUME} a second time.
+   * {@link PasswordResetRejected.Reason#THROTTLED} (SL046, CWE-799). {@link AbuseDecision.Block},
+   * {@link AbuseDecision.RequireAdditionalCheck} and, since SC183 (decision SC183-D1),
+   * {@link AbuseDecision.Delay} refuse; a delayed call counts as a failure. The service reports
+   * every admitted call back, so the adapter must not record {@code RESET_CONSUME} a second
+   * time.
    *
    * @param wireToken     the link as the holder presents it
    * @param newPassword   the new password; non-null
@@ -928,10 +955,14 @@ public final class PasswordResetService implements HasLogger {
         Optional.empty(), Optional.ofNullable(clientAddress), TenantId.DEFAULT, now);
     AbuseDecision decision = abuseDetection.admit(attempt);
     if (decision instanceof AbuseDecision.Block
-        || decision instanceof AbuseDecision.RequireAdditionalCheck) {
+        || decision instanceof AbuseDecision.RequireAdditionalCheck
+        || decision instanceof AbuseDecision.Delay) {
       if (decision instanceof AbuseDecision.RequireAdditionalCheck) {
         // The service cannot run a step-up: refused, and the admission given back.
         abandonAttempt(attempt);
+      } else if (decision instanceof AbuseDecision.Delay) {
+        // SC183 (decision SC183-D1): no pause is possible - refused and counted.
+        completeAttempt(attempt, AttemptOutcome.FAILURE);
       }
       return failed(now, null, null, PasswordResetRejected.Reason.THROTTLED);
     }

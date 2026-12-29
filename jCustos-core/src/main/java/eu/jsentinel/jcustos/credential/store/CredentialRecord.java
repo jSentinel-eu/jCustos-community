@@ -69,6 +69,9 @@ import java.util.Objects;
  * <p>{@link #toString()} never exposes {@link #encodedHash()} (CWE-522 /
  * CWE-209).</p>
  *
+ * <p>Tenancy (SC181): the record carries no tenant. A {@link CredentialStore} serves one
+ * tenant per instance; see its section "Tenancy".</p>
+ *
  * @param username         case-sensitive identifier; never {@code null} or blank
  * @param encodedHash      full Phase-1a envelope as stored
  * @param status           current lifecycle status

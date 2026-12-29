@@ -78,7 +78,8 @@ class DemoPasswordResetThrottleTest {
       assertEquals(generic, requestReset("viewer"), "every answer is the generic one");
     }
     List<String> issued = delivered("viewer");
-    assertEquals(6, issued.size(), "the default policy blocks the seventh request per subject and hour");
+    assertEquals(3, issued.size(), "the default policy delays the fourth request per subject and"
+        + " hour, and the service refuses a delay like a block (SC183)");
     String lastToken = issued.getLast();
 
     HttpResponse<String> consumed = client.call(

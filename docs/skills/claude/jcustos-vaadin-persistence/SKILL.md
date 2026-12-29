@@ -507,7 +507,14 @@ up separately, or move the user directory onto `JCustosStorageProvider.app()`.
   `StoreBackedBootstrapStateService.reset()` on the framework's
   bootstrap-state store, which is audited as `BootstrapStateReset` (see
   "The set-up stays closed once it is done").
-- **Multi-tenant** — `AdministratorAccountStore` is single-tenant.
+- **Multi-tenant** — `AdministratorAccountStore` is single-tenant, and so is
+  the credential layer (SC181): `CredentialStore`, `PasswordHistoryStore`,
+  `ResetTokenStore`, `credential.reset.PasswordResetService`,
+  `PasswordChangeService`, `CredentialLifecycleService` and
+  `MassCredentialStatusChange` are keyed by user name and serve one tenant
+  per instance. A multi-tenant application keeps a credential layer - and an
+  `EclipseStoreJCustosStorage`, whose `resetTokenStore()` calls all share one
+  table - per tenant, or qualifies the user name with the tenant.
 - **Modern crypto / leak check** — see `jcustos-vaadin-hardening`.
 - **Drift detection** — see `jcustos-vaadin-hardening`. The layer-1
   role administration already ends a user's sessions on every role

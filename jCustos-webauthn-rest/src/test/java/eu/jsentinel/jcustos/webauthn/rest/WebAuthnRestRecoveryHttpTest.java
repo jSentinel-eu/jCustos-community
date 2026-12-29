@@ -138,7 +138,7 @@ class WebAuthnRestRecoveryHttpTest {
   }
 
   @Test
-  @DisplayName("SC109: a throttled new generation is 429 throttled with Retry-After and leaves the open codes open")
+  @DisplayName("SC109, SC183: the fourth generation within the hour is 429 throttled with Retry-After (a delay refuses) and leaves the open codes open")
   void regenerate_isThrottledPerAccount() throws Exception {
     fixture.close();
     fixture = RestFixture.configured((configured, builder) -> builder.recoveryCodes(
@@ -148,7 +148,7 @@ class WebAuthnRestRecoveryHttpTest {
     fixture.register("alice", key);
     String token = fixture.session("alice");
     fixture.stepUp(token, key);
-    for (int generation = 1; generation <= 6; generation++) {
+    for (int generation = 1; generation <= 3; generation++) {
       HttpResponse<String> issued = fixture.post(PATH_RECOVERY_CODES, "{}", token);
       assertEquals(HttpStatus.CREATED.code(), issued.statusCode(), issued.body());
     }
@@ -159,8 +159,8 @@ class WebAuthnRestRecoveryHttpTest {
     assertTrue(Long.parseLong(throttled.headers().firstValue("Retry-After").orElseThrow()) >= 1,
         throttled.headers().map().toString());
     assertEquals(10, fixture.recoveryCodes.remaining(TenantId.DEFAULT, SubjectId.of("alice")),
-        "the codes of the sixth generation stay open");
-    assertEquals(6, fixture.audit.all(RecoveryCodesGenerated.class).size());
+        "the codes of the third generation stay open");
+    assertEquals(3, fixture.audit.all(RecoveryCodesGenerated.class).size());
   }
 
   @Test

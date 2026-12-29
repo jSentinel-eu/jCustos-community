@@ -36,7 +36,7 @@ this framework "in FIPS mode" the operator must:
 | Default pepper Mac       | HMAC-SHA-256 — FIPS-acceptable per FIPS 198-1. |
 | Default token digest     | SHA-256 — FIPS-acceptable per FIPS 180-4. |
 | Salt / token RNG         | Java `SecureRandom`. **FIPS-acceptable only if the underlying provider's DRBG is.** |
-| Argon2id / bcrypt / scrypt (`jCustos-crypto-bc`) | **Not FIPS-acceptable**. Argon2 has no FIPS approval; bcrypt and scrypt have none. Operators in FIPS mode must keep this module off the classpath. |
+| Argon2id / bcrypt / scrypt (`jCustos-crypto-bc`) | **Not FIPS-acceptable**. Argon2 has no FIPS approval; bcrypt and scrypt have none. Operators in FIPS mode must keep this module off the classpath and replace `.modern()` by `.pbkdf2Defaults()` (SC180). |
 | SHA-1 in `jCustos-credentials-hibp` | Used only for the HIBP k-anonymity protocol prefix, never for credential storage. SHA-1 for hashing is **deprecated** in FIPS 180-4 §6 but the *use site* is not a credential store. Operators in strict-FIPS deployments should disable this module. |
 | Global JCA provider order | Never modified by the framework. Operator decision. |
 
@@ -194,7 +194,11 @@ checklist below.
 - [ ] `java.security` lists the validated provider first.
 - [ ] `eu.jsentinel:jCustos-crypto-bc` is **not** on the runtime classpath
       (also check that `org.bouncycastle:bcprov-jdk18on` does not arrive
-      transitively).
+      transitively), and the credential wiring uses `.pbkdf2Defaults()`
+      (with the pepper), not `.modern()`: without the module `.modern()`
+      is `credentials/modern-without-bc` - STRICT does not start, the other
+      modes register no pipeline and hash with the PBKDF2 defaults without
+      the pepper (SC180).
 - [ ] `eu.jsentinel:jCustos-credentials-hibp` is either off the classpath or
       replaced by an offline blocklist.
 - [ ] The two checks above also search for the coordinates of the releases

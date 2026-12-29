@@ -9,11 +9,42 @@ Mechanism)
 
 Revised for V00.84.00 (JS-SEC-121): the sections "Throttle" and
 "What a reset request does to the account" describe the behaviour
-from that version on.
+from that version on. Revised for V00.87.00: the triggers rest on the
+events jCustos publishes, the `AbusePatternMonitor` is a building
+block the integrator wires (SC182), and a delay of the throttle
+refuses the request in the services with `withAbuseDetection(...)`
+(SC183).
 
 ## Trigger
 
-- `AbusePatternMonitor` raises a `RESET_ABUSE` signal. Its
+- Audit shows an elevated rate of `PasswordResetRejected` events
+  (since V00.84.30, SB23) - sum their `refusals` field, the events
+  are bundled per reason, account and selector to at most one a
+  second. `UNKNOWN_USER` across many names is a probe for valid user
+  names; `THROTTLED` is a flood the throttle stopped;
+  `UNKNOWN_SELECTOR`, `VERIFIER_MISMATCH`, `EXPIRED` and
+  `NOT_ISSUED` are guessed, stale or replayed links. Up to V00.84.20
+  none of these steps was published, so `PasswordResetRequested`
+  alone saw only requests for existing, enabled accounts that had
+  passed the throttle - not the attack.
+- Audit shows `RateLimitExceeded` events with the scopes
+  `RESET_REQUEST/USERNAME` (one account) or
+  `RESET_REQUEST/CLIENT_ADDRESS` (one address bucket, a campaign
+  across accounts) - see step 1 for the `limit` field.
+- Audit shows an elevated rate of
+  `PasswordResetRequested` events against a single account or a
+  set of accounts.
+- Operations / support sees an unusual rate of "I didn't request
+  this" complaints.
+- Only where the integrator wired it: `AbusePatternMonitor` raises a
+  `RESET_ABUSE` signal. No jCustos component builds the monitor,
+  feeds it with `observe(...)` or publishes its signals - neither the
+  DX bootstraps nor `withAbuseDetection(...)` - and no `AuditEvent`
+  type carries them (V00.87.00, SC182, decision SC182-D1). The
+  signals reach only the `signalSink` the integrator passes to the
+  constructor; without that wiring this trigger never fires, and no
+  signal in the audit trail means "detector not wired", not "no
+  pattern" (see "Pre-conditions"). Its
   `distinctTargets` field tells the two shapes apart (since
   V00.87.00, SL049): `1` is a burst of requests for one account
   (default: 5 per account and hour); a value above `1` is one client
@@ -46,21 +77,6 @@ from that version on.
   per key - so `distinctTargets` is capped at twice the threshold,
   and `attempts` may include attempts from up to a 31st of the
   window before it.
-- Audit shows an elevated rate of
-  `PasswordResetRequested` events against a single account or a
-  set of accounts.
-- Since V00.84.30 (SB23): audit shows an elevated rate of
-  `PasswordResetRejected` events - sum their `refusals` field, the
-  events are bundled per reason, account and selector to at most one
-  a second. `UNKNOWN_USER` across many names is a probe for valid
-  user names; `THROTTLED` is a flood the throttle stopped;
-  `UNKNOWN_SELECTOR`, `VERIFIER_MISMATCH`, `EXPIRED` and
-  `NOT_ISSUED` are guessed, stale or replayed links. Up to V00.84.20
-  none of these steps was published, so `PasswordResetRequested`
-  alone saw only requests for existing, enabled accounts that had
-  passed the throttle - not the attack.
-- Operations / support sees an unusual rate of "I didn't request
-  this" complaints.
 
 ## Pre-conditions
 
@@ -70,14 +86,25 @@ from that version on.
   `eu.jsentinel.jcustos.accountlifecycle.PasswordResetService` is
   deprecated since 00.86.00 (ER07-B-1) but still maintained; the
   steps of this playbook cover it in the same way.
-- `AbuseDetectionService` and `AbusePatternMonitor` are wired
-  into the reset flow. Either the adapter admits the request
-  through the throttle before it calls `PasswordResetService.issue`,
-  or the service is given the throttle through
-  `PasswordResetService.withAbuseDetection(...)` and admits it
-  itself; in the second case the adapter must not record
-  `RESET_REQUEST` outcomes a second time.
-- `AbusePatternMonitor` is an in-memory detector per node (see
+- `AbuseDetectionService` is wired into the reset flow. Either the
+  adapter admits the request through the throttle before it calls
+  `PasswordResetService.issue`, or the service is given the throttle
+  through `PasswordResetService.withAbuseDetection(...)` and admits
+  it itself; in the second case the adapter must not record
+  `RESET_REQUEST` outcomes a second time. Since V00.87.00 (SC183) a
+  service with `withAbuseDetection(...)` refuses a delayed request
+  like a blocked one (see step 2); an adapter that admits requests
+  itself and wants the pause applies it before it calls `issue`.
+- `AbusePatternMonitor` is optional and wired by the integrator
+  (SC182): jCustos ships it as a library building block and calls it
+  nowhere. To use it, build it next to the `AbuseDetectionService`,
+  call `observe(context, outcome)` for every reset attempt - also for
+  the attempts the throttle refuses, which are the burst - and pass a
+  `signalSink` that writes the signals to your own audit trail or
+  metrics. `credential.metrics.CredentialMetricEvent.AbuseSignal`
+  exists as a record, but nothing publishes it either.
+- Where the integrator wired it, `AbusePatternMonitor` is an
+  in-memory detector per node (see
   `docs/security/deployment/cluster.md`). Call `purgeIdle(now)` from a
   regular retention sweep; the purge and the capacity bound act on the
   same structure, so a purged key leaves nothing behind (since
@@ -129,9 +156,14 @@ from that version on.
   adapters typically answered with a server error. A run of these
   events points to a flood of requests across many accounts; legitimate
   users are refused until open links expire or are consumed.
-- Confirm the cardinality and time window. A burst of 5 requests
-  for the same account within 60 minutes is the default
-  threshold; deployments may have tightened it.
+- Confirm the cardinality and time window. With
+  `AbuseLimitsPolicy.defaults()` the throttle answers the 4th
+  request for one account within an hour with a delay (`delayAt` 3)
+  and the 7th with a block (`blockAt` 6); per client address the
+  11th with a delay (`delayAt` 10) and the 31st with a block
+  (`blockAt` 30) - see step 2 for what a delay does. Deployments may
+  have tightened these limits; read them from the policy in use. The
+  `LOGIN` limits are different and do not apply here.
 
 ### 2. Throttle
 
@@ -142,6 +174,20 @@ from that version on.
   account within an hour is answered with `AbuseDecision.Delay`
   and the seventh with `AbuseDecision.Block`; per client address
   the limits are 10 (delay) and 30 (block) per hour.
+- A service built with `withAbuseDetection(...)` refuses a delayed
+  request like a blocked one (since V00.87.00, SC183, decision
+  SC183-D1): `credential.reset.PasswordResetService` answers
+  `Blocked` and audits `PasswordResetRejected` with `THROTTLED`, the
+  account-lifecycle services answer `TokenRequestRefusal.Throttled`.
+  These services cannot pause, and their results cannot tell the
+  adapter about a pause, so up to V00.86.00 they issued a delayed
+  request at once: the delay was a dead step, and an account got six
+  links and an address thirty per hour. Now the effective limits are
+  three links per account and ten per client address and hour; the
+  refused requests keep counting, so a client that goes on reaches
+  the block. A deployment that wants the old limits sets `delayAt` to
+  `0` in its own `AbuseLimitsPolicy`; one that wants a lower limit
+  lowers `delayAt`.
 - Per client address means per address bucket (since V00.87.00,
   SL033, CWE-799): an IPv6 address counts for its /64 prefix
   (`2001:db8:0:1::/64`), as the address counters of the login
@@ -180,8 +226,10 @@ from that version on.
   known and unknown usernames alike. A refused request issues no
   token and does **not** retire the link that was delivered last —
   repeating the request cannot keep every delivered link dead.
-  Refused requests are not counted, so the block ends when the
-  window has moved past the accepted ones. Since V00.84.30 the
+  Blocked requests are not counted, so the block ends when the
+  window has moved past the counted ones; a request refused on a
+  delay is counted (SC183), like every request the throttle
+  admitted. Since V00.84.30 the
   limit also holds for concurrent requests: `admit` counts an
   accepted request the moment it is accepted, so a parallel burst
   is cut off at the limit as well (SB02).
@@ -253,7 +301,9 @@ from that version on.
   least `blockLen` from the moment the threshold was reached;
   `retryAfter` is the exact time until then. With the defaults a
   client that guesses 30 reset links within 15 minutes is refused
-  for 30 minutes (until V00.87.00 for at most 15). The framework does not
+  for 30 minutes (until V00.87.00 for at most 15); since V00.87.00
+  (SC183) its links are refused from the 11th on already, when the
+  delay threshold is reached. The framework does not
   surface this to end users beyond a generic message — that is
   the consuming application's responsibility. **Do not** add a
   detail field that confirms "your account is rate-limited" —
@@ -277,6 +327,10 @@ from that version on.
   requests as `RESET_REQUEST`, the verification service as the new
   `VERIFICATION_REQUEST`, which has a budget of its own (same default
   limits: 3 / 6 per account and 10 / 30 per client address and hour).
+  Both refuse a delayed request like a blocked one (since V00.87.00,
+  SC183), so the effective limit is three links per account and ten
+  per client address and hour; up to V00.86.00 a delay let the
+  request pass and six and thirty went out.
   A refused request (`TokenRequestRefusal.Throttled`) changes nothing:
   no token, no notification, and the open link stays valid. Since
   V00.86.00 (ER07-B) the refusal is audited (`PasswordResetRejected`
@@ -408,7 +462,12 @@ tokens themselves:
 
 ## Operator checklist
 
-- [ ] Confirm the `AbusePatternMonitor` signal from audit.
+- [ ] Confirm the signal from audit: `PasswordResetRejected`
+      (reasons, summed `refusals`), `RateLimitExceeded` with the
+      `RESET_REQUEST` scopes and the rate of
+      `PasswordResetRequested`. An `AbusePatternMonitor` signal
+      exists only where the integrator wired the monitor and its
+      sink (SC182).
 - [ ] Confirm throttling is active for the affected scope.
 - [ ] Decide whether token bulk-invalidation is warranted.
 - [ ] Avoid distinct user-facing messages that reveal throttle
@@ -422,5 +481,8 @@ tokens themselves:
 - It does **not** close the password login of an account because a
   reset was requested for it.
 - It does **not** auto-rotate credentials.
-- It does **not** publish or persist client IP addresses in
-  abuse-pattern signals — those carry aggregates only.
+- It does **not** publish abuse-pattern signals at all: the
+  `AbusePatternMonitor` hands them to the integrator's `signalSink`
+  only (SC182). A signal carries aggregates only - no user name and
+  no client address; whether the integrator's sink records addresses
+  next to it is the sink's decision.

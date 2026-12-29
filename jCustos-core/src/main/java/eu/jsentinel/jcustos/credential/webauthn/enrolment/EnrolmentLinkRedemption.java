@@ -328,8 +328,12 @@ public final class EnrolmentLinkRedemption implements HasLogger {
    * {@code attemptType} with the client address and the tenant, without a user name (the link
    * is not known yet). {@link AbuseDecision.Block} and {@link AbuseDecision.RequireAdditionalCheck}
    * refuse with {@link EnrolmentRedemptionError.Throttled} before the store or the audit trail is
-   * touched; {@link AbuseDecision.Delay} lets the attempt pass. Every admitted attempt is reported
-   * back once - a refused link as a failure, a known one as a success.
+   * touched. Since 00.87.00 (SC183, CWE-799, decision SC183-D1) {@link AbuseDecision.Delay}
+   * refuses as well, with {@link EnrolmentRedemptionError.Throttled} carrying the delay as the
+   * time to wait, and counts as a failure: the page cannot pause, so a delay that let the attempt
+   * pass left only the block threshold in force. Until 00.86.00 a delayed attempt was checked.
+   * Every admitted attempt is reported back once - a refused link or a delayed attempt as a
+   * failure, a known link as a success.
    *
    * <p>{@link AbuseAttemptType#RESET_CONSUME} fits: the consumption of a one-time link, limited
    * per client address by {@code AbuseLimitsPolicy.defaults()}.</p>
@@ -707,6 +711,13 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       // the page cannot run an additional check: fail closed
       reportToThrottle(() -> abuseDetection.abandon(attempt));
       return Result.failure(new EnrolmentRedemptionError.Throttled(Duration.ZERO));
+    }
+    if (decision instanceof AbuseDecision.Delay delay) {
+      // SC183 (decision SC183-D1): the page cannot pause - refused, and counted, so the
+      // block stays reachable
+      logger().debug("webauthn/enrolment-throttled: a presented link was not checked (delay)");
+      reportToThrottle(() -> abuseDetection.complete(attempt, AttemptOutcome.FAILURE));
+      return Result.failure(new EnrolmentRedemptionError.Throttled(delay.delay()));
     }
     Result<EnrolmentLinkRecord, EnrolmentRedemptionError> validated;
     try {

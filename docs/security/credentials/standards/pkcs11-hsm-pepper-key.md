@@ -52,7 +52,7 @@ removed in 00.85.00 — see the migration note in `RELEASE-NOTES-00.85.00.md`.
 
 | Source | Use | Notes |
 |---|---|---|
-| `KeyStorePepperService.fromPkcs12(path, password)` | a PKCS12 file | Secret-key entries, key id = alias (compared exactly; PKCS12 stores aliases in lower case). The file must belong to the process user, carry no group or other permissions and must not be a symbolic link. |
+| `KeyStorePepperService.fromPkcs12(path, password)` | a PKCS12 file | Secret-key entries, key id = alias (compared exactly; PKCS12 stores aliases in lower case). The file must be a regular file and not a symbolic link; on a filesystem with POSIX attributes it must also belong to the process user and carry no group or other permissions, and where the filesystem reports the link count it must have a single name (see "Filesystems without POSIX attributes (Windows)", SC179). |
 | `KeyStorePepperService.fromKeyStore(keyStore, entryPassword)` | a key store the application loaded, e.g. a PKCS#11 token through `SunPKCS11` | Store mode (the default since 00.85.00, decision F26-2): a key that never leaves the token is not read; the token computes `CKM_SHA256_HMAC`. Needs `.confirmKeyLength(256)`; a key the store releases is measured as in copy mode (RF08). See "PKCS#11 with a non-extractable key". |
 | `KeyStorePepperService.fromKeyStore(keyStore, entryPassword)…copyKeys()` | the same, as until 00.84 | Copy mode: the key must be **extractable** (`CKA_SENSITIVE=false`, `CKA_EXTRACTABLE=true`); a key that never leaves the token is refused at `load()` with "not extractable". |
 | `FilePepperService.fromDirectory(dir)` | one Base64 file per key id, e.g. `/run/secrets` | Same file checks as the PKCS12 source, plus the key-directory rules below. Kubernetes secret volumes (symbolic links, root-owned, group-readable) are refused; see "Key files in containers". |
@@ -71,14 +71,50 @@ into a message, a log line or `toString()`.
 
 `FilePepperService` checks, before it reads anything:
 
-- **each key file:** not a symbolic link, owned by the process user, no
-  permissions for group or others (0400 or 0600), exactly one hard link;
-- **the key directory:** not a symbolic link, owned by the process user
-  or by root, not writable by group or others unless its sticky bit is
-  set. The directories above it are not checked.
+- **each key file:** not a symbolic link and a regular file; on a
+  filesystem with POSIX attributes also owned by the process user, with
+  no permissions for group or others (0400 or 0600); where the
+  filesystem reports the link count (the `unix` attribute view) exactly
+  one hard link;
+- **the key directory:** not a symbolic link and a directory; on a
+  filesystem with POSIX attributes also owned by the process user or by
+  root, not writable by group or others unless its sticky bit is set.
+  The directories above it are not checked.
 
-Any violation stops `load()`; the application does not start without
-its pepper.
+Any violation of a rule that is checked stops `load()`; the application
+does not start without its pepper. Extended ACLs (macOS, NFSv4 ACLs) are
+not evaluated on POSIX systems either: a file with mode 0600 and an ACL
+entry for another account passes the check, so do not grant such
+entries on the key directory or its files.
+
+### Filesystems without POSIX attributes (Windows)
+
+On a filesystem whose provider offers no `posix` attribute view -
+Windows NTFS, ReFS and FAT, and some mounted volumes - owner and
+permissions of the key directory and of every key file are **not**
+checked (JS-SEC-016, V00.87.00 SC179). `load()` writes one WARN line per
+directory and per file, `pepper/key-file-rejected: owner and permissions
+of ... cannot be checked on a filesystem without POSIX attributes ...
+(JS-SEC-016)`, and loads the key. Without the `unix` view (Windows) the
+hard-link check is skipped as well. What remains checked: no symbolic
+link (directory and file), the directory is a directory, the file is a
+regular file, the size limit, and that the file opened has the size of
+the file checked. A provider that cannot open the file the way the
+check requires (without following links) fails `load()` with
+`pepper/key-file-rejected: ... cannot be read (...)`.
+
+The operator therefore restricts the ACLs of the key directory and its
+files to the service account: inheritance off, read for the service
+account, full control for the administrators, for example
+
+```text
+icacls C:\jcustos\keys /inheritance:r /grant:r "<service account>:(OI)(CI)R" "Administrators:(OI)(CI)F"
+```
+
+and documents the WARN lines with `JS-SEC-016` in the start log as
+expected messages. The same applies to a PKCS12 file of
+`KeyStorePepperService.fromPkcs12(...)` and to the key files read through
+`SecretKeyFiles` (TOTP cipher keys, see `docs/operations/second-factors.md`).
 
 **Docker Swarm.** Declare the secret with the process `uid` and
 `mode: 0400`; `/run/secrets` belongs to root and is not writable by

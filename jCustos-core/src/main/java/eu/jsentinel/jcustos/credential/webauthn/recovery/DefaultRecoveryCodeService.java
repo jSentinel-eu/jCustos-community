@@ -278,11 +278,12 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
    * The copy that asks {@code abuseDetection} before it issues a new generation (SC109,
    * CWE-770, CWE-799), as {@link AbuseAttemptType#RECOVERY_CODE_GENERATION} with the account's
    * key as user name and its tenant. A request is counted after the account's rule and the fresh
-   * proof admitted it; one the throttle blocks, or for which it demands a step-up the service
-   * cannot run, is answered {@link RecoveryCodeError.Throttled} before the store is touched, so
-   * the account's open codes stay valid (SB17 semantics).
+   * proof admitted it; one the throttle blocks or delays, or for which it demands a step-up the
+   * service cannot run, is answered {@link RecoveryCodeError.Throttled} before the store is
+   * touched, so the account's open codes stay valid (SB17 semantics). A delay is refused because
+   * the service cannot pause (SC183, decision SC183-D1).
    * {@link eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy#defaults()}
-   * allows six generations per account and hour.
+   * allows three generations per account and hour.
    *
    * @param abuseDetection the throttle; non-null
    * @return the configured copy

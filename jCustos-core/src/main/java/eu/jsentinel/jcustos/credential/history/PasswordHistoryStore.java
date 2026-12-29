@@ -31,6 +31,14 @@ import java.util.List;
  * — see {@link #appendAndTrim(String, PasswordHistoryEntry, int)}.
  * Unbounded history risks an attacker-controlled growth vector
  * (CWE-400).</p>
+ *
+ * <h2>Tenancy (SC181)</h2>
+ * <p>The key is the user name; no operation takes a
+ * {@link eu.jsentinel.jcustos.authorization.api.tenant.TenantId}. One store serves one tenant
+ * per instance: two tenants that share it share the history of every user name they both use,
+ * so the reuse check of one tenant refuses the earlier passwords of the other. A multi-tenant
+ * application keeps a store per tenant or qualifies the user name with the tenant (see
+ * {@link eu.jsentinel.jcustos.credential.store.CredentialStore}).</p>
  */
 public interface PasswordHistoryStore {
 

@@ -46,7 +46,11 @@ and FEATURES.md. The checks:
                    or a member or nested type of one, or a package directory
                    (a trailing .. as in ArchUnit names a package)
   relative link    the target of every relative Markdown link outside a code
-                   block exists, relative to the page
+                   block exists, relative to the page; so does a page path in
+                   backticks that starts with ./ or ../ and ends in .md (SC180:
+                   the provider-compromise playbook sent the reader to
+                   `../../playbooks/reset-abuse.md`, a directory that does
+                   not exist)
   release key      every OpenPGP fingerprint of 40 hex digits (contiguous or in
                    groups of four) equals JC_DEFAULT_RELEASE_KEY_FINGERPRINT of
                    scripts/lib/release-common.sh, and no page says that the key
@@ -80,6 +84,8 @@ HEADING = re.compile(r"^(#+)\s+(.*?)\s*$")
 TEST_NAME = re.compile(r"`([A-Z][A-Za-z0-9_]*Test)`|[/`]([A-Z][A-Za-z0-9_]*Test)\.java\b")
 QUALIFIED = re.compile(r"`(eu\.jsentinel\.jcustos(?:\.[A-Za-z_$][\w$]*)*(?:\.\.)?)")
 LINK = re.compile(r"\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+# A page path written in backticks instead of as a link, such as `../standards/fips-profile.md`.
+BACKTICK_PAGE = re.compile(r"`(\.{1,2}/[^`\s]*?\.md)(?:#[^`\s]*)?`")
 FINGERPRINT_RUN = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{4}(?: {0,2}[0-9A-Fa-f]{4}){9}(?![0-9A-Fa-f])"
                              r"|(?<![0-9A-Fa-f])[0-9A-Fa-f]{40}(?![0-9A-Fa-f])")
 PINNED = re.compile(r'^JC_DEFAULT_RELEASE_KEY_FINGERPRINT="([0-9A-Fa-f]{40})"', re.MULTILINE)
@@ -172,6 +178,9 @@ def check_page(relative, path, text, test_names, files, packages, fingerprint, w
                 file_part = target.split("#", 1)[0]
                 if file_part and not (path.parent / file_part).exists():
                     problems.append(f"{where}: link target {file_part} does not exist")
+            for target in BACKTICK_PAGE.findall(line):
+                if not (path.parent / target).exists():
+                    problems.append(f"{where}: page {target} does not exist")
         for run in FINGERPRINT_RUN.finditer(line):
             if "".join(run.group(0).split()).upper() != fingerprint:
                 problems.append(f"{where}: fingerprint {run.group(0)!r} is not the pinned release key "

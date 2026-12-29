@@ -150,6 +150,10 @@ import java.util.function.Supplier;
  * reset links. {@link CredentialStatus#LOCKED} keeps them, as it keeps the reset links
  * (decision SC045-D1). Without that step a link issued before the shutdown is redeemable again
  * once the account is enabled within its lifetime.</p>
+ *
+ * <p>Tenancy (SC181): transitions are addressed by user name; the service serves one tenant
+ * per instance, like the {@link CredentialStore} it works on - see the section "Tenancy"
+ * there.</p>
  */
 public final class CredentialLifecycleService implements HasLogger {
 

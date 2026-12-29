@@ -61,6 +61,12 @@ class InMemoryAbuseDetectionServiceIpv6PrefixTest {
   private static final int RESET_ADDRESS_BLOCK_AT = AbuseLimitsPolicy.defaults()
       .limit(AbuseAttemptType.RESET_REQUEST, AbuseDimension.CLIENT_ADDRESS).orElseThrow()
       .blockAt();
+  /**
+   * Delay threshold of the same limit; the reset service refuses a delayed request (SC183).
+   */
+  private static final int RESET_ADDRESS_DELAY_AT = AbuseLimitsPolicy.defaults()
+      .limit(AbuseAttemptType.RESET_REQUEST, AbuseDimension.CLIENT_ADDRESS).orElseThrow()
+      .delayAt();
   private static final String SCOPE = "RESET_REQUEST/CLIENT_ADDRESS";
 
   private static AbuseAttemptContext reset(String username, String address, int second) {
@@ -200,7 +206,7 @@ class InMemoryAbuseDetectionServiceIpv6PrefixTest {
   }
 
   @Test
-  @DisplayName("through PasswordResetService: 400 requests for 400 accounts from one /64 are blocked after 30")
+  @DisplayName("through PasswordResetService: 400 requests for 400 accounts from one /64 are refused after 10 (delay refused since SC183) and blocked after 30")
   void resetServiceThrottlesTheSlash64() {
     CredentialTestKit kit = new CredentialTestKit();
     PasswordResetService reset = new PasswordResetService(kit.credentials, kit.resetTokens,
@@ -221,7 +227,7 @@ class InMemoryAbuseDetectionServiceIpv6PrefixTest {
       kit.clock.advance(Duration.ofSeconds(1));
     }
 
-    assertEquals(400 - RESET_ADDRESS_BLOCK_AT, blocked);
+    assertEquals(400 - RESET_ADDRESS_DELAY_AT, blocked);
     assertInstanceOf(RateLimitExceeded.class, kit.audit.events.stream()
         .filter(RateLimitExceeded.class::isInstance)
         .map(RateLimitExceeded.class::cast)

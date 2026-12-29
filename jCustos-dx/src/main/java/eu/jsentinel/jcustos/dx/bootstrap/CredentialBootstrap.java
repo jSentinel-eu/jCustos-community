@@ -76,6 +76,17 @@ public interface CredentialBootstrap {
    * {@link #hashing(PasswordHashingService)}, peppered by
    * {@link #pepper(PepperService)} when one is recorded.
    *
+   * <p>Without the module nothing of this block is registered - not
+   * {@link #pbkdf2Defaults()} or {@link #hashing(PasswordHashingService)}
+   * beside it either - and outside STRICT
+   * {@code JCustosServiceResolver.credentialHashingService()} returns the
+   * PBKDF2 default pipeline <em>without</em> the pepper. Since 00.87.00
+   * (SC180) {@code install()} still reports the pepper as
+   * {@code dx/credential-pepper-recorded-not-wired}, the recorded entries,
+   * and {@code credentials/missing-hashing} when a password change or reset
+   * service is recorded. To run without BouncyCastle, replace this call with
+   * {@link #pbkdf2Defaults()} and keep the pepper.</p>
+   *
    * <p>Since 00.84.30 (SB21, CWE-400) the pipeline's KDF limiter bounds the
    * memory of concurrent Argon2id derivations to half of the heap. When that
    * admits fewer than its sixteen concurrent derivations - a heap below

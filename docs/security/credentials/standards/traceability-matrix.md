@@ -91,7 +91,7 @@ SL117). Such a row is no implemented control; `gaps.md` names it under
 | ID    | Feature                                          | Status | Code                                                      | Tests                                                | Standards            | CWE       |
 |-------|--------------------------------------------------|:------:|-----------------------------------------------------------|------------------------------------------------------|----------------------|-----------|
 | PWH-K1 | `AbuseDetectionService` + multi-dim limits        | ✅ | `credential.abuse.*`                                       | `InMemoryAbuseDetectionServiceTest`                  | ASVS 2.2.1 / NIST 5.2.2 | CWE-307 |
-| PWH-K2 | Stuffing / spraying / reset detectors              | ✅ | `credential.abuse.AbusePatternMonitor`                     | `AbusePatternMonitorTest`, `AbusePatternMonitorResetByClientTest`, `AbusePatternMonitorArrivalOrderTest` | —                    | CWE-307   |
+| PWH-K2 | Stuffing / spraying / reset detectors — building block only, wired by the integrator: neither a DX bootstrap nor `withAbuseDetection(...)` builds or feeds the monitor, its signals go only to the integrator's `signalSink`, and no audit event carries them (SC182) | 🔌 | `credential.abuse.AbusePatternMonitor`                     | `AbusePatternMonitorTest`, `AbusePatternMonitorResetByClientTest`, `AbusePatternMonitorArrivalOrderTest` | —                    | CWE-307   |
 
 ## M — Metrics
 

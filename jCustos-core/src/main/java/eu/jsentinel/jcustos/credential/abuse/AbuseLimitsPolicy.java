@@ -182,7 +182,8 @@ public final class AbuseLimitsPolicy {
    * 15 minutes for LOGIN; 30 / 60 / 120 per client address per hour
    * (volume counter); for RESET_REQUEST thresholds of 3 (delay) and 6
    * (block) earlier requests per username per hour - the fourth request is
-   * delayed, the seventh blocked - and 10 / 30 per client address per hour,
+   * delayed, the seventh blocked; the reset services refuse the delayed ones
+   * (SC183, see below) - and 10 / 30 per client address per hour,
    * both volume counters that count accepted requests too (JS-SEC-121); the
    * same limits, counted apart, for VERIFICATION_REQUEST (since 00.84.30,
    * SB17); no step-up for the reset, verification and change flows.
@@ -207,8 +208,24 @@ public final class AbuseLimitsPolicy {
    *
    * <p>Since 00.87.00 (SC109, decision SC109-D1): RECOVERY_CODE_GENERATION 3 (delay) / 6
    * (block) generations per username per hour, a volume counter like RESET_REQUEST; the block
-   * lasts an hour. {@code DefaultRecoveryCodeService} lets a delay pass and refuses a block, so an
-   * account gets six generations per hour.</p>
+   * lasts an hour. {@code DefaultRecoveryCodeService} refuses a delay like a block (SC183), so an
+   * account gets three generations per hour.</p>
+   *
+   * <p>What a delay does depends on the caller (since 00.87.00, SC183, decisions SC183-D1 and
+   * SC183-D2). The services that throttle through {@code withAbuseDetection(...)} cannot pause,
+   * and their results cannot hand a pause to the adapter, so they refuse a delayed attempt like a
+   * blocked one and count it as a failure: {@code credential.reset.PasswordResetService} (issue
+   * and consume), {@code accountlifecycle.PasswordResetService},
+   * {@code accountlifecycle.EmailVerificationService}, {@code SingleUseTokenService},
+   * {@code DefaultRecoveryCodeService}, {@code EnrolmentLinkRedemption} and
+   * {@code PasswordChangeService}. With these defaults an account gets three reset links,
+   * three verification links, three recovery-code generations per hour and three verified
+   * guesses of its current password per 15 minutes; a client address ten reset or verification
+   * requests per hour and ten link consumes per 15 minutes. Until 00.86.00 a delayed attempt
+   * passed and only the block threshold limited these flows. Setting {@code delayAt} to
+   * {@code 0} restores the block threshold as the only limit. SC183 does not change the other
+   * callers of a throttle: the WebAuthn ceremony starts of {@code DefaultWebAuthnCeremonyService}
+   * and the login adapters that ask the throttle themselves.</p>
    *
    * <p>"Per client address" means per address bucket (since 00.87.00, SL033):
    * {@link InMemoryAbuseDetectionService} counts an IPv6 address for its /64 prefix by default,

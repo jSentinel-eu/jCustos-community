@@ -94,6 +94,16 @@ import java.util.Optional;
  * the reset and password-change services address the account with that
  * name.</p>
  *
+ * <h2>Tenancy (SC181)</h2>
+ * <p>The key is the canonical user name; no operation takes a
+ * {@link eu.jsentinel.jcustos.authorization.api.tenant.TenantId}. One store serves
+ * one tenant per instance: two tenants that share a store share the record of every user name
+ * they both use - its hash, its status and its compromise marker. A multi-tenant application
+ * keeps a separate store per tenant or qualifies the user name with the tenant before it
+ * reaches the store; the same holds for {@link
+ * eu.jsentinel.jcustos.credential.history.PasswordHistoryStore}, {@link
+ * eu.jsentinel.jcustos.credential.reset.ResetTokenStore} and the services over them.</p>
+ *
  * <p>The testkit's {@code CredentialStoreContract} checks a store against
  * this: the compare-and-swap of every operation, sequentially and with 16
  * concurrent callers over one witness, the rotation proof, and - since

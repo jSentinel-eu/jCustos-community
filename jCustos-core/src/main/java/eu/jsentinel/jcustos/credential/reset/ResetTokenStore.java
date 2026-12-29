@@ -47,6 +47,17 @@ import java.util.Optional;
  * not atomic in that step; the adapter reports this once with the diagnostic
  * {@code credential/legacy-reset-store-not-atomic}. New stores implement both methods
  * atomically.</p>
+ *
+ * <h2>Tenancy (SC181)</h2>
+ * <p>Links are kept per user name; no operation takes a
+ * {@link eu.jsentinel.jcustos.authorization.api.tenant.TenantId}, and the adapter onto the
+ * single-use core keeps the default tenant only ({@code LegacyResetTokenStoreAdapter} refuses
+ * any other). One store serves one tenant per instance: two tenants that share it share the
+ * open links, the retirement of siblings and the status remembered before a reset of every user
+ * name they both use. A multi-tenant application keeps a store per tenant - with Eclipse Store a
+ * separate storage, because every {@code resetTokenStore()} of one storage works on the same
+ * table - or qualifies the user name with the tenant (see
+ * {@link eu.jsentinel.jcustos.credential.store.CredentialStore}).</p>
  */
 public interface ResetTokenStore {
 
