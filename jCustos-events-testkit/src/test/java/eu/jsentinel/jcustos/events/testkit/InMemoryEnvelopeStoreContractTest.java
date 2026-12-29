@@ -30,4 +30,9 @@ import eu.jsentinel.jcustos.events.store.JCustosEventEnvelopeStore;
 
 class InMemoryEnvelopeStoreContractTest implements EnvelopeStoreContract {
   public JCustosEventEnvelopeStore newEnvelopeStore() { return new InMemoryEnvelopeStore(); }
+
+  @Override
+  public JCustosEventEnvelopeStore newWindowedEnvelopeStore(int maxEnvelopes) {
+    return new InMemoryEnvelopeStore(maxEnvelopes);
+  }
 }

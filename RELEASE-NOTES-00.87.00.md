@@ -3004,6 +3004,17 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 
 SC112 describes the defect that SL202 removed: on a filesystem without the `posix` attribute view `StorageTreeHardening` skipped every check of the storage directory and of a backup target without a word. Since SL202 the directory is resolved to its real path and refused when it is a link, not a directory or owned by another account, owner-only access that cannot be established is reported once per directory with `<code>` + `StorageTreeHardening.UNENFORCED_SUFFIX` (`persistence/storage-permissions-unenforced`, `persistence/backup-permissions-unenforced`), and with `StorageTreeHardening.STRICT_PERMISSIONS_PROPERTY` set to `true` such a directory is refused instead (see the SL202 entry; `StorageTreeNonPosixTest`, 5 cases). No further change. Still open from the finding: the owner-only ACL that SL202 sets on a directory jCustos creates (the optional step 4) and the refusal of a Windows junction are checked on the source only - there is no Windows CI run to prove them - and the SB84 entry checks still need the POSIX attributes.
 
+### The envelope store SPI names its window and its head; the in-memory store takes a window (SC147, SC148, decision SC147-D1, CWE-770, CWE-400)
+
+| Area | Change |
+|---|---|
+| `JCustosEventEnvelopeStore` (`jCustos-events`) | R07 left the retention of the envelope store to the operator without giving the stores a means for it. New default methods: `retainedFrom()` (the position before the oldest envelope the store still holds; default `start()`, SC147) and `head()` (the position of the last stored envelope; default `at(count())`, SC148), both experimental. Positions are never reused: an envelope that leaves the window takes its position with it, `count()` counts the envelopes held, and `findAfter` with a cursor before `retainedFrom()` reads from the oldest one held. The R07 paragraph of the Javadoc names the shipped bounds instead of leaving them to the operator. |
+| `InMemoryEnvelopeStore` | New constructor `InMemoryEnvelopeStore(int maxEnvelopes)`: the newest `maxEnvelopes` envelopes are kept, the oldest one leaves at every append beyond, positions stay; `evictedCount()` (experimental). The constructor without arguments stays unbounded, for tests and short-lived processes. `head()` and `retainedFrom()` are overridden. |
+| Enterprise | `EclipseStoreEventStorage.envelopeStore()` keeps 100 000 envelopes by default, with `envelopeStore(int)` and `purgeEnvelopesIssuedBefore(Instant)`; the SSE bridge begins a stream without `Last-Event-ID` at `head()` and sends a `replay-gap` frame for a cursor before `retainedFrom()` (see the enterprise release notes). |
+| Testkit | `EnvelopeStoreContract`: `headTracksLastPosition`, `unboundedStoreRetainsFromStart` and `windowKeepsPositions` (1 000 appends into a window of 256: positions kept, a dropped cursor reads from the oldest one held). A binding that returns a store from the new `newWindowedEnvelopeStore(int)` runs the window case, otherwise it is skipped. |
+| Docs | Javadoc of the SPI and of `InMemoryEnvelopeStore`; `docs/dx/5-minute-setup-eventbus.md` section 6. |
+| Tests | `InMemoryEnvelopeStoreTest` (+3): a window of three over five appends keeps 3, 4, 5 with their positions and counts two evictions; a window below one is refused; the head of the unbounded store. `InMemoryEnvelopeStoreContractTest` runs the window case. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -5365,3 +5376,9 @@ deploying, check:
   rotation trail across `reopen`; `SingleUseTokenStoreContract` checks the tenant in
   `claim`, `retireOpen` and the owner bound. An own store that keeps that state in memory only or
   ignores the tenant there fails its binding until it is fixed.
+- **Envelope store SPI (SC147, SC148), contract change.** `JCustosEventEnvelopeStore` gains the
+  default methods `head()` and `retainedFrom()`. An own store that drops envelopes overrides
+  both - `head()` is the position of the last stored envelope, which differs from `count()` as
+  soon as envelopes have left - otherwise the SSE bridge of the enterprise edition starts a stream
+  without `Last-Event-ID` at the wrong position and sends no `replay-gap` frame.
+  `InMemoryEnvelopeStore()` stays unbounded; use `InMemoryEnvelopeStore(int)` in production.

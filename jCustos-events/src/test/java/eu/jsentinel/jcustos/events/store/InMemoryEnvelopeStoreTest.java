@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @DisplayName("InMemoryEnvelopeStore")
@@ -72,5 +73,51 @@ class InMemoryEnvelopeStoreTest {
     store.append(StoreFixtures.envelope("x"));
     assertTrue(store.findByEnvelopeId(EventEnvelopeId.of("x")).isPresent());
     assertTrue(store.findByEnvelopeId(EventEnvelopeId.of("missing")).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SC147: a window keeps the newest envelopes with their original positions")
+  void windowKeepsNewestWithPositions() {
+    InMemoryEnvelopeStore store = new InMemoryEnvelopeStore(100);
+    for (int i = 1; i <= 250; i++) {
+      assertEquals(i, store.append(StoreFixtures.envelope("e" + i)).position());
+    }
+    assertEquals(100, store.count());
+    assertEquals(150, store.evictedCount());
+    assertEquals(JCustosEventCursor.at(150), store.retainedFrom());
+    assertEquals(JCustosEventCursor.at(250), store.head());
+
+    List<StoredEnvelope> fromStart = store.findAfter(JCustosEventCursor.start(), 2);
+    assertEquals(151, fromStart.get(0).cursor().position());
+    assertEquals(EventEnvelopeId.of("e151"), fromStart.get(0).envelope().envelopeId());
+
+    List<StoredEnvelope> evictedCursor = store.findAfter(JCustosEventCursor.at(10), 5);
+    assertEquals(151, evictedCursor.get(0).cursor().position(),
+        "a cursor before the window reads from the oldest envelope held, not position 11");
+
+    List<StoredEnvelope> tail = store.findAfter(JCustosEventCursor.at(240), 100);
+    assertEquals(10, tail.size());
+    assertEquals(241, tail.get(0).cursor().position());
+    assertEquals(EventEnvelopeId.of("e250"), tail.get(9).envelope().envelopeId());
+    assertTrue(store.findByEnvelopeId(EventEnvelopeId.of("e1")).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SC147: the window must hold at least one envelope")
+  void windowMustBePositive() {
+    assertThrows(IllegalArgumentException.class, () -> new InMemoryEnvelopeStore(0));
+  }
+
+  @Test
+  @DisplayName("SC148: head of an unbounded store is its last position")
+  void headOfUnboundedStore() {
+    InMemoryEnvelopeStore store = new InMemoryEnvelopeStore();
+    assertEquals(JCustosEventCursor.start(), store.head());
+    store.append(StoreFixtures.envelope("a"));
+    store.append(StoreFixtures.envelope("b"));
+    store.append(StoreFixtures.envelope("c"));
+    assertEquals(JCustosEventCursor.at(3), store.head());
+    assertEquals(JCustosEventCursor.start(), store.retainedFrom());
+    assertEquals(0, store.evictedCount());
   }
 }

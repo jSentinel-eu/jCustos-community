@@ -571,6 +571,15 @@ of the transport if such envelopes must be kept.
   for another bound; a storage that already holds more keeps them and refuses
   new ones), and `deadLetterStore()` bounds the volume of its open records to
   16 MiB besides their number (`deadLetterStore(int, long)`; SL158, SL160).
+  Since 00.87.00 (SC147) `envelopeStore()` keeps the newest 100 000
+  envelopes (`envelopeStore(int)` for another window, at least 256;
+  `purgeEnvelopesIssuedBefore(Instant)` for a retention by age, called by your
+  scheduler); dropped envelopes keep their positions, and only the newest chunk
+  of 256 is loaded into the heap at open. Bound the store this way rather than
+  by rotating the storage directory: replay markers and sequences live in the
+  same directory, and a new one accepts every envelope again whose replay
+  window is still open. In memory, `new InMemoryEnvelopeStore(maxEnvelopes)`
+  keeps a window; the constructor without arguments is unbounded.
 * **REST/SSE bridge** — add `jCustos-events-rest`, register
   `SseStreamHttpHandler` at `GET /api/events/stream` (replay-from-cursor + live
   tail) and `EventPublishHttpHandler` at `POST /api/events` (permission-gated,
@@ -595,6 +604,14 @@ of the transport if such envelopes must be kept.
   `GET` with a body (`400`). The bridge guide in the enterprise repository
   (`docs/dx/5-minute-setup-event-exporters.md`, section 6) describes the
   server settings this assumes.
+  Since 00.87.00 (SC148) a stream without a usable `Last-Event-ID` begins at
+  the end of the store and receives the live stream only - up to 00.86 it
+  replayed the whole history of its tenants. A full replay is the explicit
+  opt-in `replayWithoutCursor(SseReplayStart.fromStart())`, the last `n`
+  positions `SseReplayStart.lastPositions(n)`. Every replay reads at most
+  `maxReplayEnvelopes` envelopes (10 000) and then ends the stream with a
+  `replay-truncated` frame whose id the client resumes from; a cursor before
+  the store's window gets a `replay-gap` frame first (SC147).
 
 ## 7. Feature flag
 

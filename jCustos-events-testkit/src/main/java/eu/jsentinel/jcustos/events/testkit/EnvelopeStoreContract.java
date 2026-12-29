@@ -37,6 +37,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Reusable contract for {@link JCustosEventEnvelopeStore} implementations,
@@ -48,7 +49,29 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @DisplayName("JCustosEventEnvelopeStore — contract")
 public interface EnvelopeStoreContract {
 
+  /**
+   * Envelopes the window cases append (SC147); a multiple of the smallest
+   * window the shipped persistent store accepts.
+   */
+  int WINDOW_CASE_APPENDS = 1_000;
+
+  /** Window the window cases ask for (SC147). */
+  int WINDOW_CASE_SIZE = 256;
+
   JCustosEventEnvelopeStore newEnvelopeStore();
+
+  /**
+   * A store that keeps a window of at least {@code maxEnvelopes} envelopes
+   * (SC147). The default, {@code null}, marks the implementation as having no
+   * window; the window cases are then skipped.
+   *
+   * @param maxEnvelopes the window asked for
+   * @return a new windowed store, or {@code null} when none is supported
+   * @since 00.87.00
+   */
+  default JCustosEventEnvelopeStore newWindowedEnvelopeStore(int maxEnvelopes) {
+    return null;
+  }
 
   @Test
   @DisplayName("append assigns increasing positions and count tracks them")
@@ -93,5 +116,58 @@ public interface EnvelopeStoreContract {
     // an at/after-end (here far-out-of-range) cursor must yield "nothing after it" rather than
     // throwing from the position+1 overflow.
     assertTrue(store.findAfter(JCustosEventCursor.at(Long.MAX_VALUE), 10).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SC148: head is the start for an empty store and the last position after appends")
+  default void headTracksLastPosition() {
+    JCustosEventEnvelopeStore store = newEnvelopeStore();
+    assertEquals(JCustosEventCursor.start(), store.head());
+    for (int i = 0; i < 3; i++) {
+      store.append(TestkitEnvelopes.envelope("h" + i));
+    }
+    assertEquals(JCustosEventCursor.at(3), store.head());
+  }
+
+  @Test
+  @DisplayName("SC147: a store without drops retains from the start")
+  default void unboundedStoreRetainsFromStart() {
+    JCustosEventEnvelopeStore store = newEnvelopeStore();
+    store.append(TestkitEnvelopes.envelope("r"));
+    assertEquals(JCustosEventCursor.start(), store.retainedFrom());
+  }
+
+  @Test
+  @DisplayName("SC147: a windowed store drops its oldest envelopes and keeps the positions")
+  default void windowKeepsPositions() {
+    JCustosEventEnvelopeStore store = newWindowedEnvelopeStore(WINDOW_CASE_SIZE);
+    assumeTrue(store != null, "the implementation offers no window");
+    for (int i = 1; i <= WINDOW_CASE_APPENDS; i++) {
+      assertEquals(i, store.append(TestkitEnvelopes.envelope("w" + i)).position());
+    }
+    long retainedFrom = store.retainedFrom().position();
+    assertTrue(retainedFrom > 0, "the window dropped envelopes");
+    assertEquals(WINDOW_CASE_APPENDS - retainedFrom, store.count());
+    assertTrue(store.count() >= WINDOW_CASE_SIZE, "at least the window is held");
+    assertEquals(JCustosEventCursor.at(WINDOW_CASE_APPENDS), store.head());
+
+    List<StoredEnvelope> oldest = store.findAfter(JCustosEventCursor.start(), 3);
+    assertEquals(retainedFrom + 1, oldest.get(0).cursor().position());
+    assertEquals(EventEnvelopeId.of("w" + (retainedFrom + 1)),
+        oldest.get(0).envelope().envelopeId());
+
+    List<StoredEnvelope> dropped = store.findAfter(JCustosEventCursor.at(10), 1);
+    assertEquals(retainedFrom + 1, dropped.get(0).cursor().position(),
+        "a cursor in the dropped range reads from the oldest envelope held");
+
+    List<StoredEnvelope> tail = store.findAfter(
+        JCustosEventCursor.at(WINDOW_CASE_APPENDS - 10), 100);
+    assertEquals(10, tail.size());
+    assertEquals(WINDOW_CASE_APPENDS - 9, tail.get(0).cursor().position());
+    assertEquals(EventEnvelopeId.of("w" + WINDOW_CASE_APPENDS),
+        tail.get(9).envelope().envelopeId());
+    assertTrue(store.findByEnvelopeId(EventEnvelopeId.of("w1")).isEmpty(),
+        "a dropped envelope is gone");
+    assertTrue(store.findByEnvelopeId(EventEnvelopeId.of("w" + WINDOW_CASE_APPENDS)).isPresent());
   }
 }

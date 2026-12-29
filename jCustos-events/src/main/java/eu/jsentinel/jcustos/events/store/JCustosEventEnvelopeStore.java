@@ -43,16 +43,19 @@ import java.util.Optional;
  * envelopes of one scope (tenant, producer) in ascending sequence (SB53, since
  * 00.84.30), so the append order of a scope matches its signed sequence.
  *
- * <p><strong>Retention (R07, V00.76.10): unbounded by design.</strong> A
+ * <p><strong>Retention (R07, V00.76.10; SC147, since 00.87.00).</strong> A
  * {@link JCustosEventCursor} is a stable append position, and {@link
- * #findAfter(JCustosEventCursor, int)} resumes from it — so the store is an
- * append-only log and cannot purge old entries without invalidating outstanding
- * cursors. Bounding it is therefore an <em>operational</em> concern: tier the
- * persistent store behind an external retention/archival job (it is "not an
- * audit store" — see above; audit-grade durability is an audit listener's job),
- * or front it with a bounded-window implementation that advances cursors. The
- * shipped in-memory store is for development / single-process use and grows with
- * the event volume; do not use it as a long-lived sink.
+ * #findAfter(JCustosEventCursor, int)} resumes from it — so a store keeps the
+ * positions it handed out, also when it no longer holds their envelopes. A
+ * store may be unbounded, or it may keep a <em>window</em>: it drops its oldest
+ * envelopes and reports the position before the oldest one it still holds as
+ * {@link #retainedFrom()}. Positions are never reused. The shipped stores offer
+ * the window: {@code new InMemoryEnvelopeStore(maxEnvelopes)} and, in the
+ * enterprise edition, {@code EclipseStoreEventStorage.envelopeStore(maxEnvelopes)}
+ * together with {@code purgeEnvelopesIssuedBefore(Instant)} for a retention by
+ * age. The no-argument {@link InMemoryEnvelopeStore} is unbounded; it is for
+ * development / single-process use and grows with the event volume, so do not
+ * use it as a long-lived sink.
  *
  * @since 00.75.00
  */
@@ -86,7 +89,9 @@ public interface JCustosEventEnvelopeStore {
 
   /**
    * Returns up to {@code limit} envelopes stored after the given cursor, in
-   * append order.
+   * append order, each with its original position. A cursor before
+   * {@link #retainedFrom()} — its envelopes were dropped by the window — reads
+   * from the oldest envelope the store still holds.
    *
    * @param cursor the exclusive lower bound
    * @param limit the maximum number of envelopes to return
@@ -101,7 +106,40 @@ public interface JCustosEventEnvelopeStore {
   Optional<SignedJCustosEventEnvelope> findByEnvelopeId(EventEnvelopeId envelopeId);
 
   /**
-   * @return the number of stored envelopes
+   * @return the number of envelopes the store holds; for a store with a window
+   *     (SC147) that is less than the last position once it has dropped
+   *     envelopes
    */
   long count();
+
+  /**
+   * The position of the last stored envelope (SC148): {@link
+   * JCustosEventCursor#start()} for a store that never stored one. The SSE
+   * bridge starts a stream without {@code Last-Event-ID} there.
+   *
+   * <p>The default answers {@code JCustosEventCursor.at(count())}, which holds
+   * for a store that hands out positions {@code 1..n} without gaps and never
+   * drops an envelope. A store with gaps in its positions or with a window has to
+   * override it. A value that is too low only makes a replay longer, never loses
+   * an envelope.
+   *
+   * @return the cursor of the last stored envelope
+   * @since 00.87.00
+   */
+  default JCustosEventCursor head() {
+    return JCustosEventCursor.at(count());
+  }
+
+  /**
+   * The position immediately before the oldest envelope the store still holds
+   * (SC147). Envelopes at or before it were dropped by the store's window or
+   * retention. The default, {@link JCustosEventCursor#start()}, is right for a
+   * store that never drops an envelope.
+   *
+   * @return the cursor before the oldest retained envelope
+   * @since 00.87.00
+   */
+  default JCustosEventCursor retainedFrom() {
+    return JCustosEventCursor.start();
+  }
 }
