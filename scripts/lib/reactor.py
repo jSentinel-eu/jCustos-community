@@ -27,6 +27,8 @@ Usage (from any directory):
                             modules - one per line
   reactor.py timestamp      project.build.outputTimestamp of the root POM
   reactor.py check-bom      compare jCustos-bom/pom.xml with the reactor
+  reactor.py check-frontend every module that runs the Vaadin goal
+                            build-frontend is pinned (see below)
 
 A module is publishable when its directory name neither starts with "demo"
 nor ends in "-it". A directory ending in "-it" holds a test-only module (for
@@ -43,9 +45,27 @@ jCustos-persistence-testkit do - is managed with <scope>test</scope>, every
 other entry carries no scope. The set of fixture modules is read from that
 mark, not from a list here, so a new testkit cannot be missed.
 
-Exit codes: 0 success, 1 check-bom found a difference, 2 usage or parse error.
+check-frontend (SC163, SA43 step 2) finds every module whose own POM binds the
+goal build-frontend of vaadin-maven-plugin - the Vaadin demos - and requires
+the pinning that keeps the npm build of a fresh checkout reproducible: the
+plugin configuration, the module's own over the one the root POM declares for
+every module, sets ciBuild to true (npm ci, which refuses a lockfile that does
+not match package.json), a nodeVersion and requireHomeNodeExec to true (the
+Node.js release Vaadin installs, not whatever lies on the PATH), and git
+tracks the module's package.json and package-lock.json. Every profile of the
+root POM and of the module is checked as well, with its properties and its
+plugin configuration (in plugins or pluginManagement) applied where Maven
+applies them: a profile that switches ciBuild off or empties nodeVersion is
+reported with its id. Until the lockfiles are created (decision SC163-D1) the
+check fails, and the gate stage frontend reports npm runs as a warning instead
+of failing.
+
+Exit codes: 0 success, 1 check-bom or check-frontend found a difference, 2
+usage or parse error.
 Python 3 standard library only.
 """
+import re
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -58,6 +78,12 @@ DEMO_PREFIX = "demo"
 TEST_MODULE_SUFFIX = "-it"
 FIXTURE_PROPERTY = "jcustos.fixture"
 FIXTURE_SCOPE = "test"
+VAADIN_PLUGIN = "vaadin-maven-plugin"
+BUILD_FRONTEND = "build-frontend"
+FRONTEND_FLAGS = ("ciBuild", "requireHomeNodeExec")
+FRONTEND_VALUES = ("nodeVersion",)
+FRONTEND_FILES = ("package.json", "package-lock.json")
+PROPERTY = re.compile(r"\$\{([^}]+)\}")
 
 
 def _die(message):
@@ -200,6 +226,118 @@ def check_bom(pom, root=ROOT, bom_path=None):
     return 0
 
 
+def vaadin_plugin(pom):
+    for plugin in pom.findall("m:build/m:plugins/m:plugin", NS):
+        if text(plugin, "m:artifactId") == VAADIN_PLUGIN:
+            return plugin
+    return None
+
+
+def binds_build_frontend(module_pom):
+    plugin = vaadin_plugin(module_pom)
+    if plugin is None:
+        return False
+    return any(goal.text and goal.text.strip() == BUILD_FRONTEND
+               for goal in plugin.findall("m:executions/m:execution/m:goals/m:goal", NS))
+
+
+def vaadin_configurations(container):
+    """The configurations of vaadin-maven-plugin in the build of container (a POM or a profile):
+    pluginManagement first, then plugins, which Maven merges over it."""
+    nodes = []
+    for path in ("m:build/m:pluginManagement/m:plugins/m:plugin", "m:build/m:plugins/m:plugin"):
+        for plugin in container.findall(path, NS):
+            if text(plugin, "m:artifactId") == VAADIN_PLUGIN:
+                configuration = plugin.find("m:configuration", NS)
+                if configuration is not None:
+                    nodes.append(configuration)
+    return nodes
+
+
+def frontend_layers(pom, module_pom, profile=None):
+    """The POM parts whose properties and plugin configuration a module sees, in the order Maven
+    applies them: the root POM, a profile of the root POM, the module, a profile of the module.
+    profile is (owner, profile node) with owner "root" or "module", or None for no profile."""
+    layers = [pom]
+    if profile is not None and profile[0] == "root":
+        layers.append(profile[1])
+    layers.append(module_pom)
+    if profile is not None and profile[0] == "module":
+        layers.append(profile[1])
+    return layers
+
+
+def frontend_configuration(pom, module_pom, profile=None):
+    """The plugin configuration a module sees: the root POM's, overridden by the module's own, and
+    by the profile when one is given (SC163: a profile can switch ciBuild off just as well)."""
+    layers = frontend_layers(pom, module_pom, profile)
+    properties = {}
+    for source in layers:
+        for node in source.findall("m:properties/*", NS):
+            properties[node.tag.split("}")[-1]] = (node.text or "").strip()
+    values = {}
+    for source in layers:
+        for configuration in vaadin_configurations(source):
+            for node in configuration:
+                values[node.tag.split("}")[-1]] = (node.text or "").strip()
+    return {key: PROPERTY.sub(lambda match: properties.get(match.group(1), match.group(0)), value)
+            for key, value in values.items()}
+
+
+def profiles(pom, module_pom):
+    """Every profile of the root POM and of the module, as (owner, profile node, id)."""
+    found = []
+    for owner, source in (("root", pom), ("module", module_pom)):
+        for profile in source.findall("m:profiles/m:profile", NS):
+            found.append((owner, profile, text(profile, "m:id") or "(no id)"))
+    return found
+
+
+def configuration_problems(module, configuration):
+    problems = []
+    for flag in FRONTEND_FLAGS:
+        if configuration.get(flag) != "true":
+            problems.append(f"{module}: {VAADIN_PLUGIN} does not set {flag} to true")
+    for value in FRONTEND_VALUES:
+        if not configuration.get(value) or PROPERTY.search(configuration[value]):
+            problems.append(f"{module}: {VAADIN_PLUGIN} sets no {value}")
+    return problems
+
+
+def tracked(root, path):
+    result = subprocess.run(["git", "-C", str(root), "ls-files", "--error-unmatch", "--", path],
+                            capture_output=True, text=True)
+    return result.returncode == 0
+
+
+def check_frontend(pom, root=ROOT):
+    problems = []
+    frontend_modules = []
+    for module in modules(pom):
+        module_pom = parse(root / module / "pom.xml")
+        if not binds_build_frontend(module_pom):
+            continue
+        frontend_modules.append(module)
+        base = configuration_problems(module, frontend_configuration(pom, module_pom))
+        problems.extend(base)
+        for owner, profile, identifier in profiles(pom, module_pom):
+            # Only what the profile breaks: a problem of the base configuration is reported once.
+            for problem in configuration_problems(module, frontend_configuration(pom, module_pom, (owner, profile))):
+                if problem not in base:
+                    problems.append(f"{problem} (profile {identifier} of the {owner} POM)")
+        for name in FRONTEND_FILES:
+            if not tracked(root, f"{module}/{name}"):
+                problems.append(f"{module}: {name} is not committed")
+    if problems:
+        print(f"Vaadin frontend builds are not pinned ({len(frontend_modules)} modules run {BUILD_FRONTEND}):")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 1
+    print(f"Vaadin frontend builds pinned: {len(frontend_modules)} modules with committed lockfiles, "
+          f"ciBuild, nodeVersion and requireHomeNodeExec")
+    return 0
+
+
 def main(arguments):
     root = ROOT
     if len(arguments) == 3 and arguments[0] == "--root":
@@ -220,6 +358,8 @@ def main(arguments):
         print(timestamp(pom) or "")
     elif command == "check-bom":
         return check_bom(pom, root)
+    elif command == "check-frontend":
+        return check_frontend(pom, root)
     else:
         print(__doc__.strip(), file=sys.stderr)
         return 2

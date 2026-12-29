@@ -37,8 +37,9 @@
 #      distributionSha256Sum (decision SC157-D1). A release is refused while one
 #      of MAVEN_OPTS, MAVEN_ARGS, MAVEN_DEBUG_OPTS, MAVEN_MAIN_CLASS,
 #      MAVEN_CONFIG, JAVA_TOOL_OPTIONS, JDK_JAVA_OPTIONS, JDK_JAVAC_OPTIONS,
-#      _JAVA_OPTIONS, MVNW_REPOURL or MAVEN_USER_HOME is set, with Maven
-#      arguments after "--" (SC157), or while one of ~/.m2/extensions.xml,
+#      _JAVA_OPTIONS, MVNW_REPOURL, MAVEN_USER_HOME or MAVEN_REPO_CENTRAL
+#      (SC162) is set, with Maven arguments after "--" (SC157), or while one
+#      of ~/.m2/extensions.xml,
 #      ~/.m2/maven-user.properties, ~/.m2/maven.properties,
 #      ~/.m2/maven-system.properties or ~/.m2/toolchains.xml exists, in HOME
 #      and in user.home of the JDK (decision SC157-D2): Maven 4 reads them as
@@ -46,7 +47,9 @@
 #      takes user.home from the account database, not from HOME. What the
 #      machine still contributes: ~/.m2/settings.xml (its mirrors, proxies and
 #      profiles apply, and the properties of an active profile act like -D
-#      arguments) and the JDK of JAVA_HOME or PATH.
+#      arguments) and the JDK of JAVA_HOME or PATH. git archive takes no
+#      attributes from core.attributesFile or the system-wide gitattributes
+#      file; a non-empty .git/info/attributes refuses the release.
 #   3. The artefacts are taken from that repository and from nowhere else. Per
 #      module the script requires POM, jar, sources, Javadoc (not empty) and the
 #      CycloneDX SBOM, and for every file a signature that verifies against the
@@ -166,35 +169,16 @@ else
   jc_fail "the Maven wrapper has no distributionSha256Sum"
 fi
 
-BOUND_TO_TAG=false
-if jc_tree_is_clean && [ "$(jc_git rev-parse -q --verify "refs/tags/$TAG^{commit}" 2>/dev/null || true)" = "$(jc_head_commit)" ]; then
-  BOUND_TO_TAG=true
-fi
-
 # --- 2. clean export and build ---------------------------------------------
 rm -rf "$WORK"
 mkdir -p "$SOURCE" "$LOCAL_REPOSITORY" "$STAGING"
 jc_prepare_release_maven_home "$MAVEN_USER_HOME_DIRECTORY"
 
-if [ "$BOUND_TO_TAG" = true ]; then
-  SOURCE_DESCRIPTION="git archive of tag $TAG"
-  jc_git archive --format=tar "$TAG" | tar -x -C "$SOURCE"
-else
-  # Reached in a dry run only: a real run has stopped at the checks above.
-  SOURCE_DESCRIPTION="WORKING TREE at $(jc_head_commit), not a clean checkout of tag $TAG (not releasable)"
-  (cd "$JC_REPO_ROOT" && git ls-files -co --exclude-standard -z) |
-    python3 -c '
-import os, shutil, sys
-source, target = sys.argv[1:3]
-for name in sys.stdin.buffer.read().split(b"\0"):
-    name = name.decode()
-    path = os.path.join(source, name)
-    if name and os.path.isfile(path):
-        destination = os.path.join(target, name)
-        os.makedirs(os.path.dirname(destination), exist_ok=True)
-        shutil.copy2(path, destination)
-' "$JC_REPO_ROOT" "$SOURCE"
-fi
+# git archive of the tag; in a dry run away from a clean tag, the working tree
+# without its ignored files (scripts/lib/release-common.sh, shared with
+# deploy-jsentinel.sh since SC159).
+jc_export_release_source "$TAG" "$SOURCE"
+SOURCE_DESCRIPTION="$JC_SOURCE_DESCRIPTION"
 jc_say ""
 jc_say "Source:           $SOURCE_DESCRIPTION"
 jc_say "Build directory:  $SOURCE"

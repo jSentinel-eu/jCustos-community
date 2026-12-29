@@ -87,10 +87,14 @@ jc_reactor() { python3 "$JC_REPO_ROOT/scripts/lib/reactor.py" "$@"; }
 # built and signed has to follow from the tag alone. MAVEN_DEBUG_OPTS reaches
 # the JVM command line even without --debug, MAVEN_MAIN_CLASS chooses the class
 # the launcher starts; MAVEN_CONFIG is not read by the launcher of
-# 4.0.0-rc-5, but by others. Kept in step with BUILD_ENVIRONMENT of the
-# enterprise scripts deploy-sensitive.sh and issue-licence.sh, whose test
-# requires every name of this list.
-JC_BUILD_ENVIRONMENT="MAVEN_OPTS MAVEN_ARGS MAVEN_DEBUG_OPTS MAVEN_MAIN_CLASS MAVEN_CONFIG JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS JDK_JAVAC_OPTIONS _JAVA_OPTIONS MVNW_REPOURL MAVEN_USER_HOME"
+# 4.0.0-rc-5, but by others. MAVEN_REPO_CENTRAL is read by
+# conf/maven-system.properties of 4.0.0-rc-5 as maven.repo.central, the
+# address of Central for everything resolved outside the project model, such as
+# core extensions (SC162); jc_release_maven drops it like every variable that
+# is not allow-listed, and the refusal makes a stale setting visible. Kept in
+# step with BUILD_ENVIRONMENT of the enterprise scripts deploy-sensitive.sh and
+# issue-licence.sh, whose test requires every name of this list.
+JC_BUILD_ENVIRONMENT="MAVEN_OPTS MAVEN_ARGS MAVEN_DEBUG_OPTS MAVEN_MAIN_CLASS MAVEN_CONFIG JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS JDK_JAVAC_OPTIONS _JAVA_OPTIONS MVNW_REPOURL MAVEN_USER_HOME MAVEN_REPO_CENTRAL"
 
 # The only variables a release build receives (jc_release_maven). A list of
 # refused names is never complete; the allow-list closes the class. GNUPGHOME
@@ -280,6 +284,74 @@ jc_head_commit() { jc_git rev-parse HEAD; }
 
 jc_tree_is_clean() {
   [ -z "$(jc_git status --porcelain --untracked-files=normal)" ]
+}
+
+# Succeeds when the attributes file $1 is missing or holds nothing but blank
+# lines and comments; prints the first other line otherwise.
+jc_attributes_file_is_empty() {
+  [ -f "$1" ] || return 0
+  ! grep -v -m 1 -E '^[[:space:]]*(#|$)' "$1"
+}
+
+# git archive applies export-ignore and export-subst not only from the tag's
+# own .gitattributes files but also from $GIT_DIR/info/attributes, from
+# core.attributesFile and from the system-wide gitattributes file - none of
+# them part of the tag, all of them able to drop files from the export or to
+# rewrite them (SC159). jc_archive_tag switches the last two off; a non-empty
+# info/attributes, which a script cannot switch off without changing the
+# repository, is a failed check here.
+jc_check_archive_attributes() {
+  local tag="$1" info first
+  info=$(jc_git rev-parse --git-path info/attributes) || jc_die "cannot locate info/attributes of $JC_REPO_ROOT"
+  case "$info" in /*) ;; *) info="$JC_REPO_ROOT/$info" ;; esac
+  if first=$(jc_attributes_file_is_empty "$info"); then
+    jc_pass "no attributes from $info in the export of $tag"
+  else
+    jc_fail "$info sets attributes that git archive would apply to the export of $tag (\"$first\"); move it away"
+  fi
+}
+
+# Writes "git archive" of tag $1 as a tar stream to stdout, with the attributes
+# of the tag's own .gitattributes files and of info/attributes only (see
+# jc_check_archive_attributes).
+jc_archive_tag() {
+  GIT_ATTR_NOSYSTEM=1 jc_git -c core.attributesFile=/dev/null archive --format=tar "$1"
+}
+
+# Fills the empty directory $2 with the sources a release build reads, and
+# sets JC_SOURCE_DESCRIPTION. When the working tree is clean and HEAD is the
+# commit of tag $1, that is "git archive" of the tag: ignored files of the
+# working tree - key stores, .env files, stale resources, all of them ignored
+# by .gitignore and therefore invisible to jc_tree_is_clean - cannot reach the
+# build (SC159). Otherwise - reached in a dry run only, a real run has stopped
+# at jc_check_clean_tree or jc_check_head_is_tag - the tracked and the
+# untracked files that are not ignored are copied, so that a dry run before
+# tagging still builds what the tag would hold and nothing that is ignored.
+JC_SOURCE_DESCRIPTION=""
+
+jc_export_release_source() {
+  local tag="$1" target="$2" tag_commit
+  tag_commit=$(jc_git rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null || true)
+  if jc_tree_is_clean && [ -n "$tag_commit" ] && [ "$tag_commit" = "$(jc_head_commit)" ]; then
+    jc_check_archive_attributes "$tag"
+    jc_archive_tag "$tag" | tar -x -C "$target" || jc_die "cannot export tag $tag into $target"
+    JC_SOURCE_DESCRIPTION="git archive of tag $tag"
+    return 0
+  fi
+  [ "$JC_DRY_RUN" = true ] || jc_die "the working tree is not a clean checkout of tag $tag; a release is built from the tag only"
+  (cd "$JC_REPO_ROOT" && git ls-files -co --exclude-standard -z) |
+    python3 -I -c '
+import os, shutil, sys
+source, target = sys.argv[1:3]
+for name in sys.stdin.buffer.read().split(b"\0"):
+    name = name.decode()
+    path = os.path.join(source, name)
+    if name and os.path.isfile(path):
+        destination = os.path.join(target, name)
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+        shutil.copy2(path, destination)
+' "$JC_REPO_ROOT" "$target" || jc_die "cannot copy the working tree into $target"
+  JC_SOURCE_DESCRIPTION="WORKING TREE at $(jc_head_commit) without ignored files, not a clean checkout of tag $tag (not releasable)"
 }
 
 jc_check_release_version() {
@@ -555,6 +627,70 @@ jc_credentials_on_command_line() {
       command = ""
     }
   ' "$@"
+}
+
+# Prints "file:line: text" for every line of the shell files "$@" that names a
+# fixed path in a shared temporary directory: /tmp/<name>, /var/tmp/<name>,
+# $TMPDIR/<name>, "$TMPDIR"/<name>, ${TMPDIR}/<name> or ${TMPDIR:-...}/<name>,
+# whether in an assignment, as an argument or as the target of a redirection
+# (>/tmp/<name>)
+# (SC160, as XR20-M14 in the enterprise edition). Another local user can create
+# such a name, or a link under it, before the script writes there. The template
+# of a mktemp call is no such name: the call is cut out of the line before the
+# line is matched, so a fixed name elsewhere on the same line is still found.
+# Comments are skipped. Prints nothing when every file is clean.
+jc_fixed_temporary_names() {
+  awk '
+    /^[[:space:]]*#/ { next }
+    {
+      text = $0
+      sub(/[[:space:]]#.*$/, "", text)
+      gsub(/mktemp[^)]*/, "", text)
+      if (text ~ /(^|[[:space:]=">(])(\/var\/tmp|\/tmp|[$]TMPDIR|[$][{]TMPDIR(:-[^}]*)?[}])["]?\/[^[:space:]"]/) {
+        line = $0
+        sub(/^[[:space:]]+/, "", line)
+        print FILENAME ":" FNR ": " line
+      }
+    }
+  ' "$@"
+}
+
+# Succeeds when $1 may serve as the base URL of a repository that a check
+# compares against or verifies: https:// anywhere, plain http:// only on the
+# loopback interface (127.0.0.1, localhost, [::1]; the tests serve their files
+# there). Over plain HTTP to another host anyone on the path can answer in place
+# of the repository - with the bytes of the local file, so that --compare
+# reports "same bytes" for a copy it never saw.
+jc_acceptable_base_url() {
+  # No "@": user information in front of a host name would put another host
+  # behind the loopback name (http://localhost:80@example.org/).
+  [[ "$1" =~ ^https://[^/@]+(/[^@]*)?$ ]] && return 0
+  [[ "$1" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/[^@]*)?$ ]] && return 0
+  return 1
+}
+
+# Fetches $2 (a URL) and compares it byte for byte with the local file $1,
+# by SHA-256; $3 names the file in the messages. A missing or different copy
+# is a failed check (SC159: the same version on repo.jsentinel.eu and on
+# Maven Central is built twice from the same tag and expected to have the same
+# bytes; --verify-published --compare checks that instead of assuming it).
+jc_same_bytes() {
+  local file="$1" url="$2" name="$3" copy expected actual
+  copy="$file.compare"
+  if ! curl -fsS -m 60 -o "$copy" "$url" 2>/dev/null; then
+    rm -f "$copy"
+    jc_fail "not published for comparison: $url"
+    return 0
+  fi
+  expected=$(jc_sha256 "$file")
+  actual=$(jc_sha256 "$copy")
+  rm -f "$copy"
+  if [ "$expected" = "$actual" ]; then
+    jc_pass "same bytes: $name"
+  else
+    jc_fail "different bytes: $name (sha256 $expected here, $actual at $url)"
+  fi
+  return 0
 }
 
 # --- Claude Code skills (security analysis 2026-12-02, SB35) ---------------------

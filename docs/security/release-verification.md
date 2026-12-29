@@ -181,11 +181,16 @@ is a warning; `mvn --strict-checksums` (`-C`) makes it an error, and the
 release build of jCustos runs with it.
 
 Maven Central and `repo.jsentinel.eu` are filled by two separate builds of the
-same tag, from 00.84.10 on usually weeks apart. The build is reproducible, so
-a version is expected to have the same bytes in both places; compare the
-SHA-256 if in doubt. The signature files
-differ between the two because they are made in separate runs; both verify
-against the same key.
+same tag, from 00.84.10 on usually weeks apart. From 00.87.00 on both build an
+export of the signed tag (`git archive`) into an empty local repository with
+strict checksums (SC159), and the build is reproducible, so a version is
+expected to have the same bytes in both places.
+`scripts/deploy-jsentinel.sh --verify-published <version> --compare https://repo.maven.apache.org/maven2`
+checks that: it verifies the signatures on `repo.jsentinel.eu` and fails for
+every POM, jar or SBOM whose SHA-256 differs from the copy on Central, or that
+Central does not serve (decision SC159-D1). The signature files differ between
+the two because they are made in separate runs; both verify against the same
+key.
 
 ## Using the SBOM
 
@@ -291,8 +296,9 @@ check and the whole build without signing, installing or uploading anything.
    where the wrapper never checks it again. A release is refused while one of
    `MAVEN_OPTS`, `MAVEN_ARGS`, `MAVEN_DEBUG_OPTS`, `MAVEN_MAIN_CLASS`,
    `MAVEN_CONFIG`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`,
-   `JDK_JAVAC_OPTIONS`, `_JAVA_OPTIONS`, `MVNW_REPOURL` or `MAVEN_USER_HOME`
-   is set, or with Maven arguments after `--` (SC157, from 00.87.00 on). It
+   `JDK_JAVAC_OPTIONS`, `_JAVA_OPTIONS`, `MVNW_REPOURL`, `MAVEN_USER_HOME`
+   or `MAVEN_REPO_CENTRAL` is set, or with Maven arguments after `--` (SC157,
+   SC162, from 00.87.00 on). It
    is also refused while one of `~/.m2/extensions.xml`,
    `~/.m2/maven-user.properties`, `~/.m2/maven.properties`,
    `~/.m2/maven-system.properties` or `~/.m2/toolchains.xml` exists, both in
@@ -302,21 +308,32 @@ check and the whole build without signing, installing or uploading anything.
    which are code inside the signing build, and as toolchains, and `env -i`
    does not keep them out. What the machine still contributes:
    `~/.m2/settings.xml` with its mirrors, proxies and profiles (the
-   properties of an active profile act like `-D` arguments as well), and the
-   JDK of `JAVA_HOME` or `PATH`. The signature check against the release key
+   properties of an active profile act like `-D` arguments as well), the
+   JDK of `JAVA_HOME` or `PATH`, and `$GIT_DIR/info/attributes`, which
+   `git archive` applies to the export: a non-empty one refuses the release,
+   while the account's `core.attributesFile` and the system-wide
+   gitattributes file are switched off for the export (SC159). The signature check against the release key
    cannot see a change made inside the build before signing; that is why
    these channels are closed or named here.
 3. `scripts/deploy-jsentinel.sh` — the upload to `repo.jsentinel.eu`, under
    the same preconditions, environment rules and launcher settings as step 2
-   and with the same profiles and key; unlike step 2 it builds the working
-   tree at the tag against the maintainer's local repository
-   `~/.m2/repository`, not against an empty one. After the upload
+   and with the same profiles and key. Like step 2 it builds an export of the
+   tag (`git archive`, into `target/registry-release-<version>/source`) into
+   an empty local repository with strict checksums (SC159, from 00.87.00 on;
+   before, it built the working tree against `~/.m2/repository`, so files
+   that `.gitignore` hides from the clean-tree check - a key store or an
+   `.env` file below `src/main/resources` - and artefacts installed by hand
+   could reach the signed jars). Its log lies next to the export; a snapshot
+   deploy writes its log into a new private directory created with `mktemp`
+   (SC160). After the upload
    it fails if any uploaded file lacks an uploaded signature or a test jar was
    uploaded, and it fetches POM, jar and SBOM of every module back and
    verifies their signatures against the release key.
    `scripts/deploy-jsentinel.sh --verify-published <version>` repeats that
    check at any time; with `JCUSTOS_VERIFY_BASE_URL` it checks another
-   repository, for example Maven Central.
+   repository, for example Maven Central. That URL and the one of `--compare`
+   have to use `https://` (plain `http://` on the loopback interface only):
+   over plain HTTP anyone on the path could answer with the local bytes.
 
 Before step 3 the maintainer also looks through the open Dependabot alerts of
 the GitHub mirror (`jSentinel-eu/jCustos-community`, tab *Security*). They are
@@ -335,8 +352,25 @@ artefacts from `repo.jsentinel.eu` first and verifies the signature of each of
 them against the release key above before it builds.
 
 Only the library modules are built in steps 2 and 3. The demo applications run
-an npm build without a lockfile; that build stays out of the process that
-holds the signing key.
+an npm build without a committed lockfile whenever they have no current
+production bundle, which is the case in every fresh checkout. That build stays
+out of the process that holds the signing key, but not out of the account:
+`scripts/gate.sh` builds the whole reactor, demos included, so Vite and its
+plugins run as code in the account where the release key and
+`~/.m2/settings.xml` live (SC163, step 2 of SA43). Since 00.87.00 a package
+version younger than seven days is not installed (`minimumFrontendPackageAgeDays`
+in the root POM, `@vaadin/*` excepted; the value takes precedence over the one of
+npm's own configuration in `.npmrc`, which the plugin would otherwise use, also
+over a longer one), and the gate stage `frontend` warns
+whenever npm ran. Decision SC163-D1 completes this: once the demos have a
+committed `package.json` and `package-lock.json` and the plugin sets
+`ciBuild`, `nodeVersion` and `requireHomeNodeExec`
+(`scripts/lib/reactor.py check-frontend` lists what is missing, for the
+plugin configuration of every profile as well), the stage
+fails on every `npm install` instead of `npm ci`. Until then, run the gate
+for a release from a checkout whose production bundles under
+`src/main/bundles` are current, so that npm does not run at all; the stage
+then reports that none ran.
 
 Not part of the process yet, and stated here so that nobody assumes it:
 

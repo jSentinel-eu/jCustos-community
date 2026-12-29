@@ -544,6 +544,20 @@
                 <groupId>com.vaadin</groupId>
                 <artifactId>vaadin-maven-plugin</artifactId>
                 <version>${vaadin.version}</version>
+                <!-- SC163 (SA43 step 2): inherited by every module and by the
+                     profile production. When a demo has no current production
+                     bundle, Flow runs npm and Vite as code in the maintainer's
+                     account; a package version younger than seven days is not
+                     installed, @vaadin/* excepted. Without this value Flow
+                     would take the one of npm's own configuration (.npmrc) and
+                     only otherwise one day; this value takes precedence over
+                     .npmrc, also over a longer period set there. The
+                     lockfiles, ciBuild, nodeVersion and requireHomeNodeExec
+                     follow with decision SC163-D1; scripts/lib/reactor.py
+                     check-frontend lists what is still missing. -->
+                <configuration>
+                    <minimumFrontendPackageAgeDays>7</minimumFrontendPackageAgeDays>
+                </configuration>
                 <executions>
                     <execution>
                         <phase>none</phase>

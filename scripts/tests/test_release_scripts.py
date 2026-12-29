@@ -21,7 +21,15 @@ analysis 2026-12-22):
          settings.xml (decision SC157-D2), and runs with an allow-listed
          environment and MAVEN_SKIP_RC=true;
   SC158  JCUSTOS_RELEASE_KEY_FINGERPRINT from the environment is named as
-         such, warned about, and refused by every run that signs.
+         such, warned about, and refused by every run that signs;
+  SC159  the registry release is built from "git archive" of the tag into an
+         empty local repository with strict checksums, so ignored files of
+         the working tree stay out, and --verify-published --compare checks
+         that a second repository serves the same bytes;
+  SC160  the deploy log lies in a private directory, never under a fixed name
+         in a shared temporary directory, and the gate finds such names;
+  SC161  the ClickUp download script is gone and its output path is ignored;
+  SC162  MAVEN_REPO_CENTRAL is refused like the other option variables.
 
 The scripts run as separate processes with bash, against a throw-away copy of
 scripts/ and the root POM where they would write or need a release version.
@@ -51,8 +59,9 @@ FOREIGN = "0123456789ABCDEF0123456789ABCDEF01234567"
 CENTRAL = "https://central.sonatype.com"
 REFUSED = ("MAVEN_OPTS", "MAVEN_ARGS", "MAVEN_DEBUG_OPTS", "MAVEN_MAIN_CLASS", "MAVEN_CONFIG",
            "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "JDK_JAVAC_OPTIONS", "_JAVA_OPTIONS", "MVNW_REPOURL",
-           "MAVEN_USER_HOME")
-VALUES = {"MVNW_REPOURL": "http://127.0.0.1:1", "MAVEN_MAIN_CLASS": "x", "MAVEN_USER_HOME": "/nonexistent"}
+           "MAVEN_USER_HOME", "MAVEN_REPO_CENTRAL")
+VALUES = {"MVNW_REPOURL": "http://127.0.0.1:1", "MAVEN_MAIN_CLASS": "x", "MAVEN_USER_HOME": "/nonexistent",
+          "MAVEN_REPO_CENTRAL": "http://127.0.0.1:1/"}
 SCRIPTS = ("deploy-jsentinel.sh", "clean-bundle-for-central.sh")
 USER_CONFIGURATION = ("extensions.xml", "maven-user.properties", "maven.properties", "maven-system.properties",
                       "toolchains.xml")
@@ -102,6 +111,11 @@ class Workspace(unittest.TestCase):
         subprocess.run(git + ["add", "-A"], check=True, env=environment)
         subprocess.run(git + ["commit", "-q", "-m", "release test"], check=True, env=environment)
         return clone
+
+    def tag(self, clone, name):
+        git = ["git", "-C", str(clone), "-c", "user.name=Release Test", "-c", "user.email=release@example.invalid",
+               "-c", "tag.gpgsign=false"]
+        subprocess.run(git + ["tag", "-a", "-m", name, name], check=True, env=clean_environment(self.home))
 
     def script(self, clone, name, *arguments, **environment):
         return subprocess.run(["bash", str(clone / "scripts" / name), *arguments], cwd=clone, capture_output=True,
@@ -329,6 +343,272 @@ class BuildEnvironmentTest(Workspace):
                 for phrase in ("MAVEN_SKIP_RC", "~/.m2/settings.xml", "distributionSha256Sum", "MAVEN_DEBUG_OPTS",
                                "SC157-D2", "user.home", *(f"~/.m2/{file}" for file in USER_CONFIGURATION)):
                     self.assertTrue(phrase in text, f"{document} does not name {phrase}")
+
+
+def serve(directory):
+    """A loopback HTTP server that serves the files below directory."""
+
+    class Files(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *arguments, **keywords):
+            super().__init__(*arguments, directory=str(directory), **keywords)
+
+        def log_message(self, *arguments):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Files)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+class ReleaseSourceTest(Workspace):
+    """SC159: what the registry release is built from."""
+
+    def release_copy(self):
+        clone = self.copy("9.9.9")
+        shutil.copy2(REPOSITORY / ".gitignore", clone / ".gitignore")
+        resources = clone / "jCustos-core" / "src" / "main" / "resources"
+        resources.mkdir(parents=True)
+        (resources / "tracked.properties").write_text("tracked=true\n", encoding="utf-8")
+        git = ["git", "-C", str(clone), "-c", "user.name=Release Test", "-c", "user.email=release@example.invalid",
+               "-c", "commit.gpgsign=false"]
+        subprocess.run(git + ["add", "-A"], check=True, env=clean_environment(self.home))
+        subprocess.run(git + ["commit", "-q", "-m", "resources"], check=True, env=clean_environment(self.home))
+        # Ignored by .gitignore (*.p12, .env), so invisible to the clean-tree check.
+        (resources / "ignored.p12").write_bytes(secrets.token_bytes(64))
+        (resources / ".env").write_text("TOKEN=sc159\n", encoding="utf-8")
+        return clone, resources
+
+    def export(self, clone, dry_run):
+        target = self.directory / f"export-{dry_run}"
+        target.mkdir()
+        run = library(f'JC_DRY_RUN={str(dry_run).lower()}; jc_export_release_source v9.9.9 "{target}"; '
+                      'printf "description=%s\\n" "$JC_SOURCE_DESCRIPTION"', clean_environment(self.home),
+                      clone / "scripts" / "lib" / "release-common.sh")
+        return run, target
+
+    def test_the_tree_with_ignored_files_counts_as_clean(self):
+        clone, _ = self.release_copy()
+        run = library("jc_tree_is_clean && echo clean", clean_environment(self.home),
+                      clone / "scripts" / "lib" / "release-common.sh")
+        self.assertEqual("clean", run.stdout.strip(), run.stderr)
+
+    def test_the_export_of_the_tag_leaves_ignored_files_behind(self):
+        clone, _ = self.release_copy()
+        self.tag(clone, "v9.9.9")
+        run, target = self.export(clone, False)
+        self.assertEqual(0, run.returncode, run.stdout + run.stderr)
+        self.assertIn("description=git archive of tag v9.9.9", run.stdout)
+        resources = target / "jCustos-core" / "src" / "main" / "resources"
+        self.assertTrue((resources / "tracked.properties").is_file())
+        self.assertFalse((resources / "ignored.p12").exists())
+        self.assertFalse((resources / ".env").exists())
+
+    def test_a_dry_run_away_from_the_tag_copies_the_tree_without_ignored_files(self):
+        clone, resources = self.release_copy()
+        (resources / "untracked.properties").write_text("untracked=true\n", encoding="utf-8")
+        run, target = self.export(clone, True)
+        self.assertEqual(0, run.returncode, run.stdout + run.stderr)
+        self.assertIn("description=WORKING TREE at", run.stdout)
+        self.assertIn("not releasable", run.stdout)
+        copied = target / "jCustos-core" / "src" / "main" / "resources"
+        self.assertTrue((copied / "tracked.properties").is_file())
+        self.assertTrue((copied / "untracked.properties").is_file())
+        self.assertFalse((copied / "ignored.p12").exists())
+        self.assertFalse((copied / ".env").exists())
+
+    def test_the_attributes_file_of_the_account_does_not_reach_the_export(self):
+        clone, resources = self.release_copy()
+        self.tag(clone, "v9.9.9")
+        attributes = self.directory / "account-attributes"
+        attributes.write_text("*.properties export-ignore\n", encoding="utf-8")
+        (self.home / ".gitconfig").write_text(f"[core]\n\tattributesFile = {attributes}\n", encoding="utf-8")
+        probe = subprocess.run(["git", "-C", str(clone), "archive", "--format=tar", "v9.9.9"], capture_output=True,
+                               env=clean_environment(self.home))
+        self.assertNotIn(b"tracked.properties", probe.stdout, "plain git archive applies core.attributesFile")
+        run, target = self.export(clone, False)
+        self.assertEqual(0, run.returncode, run.stdout + run.stderr)
+        self.assertTrue((target / "jCustos-core" / "src" / "main" / "resources" / "tracked.properties").is_file())
+
+    def test_info_attributes_of_the_repository_are_a_failed_check(self):
+        clone, _ = self.release_copy()
+        self.tag(clone, "v9.9.9")
+        info = clone / ".git" / "info" / "attributes"
+        info.parent.mkdir(exist_ok=True)
+        info.write_text("# only a comment\n\n", encoding="utf-8")
+        run, target = self.export(clone, False)
+        self.assertEqual(0, run.returncode, run.stdout + run.stderr)
+        self.assertIn(f"[ok]   no attributes from {info} in the export of v9.9.9", run.stdout)
+        info.write_text("# a comment\n*.properties export-ignore\n", encoding="utf-8")
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                shutil.rmtree(self.directory / f"export-{dry_run}", ignore_errors=True)
+                run, target = self.export(clone, dry_run)
+                self.assertIn(f'[FAIL] {info} sets attributes that git archive would apply to the export of v9.9.9 '
+                              '("*.properties export-ignore"); move it away', run.stdout)
+                if dry_run:
+                    self.assertEqual(0, run.returncode, run.stdout + run.stderr)
+                else:
+                    self.assertEqual(1, run.returncode, run.stdout + run.stderr)
+                    self.assertEqual([], list(target.iterdir()))
+
+    def test_a_real_run_away_from_the_tag_exports_nothing(self):
+        clone, _ = self.release_copy()
+        run, target = self.export(clone, False)
+        self.assertEqual(1, run.returncode, run.stdout + run.stderr)
+        self.assertIn("a release is built from the tag only", run.stderr)
+        self.assertEqual([], list(target.iterdir()))
+
+    @unittest.skipUnless(tools("bash", "git", "python3", "shasum", "java", "tar"),
+                         "needs bash, git, python3, shasum, java and tar")
+    def test_the_release_build_runs_in_the_export_against_an_empty_repository(self):
+        clone, _ = self.release_copy()
+        self.tag(clone, "v9.9.9")
+        # The copy holds no Maven wrapper, so the build itself fails right after it is started.
+        run = self.script(clone, "deploy-jsentinel.sh", "--dry-run")
+        work = clone / "target" / "registry-release-9.9.9"
+        self.assertIn("Source:           git archive of tag v9.9.9", run.stdout)
+        self.assertIn(f"Build directory:  {work / 'source'}", run.stdout)
+        self.assertIn(f"Local repository: {work / 'local-repository'} (empty)", run.stdout)
+        build = re.search(r"(?m)^Build: (.*)$", run.stdout)
+        self.assertIsNotNone(build, run.stdout)
+        self.assertIn(" -C ", build.group(1))
+        self.assertIn(f"-Dmaven.repo.local={work / 'local-repository'}", build.group(1))
+        self.assertIn(f"Log:   {work / 'deploy.log'}", run.stdout)
+        self.assertTrue((work / "deploy.log").is_file())
+        self.assertFalse((work / "source" / "jCustos-core" / "src" / "main" / "resources" / "ignored.p12").exists())
+        self.assertEqual([], list((work / "local-repository").iterdir()))
+
+
+class CompareTest(Workspace):
+    """SC159: --verify-published --compare."""
+
+    @unittest.skipUnless(tools("bash", "curl", "shasum"), "needs bash, curl and shasum")
+    def test_the_comparison_reports_same_different_and_missing_files(self):
+        served = self.directory / "served"
+        served.mkdir()
+        (served / "same.jar").write_bytes(b"sc159-same")
+        (served / "different.jar").write_bytes(b"sc159-other")
+        local = self.directory / "local"
+        local.mkdir()
+        (local / "same.jar").write_bytes(b"sc159-same")
+        (local / "different.jar").write_bytes(b"sc159-mine")
+        (local / "missing.jar").write_bytes(b"sc159-missing")
+        server = serve(served)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        snippet = "JC_DRY_RUN=true; " + "; ".join(
+            f'jc_same_bytes "{local / name}" "{base}/{name}" {name}' for name in
+            ("same.jar", "different.jar", "missing.jar")) + '; printf "failures=%s\\n" "$JC_CHECK_FAILURES"'
+        run = library(snippet, clean_environment(self.home))
+        self.assertEqual(0, run.returncode, run.stderr)
+        self.assertIn("[ok]   same bytes: same.jar", run.stdout)
+        self.assertIn("[FAIL] different bytes: different.jar", run.stdout)
+        self.assertIn(f"[FAIL] not published for comparison: {base}/missing.jar", run.stdout)
+        self.assertIn("failures=2", run.stdout)
+        self.assertEqual(sorted(["same.jar", "different.jar", "missing.jar"]),
+                         sorted(path.name for path in local.iterdir()))
+
+    def test_compare_is_a_usage_error_outside_verify_published(self):
+        clone = self.copy("9.9.9")
+        for arguments in (["--compare", "https://repo.maven.apache.org/maven2"],
+                          ["--verify-published", "--compare", "not-a-url"],
+                          ["--verify-published", "--compare", "http://repo.maven.apache.org/maven2"]):
+            with self.subTest(arguments=arguments):
+                run = self.script(clone, "deploy-jsentinel.sh", *arguments)
+                self.assertEqual(64, run.returncode, run.stdout + run.stderr)
+
+    def test_a_plain_http_base_url_is_refused_outside_the_loopback_interface(self):
+        # Over plain HTTP anyone on the path can answer with the local bytes: a false "same bytes".
+        accepted = ("https://repo.maven.apache.org/maven2", "http://127.0.0.1", "http://127.0.0.1:8080/maven2",
+                    "http://localhost:9", "http://[::1]:9/x")
+        refused = ("http://repo.maven.apache.org/maven2", "http://127.0.0.1.example.org",
+                   "http://localhost:80@example.org/", "https://user@example.org", "https://", "ftp://example.org",
+                   "not-a-url", "")
+        snippet = "; ".join(f"jc_acceptable_base_url '{url}' && echo 'yes {url}' || echo 'no {url}'"
+                            for url in accepted + refused)
+        run = library(snippet, clean_environment(self.home))
+        self.assertEqual(0, run.returncode, run.stderr)
+        self.assertEqual([f"yes {url}" for url in accepted] + [f"no {url}" for url in refused],
+                         run.stdout.splitlines())
+
+    def test_the_verify_base_url_is_refused_over_plain_http(self):
+        clone = self.copy("9.9.9")
+        run = self.script(clone, "deploy-jsentinel.sh", "--verify-published",
+                          JCUSTOS_VERIFY_BASE_URL="http://repo.maven.apache.org/maven2")
+        self.assertEqual(64, run.returncode, run.stdout + run.stderr)
+        self.assertIn("JCUSTOS_VERIFY_BASE_URL must be an https:// URL", run.stderr)
+        self.assertNotIn("Verifying", run.stdout)
+
+
+class TemporaryNameTest(Workspace):
+    """SC160."""
+
+    def test_the_gate_check_finds_fixed_temporary_names(self):
+        script = self.directory / "sample.sh"
+        script.write_text('# LOG="${TMPDIR:-/tmp}/commented.log"\n'
+                          'LOG="${TMPDIR:-/tmp}/fixed.log"\n'
+                          'OTHER=/tmp/fixed-too\n'
+                          'DIR=$(mktemp -d "${TMPDIR:-/tmp}/private.XXXXXX")\n'
+                          'A="$TMPDIR/plain"\n'
+                          'B="${TMPDIR}/braced"\n'
+                          'echo x >/tmp/redirected\n'
+                          'echo x 2> "$TMPDIR"/quoted\n'
+                          'cp a /var/tmp/argument\n'
+                          'F=$(mktemp) && echo x > /tmp/beside-mktemp\n'
+                          'cd /tmp\n'
+                          'H="$HOME/tmp/not-shared"\n'
+                          'echo ok # see /tmp/trailing-comment\n', encoding="utf-8")
+        run = library(f'jc_fixed_temporary_names "{script}"', clean_environment(self.home))
+        self.assertEqual(0, run.returncode, run.stderr)
+        self.assertEqual([f'{script}:2: LOG="${{TMPDIR:-/tmp}}/fixed.log"', f"{script}:3: OTHER=/tmp/fixed-too",
+                          f'{script}:5: A="$TMPDIR/plain"', f'{script}:6: B="${{TMPDIR}}/braced"',
+                          f"{script}:7: echo x >/tmp/redirected", f'{script}:8: echo x 2> "$TMPDIR"/quoted',
+                          f"{script}:9: cp a /var/tmp/argument",
+                          f"{script}:10: F=$(mktemp) && echo x > /tmp/beside-mktemp"],
+                         run.stdout.splitlines())
+
+    def test_the_scripts_of_this_repository_pass_the_gate_check(self):
+        scripts = sorted(str(path) for path in (REPOSITORY / "scripts").glob("*.sh")) + \
+                  sorted(str(path) for path in (REPOSITORY / "scripts" / "lib").glob("*.sh"))
+        run = library("jc_fixed_temporary_names " + " ".join(f'"{path}"' for path in scripts),
+                      clean_environment(self.home))
+        self.assertEqual("", run.stdout, run.stdout)
+
+    @unittest.skipUnless(tools("bash", "git", "python3", "java"), "needs bash, git, python3 and java")
+    def test_a_prepared_name_in_the_temporary_directory_is_left_alone(self):
+        shared = self.directory / "shared"
+        shared.mkdir()
+        shared.chmod(0o1777)
+        sentinel = self.directory / "sentinel.txt"
+        sentinel.write_text("sc160 sentinel\n", encoding="utf-8")
+        (shared / "jcustos-community-deploy.log").symlink_to(sentinel)
+        clone = self.copy("9.9.9-SNAPSHOT")
+        run = self.script(clone, "deploy-jsentinel.sh", "--dry-run", TMPDIR=str(shared))
+        log = re.search(r"(?m)^Log:   (.*)$", run.stdout)
+        self.assertIsNotNone(log, run.stdout + run.stderr)
+        log = Path(log.group(1))
+        self.assertEqual("sc160 sentinel\n", sentinel.read_text(encoding="utf-8"))
+        self.assertEqual(shared, log.parent.parent)
+        self.assertTrue(log.parent.name.startswith("jcustos-community-deploy."), log)
+        self.assertEqual(0o700, log.parent.stat().st_mode & 0o777)
+        self.assertTrue(log.is_file(), "the log is kept after the run")
+        check = self.script(clone, "deploy-jsentinel.sh", "--check-log", str(log))
+        self.assertIn("the log shows no upload to the registry", check.stdout)
+
+
+class PrivateMaterialTest(unittest.TestCase):
+    """SC161: ClickUp snapshots are private material of the umbrella repository."""
+
+    def test_the_download_script_is_gone(self):
+        self.assertFalse((REPOSITORY / "scripts" / "download-clickup-prompts.py").exists())
+
+    @unittest.skipUnless(tools("git"), "needs git")
+    def test_the_snapshot_directory_is_ignored(self):
+        for path in ("docs/clickup-snapshot/PLAN.md", "docs/clickup-snapshot/v00.79.00/prompts/006-x.md"):
+            with self.subTest(path=path):
+                run = subprocess.run(["git", "-C", str(REPOSITORY), "check-ignore", "-q", "--no-index", path])
+                self.assertEqual(0, run.returncode)
 
 
 class TrustAnchorTest(Workspace):

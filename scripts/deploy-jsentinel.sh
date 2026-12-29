@@ -17,11 +17,25 @@
 #     scripts/lib/release-common.sh). A JCUSTOS_RELEASE_KEY_FINGERPRINT in the
 #     environment is refused for a release (SC158); --verify-published accepts
 #     it to check against another key and then warns.
+#   * The release build reads the tag and nothing else of the working tree
+#     (SC159): the tag is exported with "git archive" into
+#     target/registry-release-<version>/source and built there into an empty
+#     local repository (target/registry-release-<version>/local-repository)
+#     with strict checksums (-C), as clean-bundle-for-central.sh does for
+#     Central. Files that .gitignore hides from the clean-tree check - key
+#     stores, .env files, stale resources below src/main/resources - and
+#     artefacts installed by hand into ~/.m2/repository therefore cannot reach
+#     the signed jars. The log of a release lies next to the export
+#     (target/registry-release-<version>/deploy.log); a snapshot deploy writes
+#     its log into a new private directory that mktemp creates below TMPDIR
+#     (SC160). Both are kept after the run for --check-log and for the manual
+#     clean-up of a failed upload.
 #   * Options from outside the tag are kept away from the release build
 #     (SC157): a release is refused while one of MAVEN_OPTS, MAVEN_ARGS,
 #     MAVEN_DEBUG_OPTS, MAVEN_MAIN_CLASS, MAVEN_CONFIG, JAVA_TOOL_OPTIONS,
-#     JDK_JAVA_OPTIONS, JDK_JAVAC_OPTIONS, _JAVA_OPTIONS, MVNW_REPOURL or
-#     MAVEN_USER_HOME is set, with Maven arguments after "--", or while one of
+#     JDK_JAVA_OPTIONS, JDK_JAVAC_OPTIONS, _JAVA_OPTIONS, MVNW_REPOURL,
+#     MAVEN_USER_HOME or MAVEN_REPO_CENTRAL (SC162) is set, with Maven
+#     arguments after "--", or while one of
 #     ~/.m2/extensions.xml, ~/.m2/maven-user.properties, ~/.m2/maven.properties,
 #     ~/.m2/maven-system.properties or ~/.m2/toolchains.xml exists - in HOME
 #     and in user.home of the JDK, which Java takes from the account database,
@@ -30,12 +44,14 @@
 #     allow-listed environment (env -i with PATH, HOME, the locale, TZ,
 #     TMPDIR, GNUPGHOME, GPG_TTY and JAVA_HOME) and MAVEN_SKIP_RC=true, so
 #     ~/.mavenrc and /etc/mavenrc are not read, and with a Maven distribution
-#     the wrapper downloads afresh into a private temporary directory and
-#     checks against distributionSha256Sum (decision SC157-D1). What the
+#     the wrapper downloads afresh into
+#     target/registry-release-<version>/maven-user-home and checks against
+#     distributionSha256Sum (decision SC157-D1). What the
 #     machine still contributes: ~/.m2/settings.xml (deploy credentials,
 #     mirrors, proxies, and profiles, whose properties apply like -D
-#     arguments), the local repository ~/.m2/repository this script builds
-#     against, and the JDK of JAVA_HOME or PATH.
+#     arguments) and the JDK of JAVA_HOME or PATH. git archive takes no
+#     attributes from core.attributesFile or the system-wide gitattributes
+#     file; a non-empty .git/info/attributes refuses the release.
 #   * After the upload the log is checked: every uploaded file needs an
 #     uploaded .asc, and no test jar may have left the machine. Then POM, jar
 #     and SBOM of every module are fetched back from the registry and their
@@ -52,9 +68,9 @@
 #     name the pinned release key (scripts/security-policy.py, SA42) and that no
 #     tracked file carries a credential or exceeds 1 MiB
 #     (scripts/secret-scan.py; security analysis 2026-11-10, SA45).
-#   * A snapshot version is deployed unsigned and from any tree; the commit and
-#     the state of the tree are printed. Snapshots are development builds and
-#     carry no promise of origin.
+#   * A snapshot version is deployed unsigned from the working tree against
+#     ~/.m2/repository; the commit and the state of the tree are printed.
+#     Snapshots are development builds and carry no promise of origin.
 #   * Demo modules are excluded, and with them the npm frontend build. Test
 #     jars are not deployed (-Dmaven.test.skip=true): they hold test fixtures
 #     and key stores for tests. The gate runs the tests, not the deploy.
@@ -66,7 +82,7 @@
 #
 # Usage:
 #   scripts/deploy-jsentinel.sh [--dry-run] [-- <maven arguments, snapshots only>]
-#   scripts/deploy-jsentinel.sh --verify-published [<version>]
+#   scripts/deploy-jsentinel.sh --verify-published [<version>] [--compare <base URL>]
 #   scripts/deploy-jsentinel.sh --check-log <maven log>
 #
 #   --dry-run           Performs every check and the complete build with
@@ -78,10 +94,19 @@
 #                       together with their .asc from the registry and verifies
 #                       the signatures against the pinned release key.
 #                       JCUSTOS_VERIFY_BASE_URL selects another repository,
-#                       for example https://repo.maven.apache.org/maven2.
+#                       for example https://repo.maven.apache.org/maven2
+#                       (https:// only; http:// on the loopback interface).
 #                       JCUSTOS_RELEASE_KEY_FINGERPRINT checks against another
 #                       key instead of the pinned one, with a warning; only
 #                       this mode accepts it.
+#   --compare <base URL>
+#                       With --verify-published only: fetches POM, jar and
+#                       SBOM of every module from a second repository as well,
+#                       for example https://repo.maven.apache.org/maven2, and
+#                       fails for every file whose bytes differ (SHA-256) or
+#                       that is missing there. The base URL has to use https://
+#                       (plain http:// only on the loopback interface). The .asc files are not compared;
+#                       they differ between two signing runs.
 #   --check-log         Uploads nothing. Repeats the check of a deploy log:
 #                       every uploaded file needs an uploaded .asc, and no test
 #                       artefact may have been uploaded.
@@ -99,6 +124,7 @@ usage() {
 
 MODE=deploy
 REQUESTED_VERSION=""
+COMPARE_BASE=""
 CHECK_LOG=""
 MAVEN_EXTRA=()
 MAVEN_EXTRA_COUNT=0
@@ -106,6 +132,15 @@ while [ $# -gt 0 ]; do
   case "$1" in
   --dry-run) JC_DRY_RUN=true ;;
   --verify-published) MODE=verify ;;
+  --compare)
+    COMPARE_BASE="${2:-}"
+    # https:// only; plain http:// on the loopback interface for the tests.
+    jc_acceptable_base_url "$COMPARE_BASE" || {
+      usage >&2
+      exit 64
+    }
+    shift
+    ;;
   --check-log)
     MODE=check-log
     CHECK_LOG="${2:-}"
@@ -133,6 +168,16 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+if [ -n "$COMPARE_BASE" ] && [ "$MODE" != verify ]; then
+  usage >&2
+  exit 64
+fi
+if [ "$MODE" = verify ] && [ -n "${JCUSTOS_VERIFY_BASE_URL:-}" ] && ! jc_acceptable_base_url "$JCUSTOS_VERIFY_BASE_URL"; then
+  printf 'ERROR: JCUSTOS_VERIFY_BASE_URL must be an https:// URL (plain http:// on the loopback interface only): %s\n' \
+    "$JCUSTOS_VERIFY_BASE_URL" >&2
+  exit 64
+fi
 
 jc_require_tools git python3 shasum java
 jc_warn_fingerprint_source
@@ -172,7 +217,7 @@ check_uploads() {
 
 # Fetches the published files of one version and checks their signatures.
 verify_published() {
-  local version="$1" base="${JCUSTOS_VERIFY_BASE_URL:-$JC_RELEASES_URL}" directory module name url suffixes missing=0 checked=0 unverified=0
+  local version="$1" base="${JCUSTOS_VERIFY_BASE_URL:-$JC_RELEASES_URL}" directory module name url suffixes missing=0 checked=0 unverified=0 compared=0
   jc_require_tools curl gpg
   directory=$(mktemp -d)
   # shellcheck disable=SC2064
@@ -201,10 +246,17 @@ verify_published() {
         unverified=$((unverified + 1))
         [ -z "$JCUSTOS_RELEASE_KEY_FINGERPRINT" ] || jc_fail "signature does not verify against the pinned key: $name"
       fi
+      if [ -n "$COMPARE_BASE" ]; then
+        compared=$((compared + 1))
+        jc_same_bytes "$directory/$name" "$COMPARE_BASE/$JC_GROUP_PATH/$module/$version/$name" "$name"
+      fi
     done
   done
   jc_say ""
   jc_say "$checked files checked: $missing missing or unsigned, $unverified not verified against $(jc_release_key_description)."
+  if [ -n "$COMPARE_BASE" ]; then
+    jc_say "$compared files compared byte for byte with $COMPARE_BASE."
+  fi
   jc_warn_fingerprint_source
 }
 
@@ -230,7 +282,23 @@ case "$VERSION" in
 *-SNAPSHOT) RELEASE=false REPOSITORY_ID=jsentinel-snapshots TARGET_URL=$JC_SNAPSHOTS_URL ;;
 *) RELEASE=true REPOSITORY_ID=jsentinel-releases TARGET_URL=$JC_RELEASES_URL ;;
 esac
-LOG="${TMPDIR:-/tmp}/jcustos-community-deploy.log"
+TAG="v$VERSION"
+if [ "$RELEASE" = true ]; then
+  # SC159: the release is built from an export of the tag, beside the build of
+  # clean-bundle-for-central.sh (target/release-<version>), whose directory
+  # that script empties.
+  WORK="$JC_REPO_ROOT/target/registry-release-$VERSION"
+  BUILD_ROOT="$WORK/source"
+  LOCAL_REPOSITORY="$WORK/local-repository"
+  LOG="$WORK/deploy.log"
+else
+  BUILD_ROOT="$JC_REPO_ROOT"
+  # A directory of its own: fixed names in a shared temporary directory can be
+  # taken over by another user before this run writes to them (SC160, as
+  # XR20-M14 in deploy-sensitive.sh). Kept after the run for --check-log.
+  LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/jcustos-community-deploy.XXXXXX") || jc_die "cannot create a private log directory"
+  LOG="$LOG_DIR/jcustos-community-deploy.log"
+fi
 
 if [ "$JC_DRY_RUN" = true ]; then
   jc_say "DRY RUN: nothing is signed or uploaded."
@@ -243,15 +311,23 @@ if [ "$RELEASE" = true ]; then
   jc_say "Preconditions for a release"
   jc_check_build_environment "$MAVEN_EXTRA_COUNT"
   jc_check_clean_tree
-  jc_check_head_is_tag "v$VERSION"
+  jc_check_head_is_tag "$TAG"
   jc_check_trust_anchor
   jc_require_tracked_release_key
-  jc_check_tag_signature "v$VERSION"
+  jc_check_tag_signature "$TAG"
   jc_check_no_open_decisions
   jc_check_security_policy "$VERSION"
   jc_check_secret_scan
   jc_check_skill_versions
   jc_check_installed_skills
+  rm -rf "$WORK"
+  mkdir -p "$BUILD_ROOT" "$LOCAL_REPOSITORY" || jc_die "cannot create $WORK"
+  jc_export_release_source "$TAG" "$BUILD_ROOT"
+  jc_say ""
+  jc_say "Source:           $JC_SOURCE_DESCRIPTION"
+  jc_say "Build directory:  $BUILD_ROOT"
+  jc_say "Local repository: $LOCAL_REPOSITORY (empty)"
+  MAVEN=(./mvnw -B -V -C "-Dmaven.repo.local=$LOCAL_REPOSITORY" -Dmaven.test.skip=true -pl "$(jc_demo_exclusions)")
   if [ "$JC_DRY_RUN" = true ]; then
     MAVEN+=(-P "_release_prepare,_java" clean verify)
   else
@@ -269,23 +345,21 @@ jc_say "Build: ${MAVEN[*]}"
 jc_say "Log:   $LOG"
 LAUNCH=()
 if [ "$RELEASE" = true ]; then
-  # A directory of its own, outside the tree that "clean" empties while Maven runs from it.
-  MAVEN_USER_HOME_DIRECTORY=$(mktemp -d "${TMPDIR:-/tmp}/jcustos-release-maven.XXXXXX")
-  # shellcheck disable=SC2064
-  trap "rm -rf '$MAVEN_USER_HOME_DIRECTORY'" EXIT
+  # Beside the export, outside the directories that "clean" empties while Maven runs.
+  MAVEN_USER_HOME_DIRECTORY="$WORK/maven-user-home"
   jc_prepare_release_maven_home "$MAVEN_USER_HOME_DIRECTORY"
   LAUNCH=(jc_release_maven)
   jc_say "Environment: $(jc_release_environment_description)"
 fi
 BUILD_STARTED=$(date +%s)
-if (cd "$JC_REPO_ROOT" && ${LAUNCH[@]+"${LAUNCH[@]}"} "${MAVEN[@]}") >"$LOG" 2>&1; then
+if (cd "$BUILD_ROOT" && ${LAUNCH[@]+"${LAUNCH[@]}"} "${MAVEN[@]}") >"$LOG" 2>&1; then
   jc_pass "Maven finished in $(($(date +%s) - BUILD_STARTED)) s"
 else
   grep -E '^\[ERROR\]' "$LOG" | head -20 || true
   JC_DRY_RUN=false
   jc_fail "Maven failed; see $LOG. Check the registry for a partial upload before the next attempt."
 fi
-# Removed here as well: verify_published below sets a trap of its own.
+# The Maven distribution is not needed after the build.
 [ -z "${MAVEN_USER_HOME_DIRECTORY:-}" ] || rm -rf "$MAVEN_USER_HOME_DIRECTORY"
 
 if [ "$JC_DRY_RUN" = true ]; then
@@ -295,7 +369,7 @@ if [ "$JC_DRY_RUN" = true ]; then
   MODULE_COUNT=0
   for module in $MODULES; do
     MODULE_COUNT=$((MODULE_COUNT + 1))
-    files=$(jc_planned_files "$JC_REPO_ROOT" "$module" "$VERSION")
+    files=$(jc_planned_files "$BUILD_ROOT" "$module" "$VERSION")
     [ "$RELEASE" = false ] || jc_check_module_files "$module" "$VERSION" "$files"
     for name in $files; do
       FILE_COUNT=$((FILE_COUNT + 1))

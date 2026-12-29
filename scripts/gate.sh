@@ -41,7 +41,11 @@
 #                    of every script, the build started with exec
 #                    (scripts/workflow-policy.py, SA44-F), no curl command of
 #                    scripts/ hands a credential over as an argument (--user,
-#                    -u, CENTRAL_PASSWORD; SC156). Reports WARN while
+#                    -u, CENTRAL_PASSWORD; SC156), no script of scripts/
+#                    names a fixed path in a shared temporary directory
+#                    outside mktemp (SC160), and the legacy ClickUp download
+#                    script and its snapshots stay out of this public
+#                    repository (SC161). Reports WARN while
 #                    decisions
 #                    of the maintainer are still open in the published
 #                    documents (contact address, release key and so on)
@@ -96,9 +100,15 @@
 #                    every tracked file as it was (nine modules still run
 #                    license:update-file-header, which rewrites sources instead
 #                    of checking them)
-#   frontend         informative: whether a demo ran npm, and whether a lockfile
-#                    is committed for it (the demos are not released; the
-#                    release scripts leave them out)
+#   frontend         whether a demo ran npm, and how. Binding once
+#                    "reactor.py check-frontend" passes - every module that
+#                    runs build-frontend has a committed package.json and
+#                    package-lock.json and the plugin sets ciBuild,
+#                    nodeVersion and requireHomeNodeExec -: FAIL when npm ran
+#                    "npm install" instead of "npm ci". Until then WARN when
+#                    npm ran at all, because Vite and its plugins then run as
+#                    code in this account (SC163, decision SC163-D1; the
+#                    release scripts leave the demos out)
 #   sbom             a CycloneDX SBOM per library module and the aggregate
 #   advisories       every third-party component of those SBOMs against OSV
 #   licence-headers  informative: Java sources without the EUPL header
@@ -250,6 +260,28 @@ if [ -n "$credential_arguments" ]; then
   jc_say "curl commands that pass a credential as an argument (SC156):"
   printf '%s\n' "$credential_arguments"
 fi
+# SC160 (CWE-377, CWE-59): a fixed name in a shared temporary directory can be created, or linked
+# elsewhere, by another local user before the script writes to it; every script uses mktemp.
+fixed_temporary_names=$(jc_fixed_temporary_names scripts/*.sh scripts/lib/*.sh)
+if [ -n "$fixed_temporary_names" ]; then
+  problems=$((problems + 1))
+  jc_say "fixed names in a shared temporary directory, outside mktemp (SC160):"
+  printf '%s\n' "$fixed_temporary_names"
+fi
+# SC161 (CWE-538): ClickUp snapshots hold internal plans and audit prompts, private material that
+# belongs in the umbrella repository; this repository is mirrored publicly.
+if [ -n "$(git ls-files scripts/download-clickup-prompts.py)" ]; then
+  problems=$((problems + 1))
+  jc_say "scripts/download-clickup-prompts.py is tracked; it does not belong in this public repository (SC161)"
+fi
+if ! git check-ignore -q --no-index docs/clickup-snapshot/PLAN.md; then
+  problems=$((problems + 1))
+  jc_say ".gitignore does not cover docs/clickup-snapshot/ (SC161)"
+fi
+if [ -n "$(git ls-files docs/clickup-snapshot)" ]; then
+  problems=$((problems + 1))
+  jc_say "files below docs/clickup-snapshot/ are tracked (SC161)"
+fi
 # SB35 (CWE-1104): a skill names the jCustos release it is written for, and step 0 of every skill
 # compares that with the project. A version mark the bump of the release window missed would
 # make a current skill refuse current projects, or an old one pass as current.
@@ -263,7 +295,7 @@ if [ "$ignored_but_tracked" != 0 ]; then
   jc_say "$ignored_but_tracked tracked file(s) are covered by .gitignore:"
   git ls-files -ci --exclude-standard | head -20
 fi
-DETAIL="scripts parse and their tests pass, wrapper checksum set, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}, workflows conform, no credential on a curl command line"
+DETAIL="scripts parse and their tests pass, wrapper checksum set, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}, workflows conform, no credential on a curl command line, no fixed temporary name, no ClickUp snapshot"
 if [ "$problems" != 0 ]; then
   record preflight FAIL "$problems problem(s), see above"
 elif [ "$open_decisions" != 0 ]; then
@@ -462,21 +494,33 @@ else
   record sources FAIL "the build, the static analysis or the consumer install modified the working tree (git status before and after differ)"
 fi
 
-# --- frontend (informative) ------------------------------------------------------
+# --- frontend ----------------------------------------------------------------------
 begin frontend
 # A Vaadin demo builds its own production bundle when src/main/bundles holds no
-# current one, which is the case in every fresh checkout: npm install and Vite
-# run then. Without a committed package-lock.json the transitive npm packages
-# are whatever the registry serves that day.
+# current one, which is the case in every fresh checkout: npm and Vite run
+# then, as code in this account, where the release key and the deploy
+# credentials live. Without a committed package-lock.json the transitive npm
+# packages are whatever the registry serves that day (SC163, SA43 step 2).
+# Binding once every frontend module has a committed package.json and
+# package-lock.json and the plugin sets ciBuild, nodeVersion and
+# requireHomeNodeExec (reactor.py check-frontend): then "npm install" instead
+# of "npm ci" fails the stage. Until then npm running at all is a WARN
+# (decision SC163-D1: the maintainer creates the lockfiles once, in a
+# controlled environment).
 frontend_builds=$(grep -c -E '^\[INFO\] --- vaadin:[^ ]+:build-frontend ' "$GATE_DIR/build.log")
 npm_runs=$(grep -c -E 'Running `npm (install|ci)`' "$GATE_DIR/build.log")
+npm_installs=$(grep -c -E 'Running `npm install`' "$GATE_DIR/build.log")
 lockfiles=$(git ls-files '*package-lock.json' | wc -l | tr -d ' ')
-if [ "$npm_runs" = 0 ]; then
-  record frontend PASS "$frontend_builds Vaadin frontend builds, none ran npm (production bundles under src/main/bundles were current)"
-elif [ "$lockfiles" = 0 ]; then
-  record frontend WARN "$npm_runs of $frontend_builds Vaadin frontend builds ran npm without a committed package-lock.json; informative, the demos are not released"
+if jc_reactor check-frontend >"$GATE_DIR/check-frontend.log" 2>&1; then
+  if [ "$npm_installs" != 0 ]; then
+    record frontend FAIL "$npm_installs of $frontend_builds Vaadin frontend builds ran npm install instead of npm ci, although every frontend module is pinned (see $GATE_DIR/check-frontend.log)"
+  else
+    record frontend PASS "$frontend_builds Vaadin frontend builds pinned (lockfiles, ciBuild, nodeVersion); $npm_runs ran npm ci"
+  fi
+elif [ "$npm_runs" = 0 ]; then
+  record frontend PASS "$frontend_builds Vaadin frontend builds, none ran npm (production bundles under src/main/bundles were current); not yet pinned, see $GATE_DIR/check-frontend.log (SC163-D1)"
 else
-  record frontend PASS "$npm_runs of $frontend_builds Vaadin frontend builds ran npm; $lockfiles lockfile(s) are committed"
+  record frontend WARN "$npm_runs of $frontend_builds Vaadin frontend builds ran npm in this account, $lockfiles lockfile(s) committed, not pinned (reactor.py check-frontend: $(grep -c '^  - ' "$GATE_DIR/check-frontend.log" || true) finding(s); SC163, decision SC163-D1)"
 fi
 
 # --- sbom ----------------------------------------------------------------------

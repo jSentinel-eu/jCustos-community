@@ -268,3 +268,8 @@ central-bundle*.zip
 relocation-bundle*.zip
 *.manifest.txt
 jcustos-*-deploy.log
+
+# Snapshots of the former ClickUp lists: internal plans, concepts and audit
+# prompts, private material of the umbrella repository. This repository is
+# mirrored publicly (SC161); scripts/gate.sh checks that the path stays ignored.
+docs/clickup-snapshot/
