@@ -56,7 +56,10 @@ class DeadLetterStoreContractBoundTest {
    * An unbounded store over a list. Its {@code findOpen} lets the first two
    * callers wait for each other — the latency of a remote table, made
    * deterministic — so two concurrent default {@code storeOrMerge} calls both
-   * see no open record.
+   * see no open record. Each caller takes its snapshot before the rendezvous:
+   * a later caller only passes the latch once both of the first two have read,
+   * so no store can slip in between and hide the race (the snapshot used to be
+   * taken after the rendezvous, which let the test pass by chance under load).
    */
   static final class ListDeadLetterStore implements JCustosEventDeadLetterStore {
     private final List<JCustosEventDeadLetter> records = new ArrayList<>();
@@ -69,15 +72,17 @@ class DeadLetterStoreContractBoundTest {
 
     @Override
     public List<JCustosEventDeadLetter> findOpen(int limit) {
+      List<JCustosEventDeadLetter> snapshot;
+      synchronized (this) {
+        snapshot = List.copyOf(records.subList(0, Math.min(limit, records.size())));
+      }
       firstReaders.countDown();
       try {
         firstReaders.await(5, TimeUnit.SECONDS);
       } catch (InterruptedException interrupted) {
         Thread.currentThread().interrupt();
       }
-      synchronized (this) {
-        return List.copyOf(records.subList(0, Math.min(limit, records.size())));
-      }
+      return snapshot;
     }
 
     @Override
