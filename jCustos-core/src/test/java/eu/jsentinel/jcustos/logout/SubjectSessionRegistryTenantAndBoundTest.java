@@ -83,24 +83,35 @@ class SubjectSessionRegistryTenantAndBoundTest {
     }
 
     @Test
-    @DisplayName("maxSessionsPerSubject = 1, maxEntries = 2: repeated registrations of several subjects past the total bound never throw or drift")
+    @DisplayName("maxSessionsPerSubject = 1, maxEntries = 2: repeated registrations past the total bound refuse the third subject, never drift and never forget the others (RF07)")
     void repeatedRegistrationsPastTheTotalBound() {
       InMemorySubjectSessionRegistry registry =
           new InMemorySubjectSessionRegistry(TenantId.DEFAULT, 1, 2);
-      List<SubjectId> subjects = List.of(ALICE, ADMIN, SubjectId.of("bob"));
+      SubjectId bob = SubjectId.of("bob");
+      List<SubjectId> subjects = List.of(ALICE, ADMIN, bob);
+      int refused = 0;
       for (int round = 0; round < 50; round++) {
         SubjectId subject = subjects.get(round % subjects.size());
-        registry.register(subject, "r" + round);
-        assertEquals(List.of("r" + round), List.copyOf(registry.sessionsOf(subject)));
+        String sessionId = "r" + round;
+        if (subject.equals(bob)) {
+          assertThrows(IllegalStateException.class, () -> registry.register(subject, sessionId));
+          refused++;
+          assertTrue(registry.sessionsOf(bob).isEmpty());
+        } else {
+          registry.register(subject, sessionId);
+          assertEquals(List.of(sessionId), List.copyOf(registry.sessionsOf(subject)));
+        }
         assertTrue(registry.size() <= 2, "total bound exceeded: " + registry.size());
       }
       int held = 0;
       for (SubjectId subject : subjects) {
         held += registry.clearAll(subject).size();
       }
-      assertEquals(2, held, "the two newest registrations are held, no more, no fewer");
+      assertEquals(2, held, "the newest registration of alice and of admin are held");
       assertEquals(0, registry.size());
-      assertEquals(48, registry.evictionCount());
+      assertEquals(refused, registry.refusalCount());
+      assertEquals(50 - refused - 2, registry.evictionCount(),
+          "alice and admin displaced only their own registrations");
     }
 
     @Test
@@ -119,18 +130,19 @@ class SubjectSessionRegistryTenantAndBoundTest {
     }
 
     @Test
-    @DisplayName("the total bound evicts the oldest registration of the registry")
+    @DisplayName("the total bound refuses a new registration and keeps every held one (RF07)")
     void totalBound() {
       InMemorySubjectSessionRegistry registry =
           new InMemorySubjectSessionRegistry(TenantId.DEFAULT, 10, 3);
       registry.register(ALICE, "a1");
       registry.register(ADMIN, "b1");
       registry.register(ALICE, "a2");
-      registry.register(ADMIN, "b2");
-      assertEquals(List.of("a2"), List.copyOf(registry.sessionsOf(ALICE)));
-      assertEquals(List.of("b1", "b2"), List.copyOf(registry.sessionsOf(ADMIN)));
+      assertThrows(IllegalStateException.class, () -> registry.register(ADMIN, "b2"));
+      assertEquals(List.of("a1", "a2"), List.copyOf(registry.sessionsOf(ALICE)));
+      assertEquals(List.of("b1"), List.copyOf(registry.sessionsOf(ADMIN)));
       registry.register(ALICE, "a2");
-      assertEquals(1, registry.evictionCount(), "a repeated registration evicts nothing");
+      assertEquals(1, registry.refusalCount(), "a repeated registration is no refusal");
+      assertEquals(0, registry.evictionCount());
     }
 
     @Test

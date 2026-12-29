@@ -16,12 +16,18 @@
  */
 package eu.jsentinel.jcustos.logout;
 
+import eu.jsentinel.jcustos.audit.LogoutPerformed;
+import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collection;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -141,5 +147,136 @@ class InMemorySubjectSessionRegistryTest {
 
     assertEquals(1, snapshot.size(),
         "earlier snapshot must not see later registrations");
+  }
+
+  /**
+   * RF07 (SC074 rule for SL053): the total bound refuses a new registration instead of
+   * forgetting the registration of another principal; the bound per principal displaces only
+   * registrations of that principal.
+   */
+  @Nested
+  @DisplayName("RF07: the total bound never forgets another principal's registration")
+  class TotalBoundRefuses {
+
+    private final SubjectId victim = SubjectId.of("victim");
+    private final SubjectId attacker = SubjectId.of("attacker");
+
+    @Test
+    @DisplayName("bounds (1000, 5): victim/s1, then attacker registrations - the sixth is refused, clearAll(victim) still returns [s1]")
+    void floodOfAnotherAccountIsRefused() {
+      InMemorySubjectSessionRegistry bounded =
+          new InMemorySubjectSessionRegistry(TenantId.DEFAULT, 1_000, 5);
+      bounded.register(victim, "s1");
+      for (int i = 1; i <= 4; i++) {
+        bounded.register(attacker, "a" + i);
+      }
+
+      IllegalStateException refused = assertThrows(IllegalStateException.class,
+          () -> bounded.register(attacker, "a5"));
+      assertTrue(refused.getMessage().startsWith(
+              InMemorySubjectSessionRegistry.CAPACITY_EXCEEDED_CODE),
+          refused.getMessage());
+      assertFalse(refused.getMessage().contains("attacker"), refused.getMessage());
+      assertFalse(refused.getMessage().contains("a5"), refused.getMessage());
+      assertEquals("session-registry-capacity-exceeded",
+          InMemorySubjectSessionRegistry.CAPACITY_EXCEEDED_CODE);
+      assertEquals(1, bounded.refusalCount());
+      assertEquals(0, bounded.evictionCount());
+      assertEquals(5, bounded.size());
+      assertEquals(List.of("a1", "a2", "a3", "a4"),
+          List.copyOf(bounded.sessionsOf(attacker)), "the refused registration is not held");
+
+      assertEquals(List.of("s1"), List.copyOf(bounded.clearAll(victim)),
+          "the victim's registration must survive the flood");
+    }
+
+    @Test
+    @DisplayName("a logout of all sessions of the victim after the flood notifies the listener and audits LogoutPerformed for s1")
+    void logoutOfAllSessionsStillReachesTheVictim() {
+      InMemorySubjectSessionRegistry bounded =
+          new InMemorySubjectSessionRegistry(TenantId.DEFAULT, 1_000, 5);
+      bounded.register(victim, "s1");
+      for (int i = 1; i <= 10; i++) {
+        String sessionId = "a" + i;
+        try {
+          bounded.register(attacker, sessionId);
+        } catch (IllegalStateException expected) {
+          // refused at the total bound
+        }
+      }
+      SubjectClearingLogoutServiceTest.RecordingAudit audit =
+          new SubjectClearingLogoutServiceTest.RecordingAudit();
+      SubjectClearingLogoutServiceTest.RecordingListener listener =
+          new SubjectClearingLogoutServiceTest.RecordingListener();
+      SubjectClearingLogoutService<String> service = new SubjectClearingLogoutService<>(
+          new SubjectClearingLogoutServiceTest.RecordingSubjectStore(), String.class, bounded,
+          audit);
+      service.addListener(listener);
+
+      LogoutOutcome outcome = service.logoutWithOutcome(victim, LogoutScope.AllSessionsOfSubject);
+
+      assertEquals(List.of("s1"), outcome.endedSessions());
+      assertEquals(List.of(new SubjectClearingLogoutServiceTest.RecordingListener.Invocation(
+          victim, "s1", LogoutScope.AllSessionsOfSubject)), listener.invocations);
+      assertTrue(audit.events.stream()
+          .filter(LogoutPerformed.class::isInstance)
+          .map(LogoutPerformed.class::cast)
+          .anyMatch(event -> SessionRef.of("s1").equals(event.sessionId())),
+          "no LogoutPerformed for s1: " + audit.events);
+      assertEquals(6, bounded.refusalCount());
+    }
+
+    @Test
+    @DisplayName("at its own bound a principal displaces only its own oldest registration, also when the registry is full")
+    void perPrincipalBoundDisplacesOnlyOwn() {
+      InMemorySubjectSessionRegistry bounded =
+          new InMemorySubjectSessionRegistry(TenantId.DEFAULT, 2, 3);
+      bounded.register(victim, "s1");
+      bounded.register(attacker, "a1");
+      bounded.register(attacker, "a2");
+
+      for (int i = 3; i <= 50; i++) {
+        bounded.register(attacker, "a" + i);
+      }
+
+      assertEquals(List.of("a49", "a50"), List.copyOf(bounded.sessionsOf(attacker)));
+      assertEquals(48, bounded.evictionCount());
+      assertEquals(0, bounded.refusalCount());
+      assertEquals(3, bounded.size());
+      assertEquals(List.of("s1"), List.copyOf(bounded.sessionsOf(victim)),
+          "only the attacker's own registrations are displaced");
+      assertThrows(IllegalStateException.class, () -> bounded.register(victim, "s2"),
+          "the victim is below its own bound and the registry is full");
+      assertEquals(List.of("s1"), List.copyOf(bounded.clearAll(victim)));
+    }
+
+    @Test
+    @DisplayName("an unregister makes room again; a repeated registration at the total bound is no refusal")
+    void unregisterMakesRoom() {
+      InMemorySubjectSessionRegistry bounded =
+          new InMemorySubjectSessionRegistry(TenantId.DEFAULT, 10, 2);
+      bounded.register(victim, "s1");
+      bounded.register(attacker, "a1");
+      bounded.register(attacker, "a1");
+      assertEquals(0, bounded.refusalCount(), "a repeated registration changes nothing");
+      assertThrows(IllegalStateException.class, () -> bounded.register(attacker, "a2"));
+
+      bounded.unregister(attacker, "a1");
+      bounded.register(attacker, "a2");
+      assertEquals(List.of("a2"), List.copyOf(bounded.sessionsOf(attacker)));
+      assertEquals(List.of("s1"), List.copyOf(bounded.sessionsOf(victim)));
+    }
+
+    @Test
+    @DisplayName("the tenant-scoped register is refused at the total bound as well")
+    void tenantScopedRegisterRefused() {
+      TenantId acme = TenantId.of("acme");
+      InMemorySubjectSessionRegistry bounded =
+          new InMemorySubjectSessionRegistry(TenantId.DEFAULT, 10, 1);
+      bounded.register(victim, "s1");
+      assertThrows(IllegalStateException.class, () -> bounded.register(acme, victim, "s2"));
+      assertTrue(bounded.sessionsOf(acme, victim).isEmpty());
+      assertEquals(List.of("s1"), List.copyOf(bounded.sessionsOf(victim)));
+    }
   }
 }

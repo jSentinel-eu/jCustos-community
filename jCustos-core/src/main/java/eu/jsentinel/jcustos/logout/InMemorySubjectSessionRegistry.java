@@ -60,13 +60,28 @@ import java.util.Set;
  * registrations grew without limit. Now a principal keeps at most
  * {@code maxSessionsPerSubject} registrations ({@value #DEFAULT_MAX_SESSIONS_PER_SUBJECT} by
  * default) and the registry at most {@code maxEntries} in all
- * ({@link CapacityBound#DEFAULT_MAX_ENTRIES} by default). A registration beyond the bound of
- * its principal forgets the oldest registration of that principal; one beyond the total bound
- * forgets the oldest registration of the registry. Every such eviction is counted
- * ({@link #evictionCount()}) and logged as the warning {@value #EVICTED} at most once per
- * {@link SafeAuditPublisher#WARNING_INTERVAL}, without subject or session id. A forgotten
- * registration is no longer reached by a logout of all sessions; the session itself is not
- * ended by the eviction.
+ * ({@link CapacityBound#DEFAULT_MAX_ENTRIES} by default). A registration is revocation state:
+ * one the registry forgot is no longer reached by a logout of all sessions. Therefore, as for
+ * the OIDC session registry (SC074):
+ * <ul>
+ *   <li>a registration beyond the bound of its principal forgets the oldest registration of
+ *       that same principal - one account only ever displaces its own registrations. Every such
+ *       eviction is counted ({@link #evictionCount()}) and logged as the warning
+ *       {@value #EVICTED}; the session itself is not ended by the eviction;</li>
+ *   <li>a registration beyond the total bound is refused (RF07, since 00.87.00):
+ *       {@link #register(TenantId, SubjectId, String) register} throws an
+ *       {@link IllegalStateException} carrying the code {@value #CAPACITY_EXCEEDED_CODE},
+ *       the refusal is counted ({@link #refusalCount()}) and logged as a warning with that code.
+ *       No registration of another principal is forgotten.</li>
+ * </ul>
+ * Each warning is logged at most once per {@link SafeAuditPublisher#WARNING_INTERVAL}, with the
+ * bounds and a count, never with a subject or session id. Until RF07 a registration beyond the
+ * total bound silently forgot the oldest registration of the registry, whatever its principal,
+ * so a flood of registrations of one account hid the session of another from a logout of all
+ * sessions. The total bound is fail-closed on purpose: it trades availability for a logout
+ * that reaches every registered session, so the application calls
+ * {@link #unregister(SubjectId, String) unregister} whenever a session ends and sizes
+ * {@code maxEntries} above the peak of concurrent sessions.
  */
 public final class InMemorySubjectSessionRegistry implements SubjectSessionRegistry {
 
@@ -86,6 +101,17 @@ public final class InMemorySubjectSessionRegistry implements SubjectSessionRegis
    */
   @ExperimentalJCustosApi
   public static final String EVICTED = "session-registry/evicted";
+
+  /**
+   * Code of the refusal of a registration beyond the total bound, carried by the
+   * {@link IllegalStateException} and the warning:
+   * {@code session-registry-capacity-exceeded} (RF07).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String CAPACITY_EXCEEDED_CODE =
+      "session-registry" + CapacityBound.CAPACITY_EXCEEDED_SUFFIX;
 
   /**
    * Key of the warning logged when a tenant-scoped query meets registrations of the same
@@ -119,7 +145,10 @@ public final class InMemorySubjectSessionRegistry implements SubjectSessionRegis
   /** Every registration, oldest first; guarded by {@code this}. */
   private final LinkedHashSet<Registration> byAge = new LinkedHashSet<>();
   private long evictions;
+  private long refusals;
   private final RateLimitedWarning evictionWarnings =
+      new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
+  private final RateLimitedWarning refusalWarnings =
       new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
   private final BoundTenantMissWarning boundTenantWarning = new BoundTenantMissWarning();
 
@@ -170,7 +199,9 @@ public final class InMemorySubjectSessionRegistry implements SubjectSessionRegis
   }
 
   /**
-   * The number of registrations forgotten so far because a bound was reached (SL053).
+   * The number of registrations forgotten so far because a principal reached its bound
+   * (SL053). Since RF07 the total bound refuses instead of forgetting, see
+   * {@link #refusalCount()}.
    *
    * @return the eviction count of this instance
    * @since 00.87.00
@@ -180,12 +211,42 @@ public final class InMemorySubjectSessionRegistry implements SubjectSessionRegis
     return evictions;
   }
 
+  /**
+   * The number of registrations refused so far because the registry held {@code maxEntries}
+   * registrations (RF07).
+   *
+   * @return the refusal count of this instance
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public synchronized long refusalCount() {
+    return refusals;
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Beyond the bound of the principal the oldest registration of that principal is
+   * forgotten; beyond the total bound the registration is refused (SL053, RF07).
+   *
+   * @throws IllegalStateException with the code {@value #CAPACITY_EXCEEDED_CODE} when the
+   *     registry holds {@code maxEntries} registrations and the principal none to displace
+   */
   @Override
   public void register(SubjectId subjectId, String sessionId) {
     register(boundTenant, subjectId, sessionId);
   }
 
-  /** {@inheritDoc} */
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Beyond the bound of the principal the oldest registration of that principal is
+   * forgotten; beyond the total bound the registration is refused, and no registration of
+   * another principal is forgotten (SL053, RF07).
+   *
+   * @throws IllegalStateException with the code {@value #CAPACITY_EXCEEDED_CODE} when the
+   *     registry holds {@code maxEntries} registrations and the principal none to displace
+   */
   @Override
   @ExperimentalJCustosApi
   public void register(TenantId tenant, SubjectId subjectId, String sessionId) {
@@ -193,34 +254,45 @@ public final class InMemorySubjectSessionRegistry implements SubjectSessionRegis
     Objects.requireNonNull(subjectId, "subjectId");
     Objects.requireNonNull(sessionId, "sessionId");
     Principal principal = new Principal(tenant, subjectId);
-    int evicted = 0;
+    boolean evicted = false;
+    boolean refused;
     synchronized (this) {
       LinkedHashSet<String> current = byPrincipal.get(principal);
       if (current != null && current.contains(sessionId)) {
         return;
       }
-      if (current != null && current.size() >= maxSessionsPerSubject) {
-        String oldest = current.iterator().next();
-        forget(principal, oldest);
-        evicted++;
+      boolean displacesOwn = current != null && current.size() >= maxSessionsPerSubject;
+      // RF07 (SC074 rule): the total bound refuses before anything is changed - a registration
+      // of another principal is never forgotten to make room
+      refused = !displacesOwn && byAge.size() >= maxEntries;
+      if (refused) {
+        refusals++;
+      } else {
+        if (displacesOwn) {
+          forget(principal, current.iterator().next());
+          evicted = true;
+          evictions++;
+        }
+        // SL053: the eviction above may have emptied and dropped the set of this principal, so
+        // it is looked up again - never written into a set the map no longer holds
+        byPrincipal.computeIfAbsent(principal, key -> new LinkedHashSet<>()).add(sessionId);
+        byAge.add(new Registration(principal, sessionId));
       }
-      if (byAge.size() >= maxEntries) {
-        Registration oldest = byAge.iterator().next();
-        forget(oldest.principal(), oldest.sessionId());
-        evicted++;
-      }
-      // SL053: an eviction above may have emptied and dropped the set of this principal, so it
-      // is looked up again - never written into a set the map no longer holds
-      byPrincipal.computeIfAbsent(principal, key -> new LinkedHashSet<>()).add(sessionId);
-      byAge.add(new Registration(principal, sessionId));
-      evictions += evicted;
     }
-    if (evicted > 0) {
+    if (refused) {
       // no subject id and no session id - personal data, and possibly a credential
-      evictionWarnings.occurred(count -> HasLogger.staticLogger().warn("{}: the session registry"
-              + " is full ({} sessions per subject, {} in all); the oldest registration was"
-              + " forgotten and a logout of all sessions no longer reaches it ({} eviction(s)"
-              + " so far)", EVICTED, maxSessionsPerSubject, maxEntries, count));
+      refusalWarnings.occurred(count -> HasLogger.staticLogger().warn("{}: the session registry"
+              + " holds its bound of {} registrations in all; a new registration was refused so"
+              + " that no registered session is hidden from a logout of all sessions ({}"
+              + " refusal(s) so far)", CAPACITY_EXCEEDED_CODE, maxEntries, count));
+      throw new IllegalStateException(CAPACITY_EXCEEDED_CODE + ": " + maxEntries);
+    }
+    if (evicted) {
+      // no subject id and no session id - personal data, and possibly a credential
+      evictionWarnings.occurred(count -> HasLogger.staticLogger().warn("{}: a subject reached"
+              + " its bound of {} sessions; its oldest registration was forgotten and a logout"
+              + " of all sessions no longer reaches it ({} eviction(s) so far)", EVICTED,
+          maxSessionsPerSubject, count));
     }
   }
 
