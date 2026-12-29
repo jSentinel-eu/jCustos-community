@@ -449,7 +449,7 @@ jc_require_tracked_release_key() {
 # Prints the fingerprints gpg reports for a good signature: the key that made
 # it and, last, its primary key - only when the status output holds exactly one
 # signature, that signature is good (GOODSIG, and a VALIDSIG whose fingerprint
-# ends in the key id of GOODSIG) and no line reports a bad, unverifiable,
+# carries the key id of GOODSIG) and no line reports a bad, unverifiable,
 # expired or revoked signature or key (BADSIG, ERRSIG, EXPSIG, EXPKEYSIG,
 # REVKEYSIG, NO_PUBKEY). Prints nothing otherwise, including for a file that
 # carries more than one signature: GnuPG reports each signature of a file on
@@ -460,6 +460,10 @@ jc_require_tracked_release_key() {
 # one signature. Older GnuPG versions send no NEWSIG before the first
 # signature, so the results are counted as well. The enterprise edition keeps
 # the same program as validsig_fingerprints in scripts/lib/release-trust.sh.
+# The key id of GOODSIG is the low-order 64 bits of a v4 fingerprint (40 hex
+# digits) but the high-order 64 bits of a v5 or v6 fingerprint (64 hex digits,
+# RFC 9580 5.5.4); comparing the low-order end only rejected every signature
+# of a v5 or v6 key although the trust anchor accepts its fingerprint (RF14).
 jc_validsig_fingerprints() {
   awk '
     $1 != "[GNUPG:]" { next }
@@ -470,7 +474,8 @@ jc_validsig_fingerprints() {
     $2 == "VALIDSIG" { validsig++; signer = $3; primary = $NF }
     END {
       if (veto || blocks > 1 || results != 1 || good != 1 || validsig != 1 || signer == "") exit
-      if (goodkey != signer && goodkey != substr(signer, length(signer) - 15)) exit
+      keyid = length(signer) == 64 ? substr(signer, 1, 16) : substr(signer, length(signer) - 15)
+      if (goodkey != signer && goodkey != keyid) exit
       print signer
       print primary
     }

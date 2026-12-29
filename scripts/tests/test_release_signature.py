@@ -82,6 +82,18 @@ class Keyring:
         listing = self.gpg("--with-colons", "--list-secret-keys", user).stdout.decode()
         return re.search(r"(?m)^fpr:+([0-9A-F]{40}):", listing).group(1)
 
+    def v5_key(self, user):
+        """The 64-digit fingerprint of a new ed448 key, which GnuPG 2.5 makes as a v5 key; None when this gpg makes
+        no such key (older builds make ed448 keys as v4 or not at all)."""
+        try:
+            self.gpg("--passphrase", "", "--quick-generate-key", f"{user} <{user.lower()}@example.invalid>",
+                     "ed448", "sign", "1d")
+        except subprocess.CalledProcessError:
+            return None
+        listing = self.gpg("--with-colons", "--list-secret-keys", user).stdout.decode()
+        match = re.search(r"(?m)^fpr:+([0-9A-F]{64}):", listing)
+        return match.group(1) if match else None
+
     def sign(self, fingerprint, path):
         return self.gpg("--local-user", fingerprint, "--detach-sign", "--output", "-", str(path)).stdout
 
@@ -196,6 +208,94 @@ class StatusParserTest(unittest.TestCase):
         run = subprocess.run(["bash", "-c", f'. "{LIBRARY}"; jc_validsig_fingerprints'], input=noisy,
                              capture_output=True, text=True, timeout=60, env=self.keyring.environment)
         self.assertEqual([self.pinned, self.pinned], run.stdout.split(), run.stderr)
+
+
+@unittest.skipUnless(tools("bash", "gpg", "gpgconf", "git"), "needs bash, gpg and git")
+class V5KeyTest(unittest.TestCase):
+    """RF14: the key id in GOODSIG is the high-order end of a 64-digit (v5/v6) fingerprint. The parser compared the
+    low-order end only and rejected every signature of a v5 key, although jc_check_trust_anchor accepts its
+    fingerprint as a pin."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix="release-signature-v5-"))
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        self.keyring = Keyring(self, "v")
+        self.pinned = self.keyring.v5_key("Pinned")
+        if self.pinned is None:
+            self.skipTest("this gpg makes no v5 keys")
+        self.other = self.keyring.key("Other")
+        self.artefact = self.directory / "artefact.jar"
+        self.artefact.write_bytes(b"rf14 artefact\n")
+        self.pinned_signature = self.keyring.sign(self.pinned, self.artefact)
+        self.other_signature = self.keyring.sign(self.other, self.artefact)
+
+    def file(self, name, data):
+        path = self.directory / name
+        path.write_bytes(data)
+        return path
+
+    def bash(self, script, *arguments, pin=None):
+        environment = dict(self.keyring.environment, JCUSTOS_RELEASE_KEY_FINGERPRINT=pin or self.pinned)
+        return subprocess.run(["bash", "-c", f'. "{LIBRARY}"; {script}', "_", *arguments], capture_output=True,
+                              text=True, timeout=120, env=environment)
+
+    def accepted(self, signature, pin=None):
+        run = self.bash('jc_signature_is_pinned "$1" "$2" && echo accepted || echo rejected', str(signature),
+                        str(self.artefact), pin=pin)
+        self.assertIn(run.stdout.strip(), ("accepted", "rejected"), run.stderr)
+        return run.stdout.strip() == "accepted"
+
+    def test_the_trust_anchor_accepts_the_64_digit_pin(self):
+        run = self.bash('JC_DRY_RUN=true; jc_check_trust_anchor; printf "failures=%s\\n" "$JC_CHECK_FAILURES"')
+        self.assertIn("failures=0", run.stdout, run.stdout + run.stderr)
+
+    def test_the_parser_reports_the_64_digit_fingerprint(self):
+        status = subprocess.run(["gpg", "--batch", "--status-fd", "1", "--verify",
+                                 str(self.file("P.sig", self.pinned_signature)), str(self.artefact)],
+                                capture_output=True, text=True, env=self.keyring.environment)
+        self.assertIn(f"GOODSIG {self.pinned[:16]} ", status.stdout)
+        run = subprocess.run(["bash", "-c", f'. "{LIBRARY}"; jc_validsig_fingerprints'], input=status.stdout,
+                             capture_output=True, text=True, timeout=60, env=self.keyring.environment)
+        self.assertEqual([self.pinned, self.pinned], run.stdout.split(), run.stderr)
+
+    def test_a_single_signature_of_the_pinned_v5_key_is_accepted(self):
+        self.assertTrue(self.accepted(self.file("P.sig", self.pinned_signature)))
+
+    def test_the_low_order_end_of_a_v5_fingerprint_is_no_key_id(self):
+        status = subprocess.run(["gpg", "--batch", "--status-fd", "1", "--verify",
+                                 str(self.file("P.sig", self.pinned_signature)), str(self.artefact)],
+                                capture_output=True, text=True, env=self.keyring.environment).stdout
+        forged = status.replace(f"GOODSIG {self.pinned[:16]} ", f"GOODSIG {self.pinned[-16:]} ")
+        self.assertNotEqual(status, forged)
+        run = subprocess.run(["bash", "-c", f'. "{LIBRARY}"; jc_validsig_fingerprints'], input=forged,
+                             capture_output=True, text=True, timeout=60, env=self.keyring.environment)
+        self.assertEqual("", run.stdout, run.stderr)
+
+    def test_the_signature_of_the_v5_key_is_rejected_for_another_pin(self):
+        self.assertFalse(self.accepted(self.file("P.sig", self.pinned_signature), pin=self.other))
+
+    def test_two_signatures_with_the_v5_key_are_rejected(self):
+        self.assertFalse(self.accepted(self.file("O-then-P.sig", self.other_signature + self.pinned_signature)))
+        self.assertFalse(self.accepted(self.file("P-then-O.sig", self.pinned_signature + self.other_signature)))
+
+    def test_the_signature_of_the_revoked_v5_key_is_rejected(self):
+        signature = self.file("P.sig", self.pinned_signature)
+        self.keyring.revoke(self.pinned)
+        self.assertFalse(self.accepted(signature))
+
+    def test_a_tag_signed_with_the_pinned_v5_key_passes_the_tag_check(self):
+        repository = self.directory / "repository"
+        git = ["git", "-C", str(repository), "-c", "user.name=Release Test", "-c", "user.email=release@example.invalid",
+               "-c", "commit.gpgsign=false", "-c", f"user.signingkey={self.pinned}"]
+        subprocess.run(["git", "init", "-q", str(repository)], check=True, env=self.keyring.environment)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "rf14"], check=True,
+                       env=self.keyring.environment)
+        subprocess.run(git + ["tag", "-s", "-m", "v9.9.9", "v9.9.9"], check=True, capture_output=True,
+                       env=self.keyring.environment)
+        run = self.bash(f'JC_DRY_RUN=true; JC_REPO_ROOT="{repository}"; jc_check_tag_signature v9.9.9; '
+                        'printf "failures=%s\\n" "$JC_CHECK_FAILURES"')
+        self.assertIn("failures=0", run.stdout, run.stdout + run.stderr)
+        self.assertIn("is signed with the pinned release key", run.stdout)
 
 
 if __name__ == "__main__":

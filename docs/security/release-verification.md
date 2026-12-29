@@ -162,7 +162,10 @@ what counts. A release signature file holds exactly one signature. If gpg
 reports two or more for one file, or `revoked` for any of them, do not use the
 file: one `Good signature` from the release key next to a signature by a
 revoked or unknown key is not a valid release signature. The release scripts
-refuse such files from 00.87.00 on (SC165).
+refuse such files from 00.87.00 on (SC165). They accept a release key with a
+fingerprint of 40 hex digits (a v4 key) or of 64 (a v5 or v6 key, whose
+signatures gpg names by the first 16 digits of the fingerprint, a v4 key's by
+the last 16; RF14).
 
 For a whole build, Maven can do the comparison for every dependency. One way
 is the plugin `org.simplify4u.plugins:pgpverify-maven-plugin` with a key map
