@@ -78,6 +78,22 @@ import java.util.Optional;
  * and the lifecycle service then keeps a compromised credential on the way
  * through a reset - see {@link #recordsSecretRotation()}.</p>
  *
+ * <h2>One record per canonical name (SC113, JS-SEC-123, CWE-178)</h2>
+ * <p>The login throttle counts failures per canonical user name - by default
+ * {@code SubjectKeyCanonicalizer.defaults()}: NFKC, lower case in
+ * {@link java.util.Locale#ROOT}, trimmed. A store has to agree with it on
+ * which spellings are one account: {@link #findByUsername} finds the record
+ * of {@code alice} under {@code ALICE} as well, and the application never
+ * creates a second record whose name has the same canonical form as an
+ * existing one. A store that compares names exactly and admits both
+ * {@code alice} and {@code Alice} lets the owner of {@code Alice} share the
+ * failure counter of {@code alice} and reset it with every sign-in of their
+ * own, so a guesser never reaches the lockout. A throttle configured with a
+ * canonicaliser of its own needs a store that uses the same one. The record
+ * keeps the spelling it was created with in {@link CredentialRecord#username()};
+ * the reset and password-change services address the account with that
+ * name.</p>
+ *
  * <p>The testkit's {@code CredentialStoreContract} checks a store against
  * this: the compare-and-swap of every operation, sequentially and with 16
  * concurrent callers over one witness, the rotation proof, and - since
@@ -89,7 +105,9 @@ public interface CredentialStore {
 
   /**
    * Looks up the credential row for {@code username}. Returns
-   * {@link Optional#empty()} when the username is unknown.
+   * {@link Optional#empty()} when the username is unknown. Every spelling
+   * with the same canonical form finds the same row - see "One record per
+   * canonical name" above (SC113).
    */
   Optional<CredentialRecord> findByUsername(String username);
 

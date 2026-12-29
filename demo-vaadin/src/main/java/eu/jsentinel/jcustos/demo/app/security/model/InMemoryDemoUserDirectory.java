@@ -32,6 +32,7 @@ import eu.jsentinel.jcustos.credential.password.RehashDecision;
 import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
 import eu.jsentinel.jcustos.demo.app.security.roles.AuthorizationRole;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -92,6 +93,16 @@ import java.util.stream.Stream;
  * <p>
  * {@link #createUser} applies {@link DemoPasswordPreflight} (SL064, CWE-521); {@link #addUser}
  * does not and is meant for the demo accounts and for tests only.
+ * <p>
+ * One account per canonical name (SC113, JS-SEC-123, CWE-178): the directory keys its accounts
+ * by {@link SubjectKeyCanonicalizer#defaults()} - NFKC, lower case, trimmed - the canonicaliser
+ * the demo's default login throttle counts on. {@code Alice}, {@code alice } or a full-width
+ * {@code alice} next to {@code alice} are refused as {@link UserDirectoryError#USERNAME_TAKEN},
+ * and {@code ALICE} with the right password signs in to {@code alice}. Until 00.86.00 the
+ * directory compared names exactly: a second account {@code Alice} shared the failure counter of
+ * {@code alice}, and its owner reset that counter with every sign-in. The registered spelling is
+ * kept for display and audit events. A throttle with a canonicaliser of its own needs a
+ * directory with the same one.
  */
 public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
 
@@ -102,7 +113,11 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
   public static final String INSECURE_DEMO_ACCOUNTS_PROPERTY =
       "jcustos.demo.insecureDemoAccounts";
 
+  /** SC113: the canonicaliser of the demo's default login throttle. */
+  private static final SubjectKeyCanonicalizer CANONICALIZER = SubjectKeyCanonicalizer.defaults();
+
   private final PasswordHashingService hashing;
+  /** Accounts by canonical name ({@link #key(String)}); each keeps its registered spelling. */
   private final Map<String, StoredUser> byUsername = new ConcurrentHashMap<>();
   private final Map<Long, MyUser> byId = new ConcurrentHashMap<>();
   /** The highest id ever issued or registered; never goes down. Guarded by {@code this}. */
@@ -179,7 +194,7 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     Objects.requireNonNull(name, "name");
     Objects.requireNonNull(roles, "roles");
     Objects.requireNonNull(actor, "actor");
-    if (byUsername.containsKey(username)) {
+    if (byUsername.containsKey(key(username))) {
       return Result.failure(UserDirectoryError.USERNAME_TAKEN);
     }
     // SL064 (CWE-521): the same password chain as the first administrator
@@ -208,7 +223,7 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     } finally {
       Arrays.fill(raw, '\0');
     }
-    put(username, new StoredUser(user, hash));
+    put(username, new StoredUser(username, user, hash));
     audit(new UserCreated(
         Instant.now(Clock.systemUTC()), username, firstRoleOf(user), actor.value()));
   }
@@ -216,7 +231,7 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
   @Override
   public synchronized void registerWithHashedPassword(String username, String passwordHash, MyUser user) {
     requireNewIdentity(username, user);
-    put(username, new StoredUser(user, passwordHash));
+    put(username, new StoredUser(username, user, passwordHash));
   }
 
   @Override
@@ -234,9 +249,10 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     if (isLastAdministrator(current)) {
       return Result.failure(UserDirectoryError.LAST_ADMINISTRATOR);
     }
-    String username = byUsername.entrySet().stream()
-        .filter(e -> e.getValue().user.equals(current))
-        .map(Map.Entry::getKey)
+    // SC113: the spelling the account was registered with, not the canonical key
+    String username = byUsername.values().stream()
+        .filter(stored -> stored.user.equals(current))
+        .map(StoredUser::username)
         .findFirst()
         .orElse(null);
     byId.remove(id);
@@ -310,7 +326,7 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
    */
   private void requireNewIdentity(String username, MyUser user) {
     Objects.requireNonNull(user.id(), "user.id");
-    if (byUsername.containsKey(username)) {
+    if (byUsername.containsKey(key(username))) {
       throw new IllegalStateException("user already exists: " + username);
     }
     if (byId.containsKey(user.id())) {
@@ -320,7 +336,7 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
 
   /** Stores a new account and raises the id mark. The caller holds the lock. */
   private void put(String username, StoredUser stored) {
-    byUsername.put(username, stored);
+    byUsername.put(key(username), stored);
     byId.put(stored.user.id(), stored.user);
     highestIssuedId = Math.max(highestIssuedId, stored.user.id());
   }
@@ -363,8 +379,9 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
    */
   private void replace(MyUser oldUser, MyUser newUser) {
     byId.put(newUser.id(), newUser);
-    byUsername.replaceAll((username, stored) ->
-        stored.user.equals(oldUser) ? new StoredUser(newUser, stored.passwordHash) : stored);
+    byUsername.replaceAll((k, stored) -> stored.user.equals(oldUser)
+        ? new StoredUser(stored.username, newUser, stored.passwordHash)
+        : stored);
   }
 
   /**
@@ -401,7 +418,7 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     }
     char[] raw = credentials.password().toCharArray();
     try {
-      StoredUser stored = byUsername.get(credentials.username());
+      StoredUser stored = byUsername.get(key(credentials.username()));
       // Same derivation cost as a known name - no user enumeration by timing.
       // SB19: the outcome is audited when the bootstrap registered a publisher.
       CredentialVerificationResult result = verifyAndAudit(
@@ -476,12 +493,13 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
         required == null ? Optional.empty() : upgradedHash(stored, raw);
     StoredUser current;
     synchronized (this) {
-      current = byUsername.get(username);
+      current = byUsername.get(key(username));
       if (current == null || !current.passwordHash.equals(stored.passwordHash)) {
         return Optional.empty();
       }
-      fresh.ifPresent(hash ->
-          byUsername.put(username, new StoredUser(current.user, hash.encodedHash())));
+      // SC113: the same key as the lookup, whatever spelling was typed
+      fresh.ifPresent(hash -> byUsername.put(key(username),
+          new StoredUser(current.username, current.user, hash.encodedHash())));
     }
     fresh.ifPresent(hash -> auditRehash(username, verified, required, hash));
     return Optional.of(current.user);
@@ -501,18 +519,24 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
 
   /** Test seam: returns the stored hash for the given username, or empty. */
   public synchronized Optional<String> storedPasswordHash(String username) {
-    StoredUser stored = byUsername.get(username);
+    StoredUser stored = username == null ? null : byUsername.get(key(username));
     return stored == null ? Optional.empty() : Optional.of(stored.passwordHash);
   }
 
+  /** The key of {@link #byUsername} for {@code username} (SC113): its canonical form. */
+  private static String key(String username) {
+    return CANONICALIZER.canonicalize(username);
+  }
+
   /**
-   * One account as the directory keeps it. {@link #toString()} masks the hash (SL070,
-   * CWE-532): the generated form would print it into any log line that formats the record.
+   * One account as the directory keeps it: the spelling it was registered with (SC113), the
+   * account and its hash. {@link #toString()} masks the hash (SL070, CWE-532): the generated
+   * form would print it into any log line that formats the record.
    */
-  private record StoredUser(MyUser user, String passwordHash) {
+  private record StoredUser(String username, MyUser user, String passwordHash) {
     @Override
     public String toString() {
-      return "StoredUser[user=" + user + ", passwordHash=***]";
+      return "StoredUser[username=" + username + ", user=" + user + ", passwordHash=***]";
     }
   }
 }

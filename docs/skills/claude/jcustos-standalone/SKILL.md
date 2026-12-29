@@ -77,6 +77,15 @@ extensions' checks always apply.
 Only the fixed-password seed accounts of the development switch are stored
 past the policy, through a path of `InMemoryUserDirectory` itself.
 
+Since 00.87.00 (SC113, JS-SEC-123, CWE-178) the directory keys its accounts
+by `SubjectKeyCanonicalizer.defaults()` (NFKC, lower case, trimmed), the
+canonicaliser the default login throttle counts on: `Alice` next to `alice`
+throws `IllegalStateException`, and `ALICE` with the right password signs in
+to `alice`, which keeps its registered spelling. Until 00.86.00 names were
+compared exactly, and a second account `Alice` reset the failure counter of
+`alice` with every sign-in of its owner. A throttle with a canonicaliser of
+its own needs the constructor that takes the same instance.
+
 Since 00.87.00 (SL113, CWE-778) `addUser`, `deleteUser`, `assignRole` and
 `revokeRole` take the subject id of the acting administrator as last
 parameter (`actorId`) and audit it as `createdBy`, `deletedBy`, `assignedBy`

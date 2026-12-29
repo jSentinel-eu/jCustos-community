@@ -3004,6 +3004,48 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 
 SC112 describes the defect that SL202 removed: on a filesystem without the `posix` attribute view `StorageTreeHardening` skipped every check of the storage directory and of a backup target without a word. Since SL202 the directory is resolved to its real path and refused when it is a link, not a directory or owned by another account, owner-only access that cannot be established is reported once per directory with `<code>` + `StorageTreeHardening.UNENFORCED_SUFFIX` (`persistence/storage-permissions-unenforced`, `persistence/backup-permissions-unenforced`), and with `StorageTreeHardening.STRICT_PERMISSIONS_PROPERTY` set to `true` such a directory is refused instead (see the SL202 entry; `StorageTreeNonPosixTest`, 5 cases). No further change. Still open from the finding: the owner-only ACL that SL202 sets on a directory jCustos creates (the optional step 4) and the refusal of a Windows junction are checked on the source only - there is no Windows CI run to prove them - and the SB84 entry checks still need the POSIX attributes.
 
+### The reference user directories keep one account per canonical name (SC113, JS-SEC-123, CWE-178, decision SC113-D1)
+
+| Area | Change |
+|---|---|
+| Problem | The default login throttle counts failures per canonical user name (`SubjectKeyCanonicalizer.defaults()`: NFKC, lower case in `Locale.ROOT`, trimmed) and clears them on a successful sign-in, but the reference directories compared names exactly. An administrator could create `Alice` next to `alice`; both shared one failure counter, and every sign-in of the owner of `Alice` reset it, so a guesser of the password of `alice` never reached the lockout. |
+| Skill templates | `InMemoryUserDirectory` of `jcustos-rest`, `jcustos-vaadin` and `jcustos-standalone` keys its accounts by the canonical name and keeps the registered spelling with the account. New constructors take a `SubjectKeyCanonicalizer`, for an application whose throttle uses one of its own. `PersistentUserDirectory` of the three persistence skills keeps the snapshot under the registered spelling - the stored format is unchanged - and adds a canonical index: a name whose canonical form is in use is refused, every spelling finds the account, and a commit that would store two such accounts is refused before the save. A storage that already holds two accounts of the same canonical name refuses the start with `IllegalStateException` naming their account ids, not their names; nothing is loaded or changed. Rendered into the nine skill demos. |
+| `demo-rest`, `demo-vaadin`, `demo-standalone` | `DemoUserStore`, `InMemoryDemoUserDirectory` and `UserDirectory` key their accounts the same way. In `DemoUserStore` the SL097 case comparison on creation is replaced by the canonical key, which also covers width and white space, and every lookup - sign-in, `findByUsername`, the status and hash operations of `CredentialStore`, role change and deletion - finds the account under any spelling; the audit events name the account by its registered spelling. |
+| `jCustos-core` | The Javadoc of `CredentialStore` states the rule: a store agrees with the login throttle on which spellings are one account, and `findByUsername` finds the record under each of them. |
+| Skills | `jcustos-rest`, `jcustos-vaadin`, `jcustos-standalone` and the three persistence skills describe the rule and the start refusal. |
+| Tests | `CaseVariantAccountTest` in `demo-jcustos-rest` (5; directory and real `HttpServer` on loopback: `POST /api/users` with `Alice` next to `alice` answers 409, `ALICE` signs in to `alice`, five failures under five spellings lock the account), `demo-jcustos-vaadin` (2) and `demo-jcustos-standalone` (2); `CaseVariantAccountPersistenceTest` (3 each) in the three persistence demos over the real `InMemoryUserDirectoryPersistence` (refusal, registered spelling kept across a save and a restart, colliding storage refused with ids only and left unchanged); `DemoUserStoreCaseVariantTest` (4), `InMemoryDemoUserDirectoryCaseVariantTest` (2), `UserDirectoryCaseVariantTest` (2); `DemoUserStoreCanonicalNameTest` now expects that `ops.1` finds `Ops.1`. Against the sources before this change all new tests fail except the lockout case over HTTP, which guards the throttle side. |
+
+### The bootstrap endpoint of `demo-rest` counts wrong tokens per client address (SC114, CWE-645)
+
+| Area | Change |
+|---|---|
+| Problem | `DemoBootstrapHandlers.createInitialAdmin` throttled every request under the fixed pseudo-username `__bootstrap__`. `InMemoryLoginAttemptPolicy` counts per user name as well as per (user name, address), so the per-name counter was one bucket for the whole process: three wrong tokens from any address locked the creation of the first administrator for every client, the one holding the right token included, until the lockout expired or the process restarted. |
+| `DemoBootstrapHandlers` | The throttling key is `__bootstrap__|<resolved client address>` (`throttleKey`); a request whose address is unknown falls back to `__bootstrap__` alone, a shared bucket (fail-closed). The strict bootstrap limits stay as they are. `LoginFailed` events of the endpoint carry the new key as user name. |
+| `DemoRestServer` | The class Javadoc explains that without a trusted proxy every local client has the address `127.0.0.1` and shares one counter, and that a restart lifts a lockout. |
+| Tests | `DemoBootstrapBruteForceTest` (3 new): the key without an address is the shared bucket; with `127.0.0.1` and `::1` as trusted proxies, wrong tokens from one forwarded address do not lock another, and the failures of two addresses are counted separately. With the fixed key the two cases over HTTP fail. |
+
+### Raw values of the login field are not logged by the Vaadin demos (SC115) - already fixed by SL089
+
+The five log lines of `MyLoginView` in `demo-vaadin` and `demo-vaadin-rest-client` that wrote the typed user name were removed with SL089 (commit `01778582`), together with `LoginLogLinesBrowserlessTest` in both demos and the section "No raw values of input fields in the log (SL089)" of the hardening skill. No further change.
+
+### `demo-vaadin` and `demo-vaadin-rest-client` refuse to start without their security services (SC116, CWE-636, CWE-1188)
+
+| Area | Change |
+|---|---|
+| Problem | `BootstrapServiceInitListener` of `demo-vaadin` looked up `AuthenticationService` and `AuthorizationService` with `ServiceLoader.findFirst().orElse(null)` and returned silently when one was missing; a comment claimed the fail-closed listeners would answer every request with 401/403. The once-guard was set before the bootstrap ran, so a failed start was not retried. With two registrations the first one found was taken. `DemoPolicyInitListener` of `demo-vaadin-rest-client` took the first of several registrations and set its guard before installing as well. |
+| `BootstrapServiceInitListener` | `requireSingleService` refuses a missing service ("No ... is registered, the security bootstrap cannot start", naming the annotation processor path) and several registrations (naming the classes) with `IllegalStateException`, logged at ERROR. `bootstrapOnce` runs under a lock and sets the guard only after the bootstrap succeeded, so a failed start is retried by the next service initialisation and deny-by-default stays on. |
+| `DemoPolicyInitListener` | The same `requireSingleService` and once-guard after success. A comment at the client address resolver names the precondition of a trusted proxy (SC117). |
+| Tests | `BootstrapServiceInitListenerFailClosedTest` (6): a missing authentication or authorisation service and two authorisation services (through a `URLClassLoader`) refuse the start; a failed start is retried, with deny-by-default and the session store in place; the shipped class path starts; the source carries neither `orElse(null)` nor the early guard. `DemoPolicyInitListenerServiceDiscoveryTest` (4). Against the listener before this change five of the six fail; the second class needs the new seam and does not compile against the old one. |
+
+### The skills name the precondition of a trusted proxy (SC117, CWE-348, completes SB27)
+
+| Area | Change |
+|---|---|
+| Problem | `jcustos-rest-persistence` and `jcustos-vaadin-rest-client`, and the `RestServer` templates of `jcustos-rest` and `jcustos-rest-persistence`, recommended `trustedProxies(...)` without saying that the proxy has to append the address it saw to `X-Forwarded-For` or replace the header. A proxy that passes the client's header on unchanged lets every client choose the address the throttle counts it under. |
+| Skills and templates | Both skills and both templates name the precondition, the nginx line `proxy_set_header X-Forwarded-For $remote_addr;` (or `$proxy_add_x_forwarded_for`) and `docs/security/deployment/reverse-proxy.md`; rendered into the three REST skill demos. |
+| `scripts/gate.sh` | Stage `preflight` fails when a skill text or template that recommends `trustedProxies(...)` does not state the append-or-replace precondition for `X-Forwarded-For` or does not point to the reverse-proxy guide. |
+| Tests | `SkillTrustedProxyPreconditionTest` (1) in `demo-jcustos-rest` walks all skills; it fails against the skill texts before this change, and so does the new gate check. |
+
 ### The envelope store SPI names its window and its head; the in-memory store takes a window (SC147, SC148, decision SC147-D1, CWE-770, CWE-400)
 
 | Area | Change |
@@ -3408,6 +3450,7 @@ maintainer's confirmation:
 | SC159-D1 (`2b300549`) | Does a single build of the release tag feed both `repo.jsentinel.eu` and Maven Central? | (a) No: two isolated builds of the exported tag, compared with `--verify-published --compare` (recommended, proposed) |
 | SC163-D1 (`742359a6`) | How is the npm build of the six Vaadin demos secured (SA43 step 2)? | (a) Committed lockfiles, `ciBuild`, a pinned Node.js and a binding gate stage; prepared in this release, the lockfiles follow (recommended, proposed) |
 | SC167-D1 (`26ddac64`) | Is the Maven wrapper of the umbrella directory removed or aligned with the editions? | (b) Aligned: wrapper 3.3.4 with the same `distributionUrl` and `distributionSha256Sum`, checked by the gate (recommended, proposed) |
+| SC113-D1 (`693af007`) | How do the reference user directories treat spellings of an account name? | (a) One account per canonical name, as the login throttle counts it; the registered spelling is kept, a storage with colliding accounts refuses the start |
 
 ## Upgrading
 
@@ -5584,3 +5627,23 @@ deploying, check:
   `target/registry-release-<version>/jsentinel-release.manifest.txt` and pass it to
   `--verify-published --manifest` for a later check of the bytes. A test dependency on a Guava
   below 33.7.2 now fails the build.
+- **One account per canonical name in the reference directories (SC113), behaviour change.**
+  Projects rendered from the skills take `InMemoryUserDirectory` or `PersistentUserDirectory`
+  again. Names are now compared as the login throttle compares them (NFKC, lower case, trimmed):
+  `Alice` next to `alice` is refused, and `ALICE` signs in to `alice`. A persistent storage that
+  already holds two such accounts refuses the start with `IllegalStateException` naming their
+  account ids; rename or delete all but one account of each group with the previous version or
+  the storage tools, then start again. A login throttle with a canonicaliser of its own needs the
+  new directory constructor with the same instance. A custom `CredentialStore` should follow the
+  rule its Javadoc now states. In `demo-rest`, `DemoUserStore.findUser`, `findByUsername` and the
+  sign-in find an account under every spelling.
+- **`demo-vaadin` without its services (SC116), behaviour change.** A class path without the
+  generated `AuthenticationService` or `AuthorizationService` registration - an IDE build without
+  the annotation processor - now fails the Vaadin service initialisation with
+  `IllegalStateException` instead of starting without a security bootstrap; so does a class path
+  with two registrations. `demo-vaadin-rest-client` refuses two registrations as well. Add
+  `jCustos-processor` to the `annotationProcessorPaths` of the compiler plugin.
+- **Behind a reverse proxy (SC117).** Before you name a proxy in `trustedProxies(...)` or
+  `-Djcustos.demo.rest.trusted-proxies`, check that it appends the address it saw to
+  `X-Forwarded-For` or replaces the header (nginx: `proxy_set_header X-Forwarded-For
+  $remote_addr;`), see `docs/security/deployment/reverse-proxy.md`.

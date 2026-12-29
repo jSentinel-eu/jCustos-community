@@ -200,7 +200,12 @@ client address: `-Djcustos.demo.trusted-proxies=<proxy addresses>`
 (comma-separated IP literals or CIDR ranges) registers
 `ClientAddressResolver.trustedProxies(...)`, so the per-address login
 limit of `AuthHandler` and the audit trail use the address the proxy
-forwards in `X-Forwarded-For`. Without the property the server
+forwards in `X-Forwarded-For` - provided the proxy writes that header
+itself. Each proxy listed must append the address it saw to
+`X-Forwarded-For` or replace the header
+(`docs/security/deployment/reverse-proxy.md`; SB27, SC117): a proxy that
+passes the client's header on unchanged lets the client choose the
+address that is counted and audited. Without the property the server
 registers `ClientAddressResolver.remoteAddress()` and logs a warning:
 behind a proxy every client then shares the proxy's address and one
 login bucket. An invalid entry refuses the start. The same applies to
@@ -248,6 +253,24 @@ for a user name, name or e-mail address longer than
 control character; the bootstrap token is not consumed and stays
 valid. Applications rendered before 00.85.00 take over `Json`
 (layer 1) and `BootstrapHandler`.
+
+## One account per canonical name (SC113)
+
+The login throttle counts failures per canonical user name
+(`SubjectKeyCanonicalizer.defaults()`: NFKC, lower case, trimmed;
+JS-SEC-123). Since 00.87.00 `PersistentUserDirectory` agrees with it:
+a name whose canonical form is in use is refused (`USERNAME_TAKEN` or
+`IllegalStateException`, as for the exact name), and every spelling
+finds the account. The snapshot keeps each account under the spelling it
+was registered with, so the stored format is unchanged and an existing
+storage loads as before.
+
+A storage written before 00.87.00 can hold two accounts such as `alice`
+and `Alice`. The directory then refuses the start with
+`IllegalStateException` and names the account ids of each group, never
+the names; nothing is loaded or changed. Rename or delete all but one
+account of each group, then start again. A throttle with a canonicaliser
+of its own needs the directory constructor that takes the same instance.
 
 ## Account uniqueness across restarts (SB38)
 

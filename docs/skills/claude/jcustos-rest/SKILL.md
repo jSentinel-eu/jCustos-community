@@ -319,6 +319,18 @@ Do this before anything else, and stop when it fails:
   two administrators could not be told apart in the audit trail. Projects
   rendered from an earlier skill version add the parameter to their own
   directory and handler.
+- **One account per canonical name (SC113, 00.87.00).** The directory
+  keys its accounts by `SubjectKeyCanonicalizer.defaults()` (NFKC, lower
+  case, trimmed) - the canonicaliser the default login throttle counts
+  on (JS-SEC-123). `Alice`, `alice ` or a full-width `alice` next to
+  `alice` is refused as `USERNAME_TAKEN`, and `ALICE` with the right
+  password signs in to `alice`; the account keeps its registered spelling
+  for display and audit events. Until 00.86.00 names were compared
+  exactly: a second account `Alice` shared the failure counter of `alice`,
+  and its owner reset that counter with every sign-in, so a guesser never
+  reached the lockout. A throttle with a canonicaliser of its own needs
+  the directory constructor that takes the same instance. Projects
+  rendered from an earlier skill version take the template again.
 - **An account is never replaced (SB38, 00.84.30).** `UserDirectory`
   refuses a user name or an id that is already in use and answers with
   `Result<User, UserDirectoryError>` (`USERNAME_TAKEN`, `ID_TAKEN`,

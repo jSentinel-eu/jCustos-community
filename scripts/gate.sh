@@ -37,7 +37,10 @@
 #                    key pinned in scripts/lib/release-common.sh (the same
 #                    script, SA42), the reverse-proxy guide still shows the nginx
 #                    X-Forwarded-For line
-#                    (SB27), no tracked file is covered by .gitignore, every
+#                    (SB27) and every skill text that recommends
+#                    trustedProxies(...) states the append-or-replace
+#                    precondition and points to it (SC117), no tracked file
+#                    is covered by .gitignore, every
 #                    Claude Code skill is written for the reactor's version
 #                    (scripts/install-skills.sh --check-versions, SB35), the
 #                    Forgejo workflows exist and keep their rules: no action,
@@ -280,6 +283,22 @@ if ! grep -q -E '^[[:space:]]*proxy_set_header X-Forwarded-For ' "$REVERSE_PROXY
   problems=$((problems + 1))
   jc_say "$REVERSE_PROXY_GUIDE: the nginx line 'proxy_set_header X-Forwarded-For ...' is missing (SB27)"
 fi
+# SC117 (SB27, CWE-348): a skill text or template that recommends trustedProxies(...) must name
+# the append-or-replace precondition and point to the guide; the guide alone is not read by
+# someone who follows a skill.
+for skill_file in docs/skills/claude/*/SKILL.md docs/skills/claude/*/references/*.tmpl; do
+  [ -f "$skill_file" ] || continue
+  grep -q -F -e 'trustedProxies(' -e 'TRUSTED_PROXIES_PROPERTY} (SB37)' "$skill_file" || continue
+  if ! grep -q -F "$(basename "$REVERSE_PROXY_GUIDE")" "$skill_file"; then
+    problems=$((problems + 1))
+    jc_say "$skill_file: recommends trustedProxies(...) without pointing to $REVERSE_PROXY_GUIDE (SC117)"
+  fi
+  if ! { grep -q -F 'X-Forwarded-For' "$skill_file" && grep -q -F 'append' "$skill_file" \
+    && grep -q -F 'replace' "$skill_file"; }; then
+    problems=$((problems + 1))
+    jc_say "$skill_file: recommends trustedProxies(...) without the append-or-replace precondition (SC117)"
+  fi
+done
 # SC156 (CWE-214): a credential in the argument list of curl can be read by every local user
 # while the process starts. The scripts print and run curl commands; none may pass one that way.
 credential_arguments=$(jc_credentials_on_command_line scripts/*.sh scripts/lib/*.sh)

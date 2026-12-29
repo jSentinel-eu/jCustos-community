@@ -251,7 +251,12 @@ A backend-for-frontend therefore needs all three of these:
 
    Behind a reverse proxy, register `ClientAddressResolver.trustedProxies(...)`
    on the frontend too; otherwise every browser has the proxy's address
-   and this counter locks all of them out together.
+   and this counter locks all of them out together. Each proxy listed
+   must append the address it saw to `X-Forwarded-For` or replace the
+   header (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`) - see
+   `docs/security/deployment/reverse-proxy.md` (SB27, SC117). A proxy that
+   passes the browser's header on unchanged lets the browser choose the
+   address the frontend counts and forwards to the backend.
 
 If the address cannot be forwarded, exempt the frontend from the backend's
 address limits instead, and let the frontend enforce them on its own.

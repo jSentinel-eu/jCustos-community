@@ -54,14 +54,21 @@ public final class DemoBootstrapHandlers {
   private static final BootstrapRestStatusMapper STATUS_MAPPER = new BootstrapRestStatusMapper();
 
   /**
-   * Pseudo-username used as the throttling key for the bootstrap endpoint.
-   * The bootstrap flow does not have a real authenticating subject yet;
-   * the throttler is keyed on the requester's address only, but the
-   * username field of {@link LoginAttemptContext} must be non-null so
-   * the existing {@link eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy}
-   * counter normalisation works.
+   * Prefix of the pseudo-username used as the throttling key for the bootstrap endpoint, and
+   * the shared key of every request whose client address is unknown.
+   * <p>
+   * The bootstrap flow does not have a real authenticating subject yet, but
+   * {@link eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy} counts per user name as
+   * well as per (user name, address). With one fixed name for every client that second counter
+   * was a single bucket for the whole process: three wrong tokens from any address locked the
+   * creation of the first administrator for every client, the one with the right token
+   * included (SC114, CWE-645). The key is therefore {@link #throttleKey(String)}: this prefix
+   * and the resolved client address.
    */
   static final String BOOTSTRAP_THROTTLE_KEY = "__bootstrap__";
+
+  /** Separates {@link #BOOTSTRAP_THROTTLE_KEY} from the client address in the throttling key. */
+  static final String THROTTLE_KEY_SEPARATOR = "|";
 
   private final BootstrapStateService stateService;
   private final InitialAdminBootstrapService bootstrapService;
@@ -93,12 +100,45 @@ public final class DemoBootstrapHandlers {
     response.body(DemoJson.encode(payload));
   }
 
+  /**
+   * The pseudo-username under which the bootstrap throttle counts an attempt from
+   * {@code clientAddress} (SC114, CWE-645): {@link #BOOTSTRAP_THROTTLE_KEY}, the separator and
+   * the address, so both counters of the policy - per user name and per (user name, address) -
+   * are bound to the client. A wrong token from one address no longer counts against another.
+   * Without a known address the key falls back to {@link #BOOTSTRAP_THROTTLE_KEY} alone, a
+   * bucket all such requests share (fail-closed).
+   * <p>
+   * Behind a trusted proxy the forwarded address is the key. With
+   * {@code -Djcustos.demo.rest.trusted-proxies=127.0.0.1} every local process chooses that
+   * address itself and can step round the per-address counter; with a 256-bit token that only
+   * affects guessing, which is hopeless anyway, not the lockout of others. Without a trusted
+   * proxy every local client has the address {@code 127.0.0.1} and shares one counter.
+   *
+   * @param clientAddress the resolved client address, or {@code null} when unknown
+   * @return the throttling key for that address
+   */
+  static String throttleKey(String clientAddress) {
+    return clientAddress == null
+        ? BOOTSTRAP_THROTTLE_KEY
+        : BOOTSTRAP_THROTTLE_KEY + THROTTLE_KEY_SEPARATOR + clientAddress;
+  }
+
+  /**
+   * Creates the first administrator from the bootstrap token. Throttled per resolved client
+   * address ({@link #throttleKey(String)}, SC114): a lockout answers {@code 429} with
+   * {@code Retry-After} before the body is read.
+   *
+   * @param request  the request carrying {@code bootstrapToken}, {@code username} and
+   *                 {@code password}
+   * @param response the response
+   */
   @PublicRoute
   public void createInitialAdmin(RestRequest request, RestResponse response) {
     // JS-SEC-061 (CWE-348): resolved through the registered ClientAddressResolver.
     String clientAddress = RestClientAddress.resolve(request).orElse(null);
+    // SC114 (CWE-645): counted per client address - see throttleKey
     LoginAttemptContext attempt = LoginAttemptContext.now(
-        BOOTSTRAP_THROTTLE_KEY, clientAddress, null);
+        throttleKey(clientAddress), clientAddress, null);
 
     LoginAttemptDecision throttleDecision = bootstrapAttemptPolicy.beforeAttempt(attempt);
     if (throttleDecision instanceof LoginAttemptDecision.LockedOut lockout) {

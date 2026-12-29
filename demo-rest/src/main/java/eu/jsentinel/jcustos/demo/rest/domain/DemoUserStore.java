@@ -38,6 +38,7 @@ import eu.jsentinel.jcustos.credential.store.CredentialRecord;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.credential.store.CredentialStore;
 import eu.jsentinel.jcustos.credential.store.CredentialUpdateResult;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -79,9 +80,18 @@ import java.util.Optional;
  * is still the one that was verified.
  * <p>
  * SL097 (CWE-1289), since 00.87.00: a new account is refused when its name equals an existing
- * one without regard to case ({@link UsernameRule#canonical(String)}) - {@code Admin} next to
- * {@code admin} read as one account in the audit trail. Until 00.86.00 only the exact name was
- * compared. Names are stored as given; sign-in still matches them exactly.
+ * one without regard to case - {@code Admin} next to {@code admin} read as one account in the
+ * audit trail. Until 00.86.00 only the exact name was compared.
+ * <p>
+ * SC113 (JS-SEC-123, CWE-178), since 00.87.00: the store keys its accounts by
+ * {@link SubjectKeyCanonicalizer#defaults()} - NFKC, lower case, trimmed - the canonicaliser
+ * {@code new InMemoryLoginAttemptPolicy()} in {@code DemoRestServer} counts on, so the store and
+ * the throttle agree on which spellings are one account, as the {@link CredentialStore}
+ * contract requires. {@link #findByUsername(String)}, {@link #authenticate(String, String)}
+ * and every other lookup find {@code alice} under {@code ALICE} as well, and a second account
+ * {@code Alice} is refused. Each account keeps the spelling it was created with
+ * ({@link DemoUser#username()}) for display, subject ids and audit events. A throttle with a
+ * canonicaliser of its own needs a store with the same one.
  */
 public final class DemoUserStore implements CredentialStore, HasLogger {
 
@@ -101,6 +111,13 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     DEMO_ACCOUNTS_AND_ADMINISTRATOR
   }
 
+  /**
+   * SC113: decides which spellings of a user name are one account - the canonicaliser of the
+   * demo's login throttle ({@code new InMemoryLoginAttemptPolicy()} uses the same default).
+   */
+  private static final SubjectKeyCanonicalizer CANONICALIZER = SubjectKeyCanonicalizer.defaults();
+
+  /** Accounts by canonical name ({@link #key(String)}, SC113). */
   private final Map<String, DemoUser> users = new LinkedHashMap<>();
   /** Lifecycle state per account (SB08); the hash component is taken from {@link #users}. */
   private final Map<String, CredentialRecord> accounts = new LinkedHashMap<>();
@@ -151,8 +168,8 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
 
   /** Stores a new account, ACTIVE (SB08). Caller holds the monitor or runs in the constructor. */
   private void put(DemoUser user) {
-    users.put(user.username(), user);
-    accounts.put(user.username(), CredentialRecord.initial(
+    users.put(key(user.username()), user);
+    accounts.put(key(user.username()), CredentialRecord.initial(
         user.username(), user.passwordHash(), CredentialStatus.ACTIVE, Instant.now(Clock.systemUTC())));
   }
 
@@ -172,7 +189,7 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     char[] raw = password.toCharArray();
     DemoUser user;
     synchronized (this) {
-      user = users.get(username);
+      user = users.get(key(username));
     }
     // SB74: the key derivation runs outside the monitor, so sign-ins run in parallel.
     // An unknown user still runs a comparable dummy KDF so the response is not
@@ -193,7 +210,7 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     String verifiedHash = user.passwordHash();
     DemoUser current;
     synchronized (this) {
-      current = users.get(username);
+      current = users.get(key(username));
       // SB74: the password was checked against a hash that has since been replaced - a
       // password change, a reset or another sign-in's rehash. That is no verdict on the
       // account as it is now; the caller answers "try again" and counts nothing.
@@ -202,7 +219,7 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
       }
       // SB08: the account's status decides after the password, so the answer costs
       // the same KDF run as a wrong password.
-      if (!admitsSignIn(accounts.get(username))) {
+      if (!admitsSignIn(accounts.get(key(username)))) {
         return Optional.empty();
       }
     }
@@ -211,12 +228,12 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
       try {
         PasswordHashResult fresh = hashingService.hash(raw);
         synchronized (this) {
-          DemoUser stored = users.get(username);
+          DemoUser stored = users.get(key(username));
           // SB74: hashed outside the monitor - store it only over the hash it replaces
           if (stored != null && stored.passwordHash().equals(verifiedHash)) {
             DemoUser upgraded = new DemoUser(
                 stored.username(), stored.displayName(), fresh.encodedHash(), stored.role());
-            users.put(upgraded.username(), upgraded);
+            users.put(key(upgraded.username()), upgraded);
             current = upgraded;
             // SB19: every rehashRequired=true is followed by a CredentialRehashed
             publisher.ifPresent(p -> p.publishRehash(username, verified, required, fresh));
@@ -237,7 +254,7 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
 
   /** Test seam: returns the stored hash for the given username, or empty. */
   public synchronized Optional<String> storedPasswordHash(String username) {
-    DemoUser user = users.get(username);
+    DemoUser user = users.get(key(username));
     return user == null ? Optional.empty() : Optional.of(user.passwordHash());
   }
 
@@ -330,17 +347,18 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
   public synchronized Result<DemoUser, DemoUserStoreError> deleteUser(String username,
                                                                       String actorId) {
     Objects.requireNonNull(username, "username");
-    DemoUser existing = users.get(username);
+    DemoUser existing = users.get(key(username));
     if (existing == null) {
       return Result.failure(DemoUserStoreError.UNKNOWN_USER);
     }
     if (isLastAdministrator(existing)) {
       return Result.failure(DemoUserStoreError.LAST_ADMINISTRATOR);
     }
-    users.remove(username);
-    accounts.remove(username);
+    users.remove(key(username));
+    accounts.remove(key(username));
+    // SC113: the spelling the account was created with, whatever spelling was asked for
     audit(new UserDeleted(
-        Instant.now(Clock.systemUTC()), username, actorId));
+        Instant.now(Clock.systemUTC()), existing.username(), actorId));
     return Result.success(existing);
   }
 
@@ -362,12 +380,13 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
    * holds the monitor.
    */
   private boolean nameTaken(String username) {
-    if (users.containsKey(username)) {
-      return true;
-    }
-    String canonical = UsernameRule.canonical(username);
-    return users.keySet().stream()
-        .anyMatch(existing -> UsernameRule.canonical(existing).equals(canonical));
+    // SC113: the canonical key covers case (SL097), width and surrounding white space
+    return users.containsKey(key(username));
+  }
+
+  /** The key of {@link #users} and {@link #accounts} for {@code username} (SC113). */
+  private static String key(String username) {
+    return CANONICALIZER.canonicalize(username);
   }
 
   /** Caller holds the monitor. */
@@ -386,7 +405,7 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
    * @since 00.84.30
    */
   public synchronized Optional<DemoUser> findUser(String username) {
-    return username == null ? Optional.empty() : Optional.ofNullable(users.get(username));
+    return username == null ? Optional.empty() : Optional.ofNullable(users.get(key(username)));
   }
 
   public synchronized boolean hasAnyAdministrator() {
@@ -441,7 +460,7 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
       String username, DemoRole newRole, String actorId) {
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(newRole, "newRole");
-    DemoUser current = users.get(username);
+    DemoUser current = users.get(key(username));
     if (current == null) {
       return Result.failure(DemoUserStoreError.UNKNOWN_USER);
     }
@@ -453,13 +472,13 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     }
     DemoUser updated = new DemoUser(
         current.username(), current.displayName(), current.passwordHash(), newRole);
-    users.put(username, updated);
+    users.put(key(username), updated);
     audit(new RoleRevoked(
         Instant.now(Clock.systemUTC()),
-        username, current.role().name(), actorId));
+        current.username(), current.role().name(), actorId));
     audit(new RoleAssigned(
         Instant.now(Clock.systemUTC()),
-        username, newRole.name(), actorId));
+        current.username(), newRole.name(), actorId));
     return Result.success(new RoleChange(updated, true));
   }
 
@@ -486,8 +505,8 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     if (username == null) {
       return Optional.empty();
     }
-    DemoUser user = users.get(username);
-    CredentialRecord account = accounts.get(username);
+    DemoUser user = users.get(key(username));
+    CredentialRecord account = accounts.get(key(username));
     if (user == null || account == null) {
       return Optional.empty();
     }
@@ -497,18 +516,18 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
   @Override
   public synchronized CredentialUpdateResult updateHashIfCurrent(
       String username, String expectedEncodedHash, String newEncodedHash, Instant when) {
-    DemoUser user = users.get(username);
-    CredentialRecord account = accounts.get(username);
+    DemoUser user = users.get(key(username));
+    CredentialRecord account = accounts.get(key(username));
     if (user == null || account == null) {
       return CredentialUpdateResult.NotFound.INSTANCE;
     }
     if (!user.passwordHash().equals(expectedEncodedHash)) {
       return CredentialUpdateResult.Stale.INSTANCE;
     }
-    users.put(username, new DemoUser(
+    users.put(key(username), new DemoUser(
         user.username(), user.displayName(), newEncodedHash, user.role()));
     CredentialRecord updated = withCurrentHash(account, user).withHash(newEncodedHash, when);
-    accounts.put(username, updated);
+    accounts.put(key(username), updated);
     return new CredentialUpdateResult.Updated(updated);
   }
 
@@ -516,8 +535,8 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
   public synchronized CredentialUpdateResult updateStatusIfCurrent(
       String username, CredentialStatus expectedStatus, CredentialStatus newStatus,
       Instant when) {
-    DemoUser user = users.get(username);
-    CredentialRecord account = accounts.get(username);
+    DemoUser user = users.get(key(username));
+    CredentialRecord account = accounts.get(key(username));
     if (user == null || account == null) {
       return CredentialUpdateResult.NotFound.INSTANCE;
     }
@@ -525,7 +544,7 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
       return CredentialUpdateResult.Stale.INSTANCE;
     }
     CredentialRecord updated = withCurrentHash(account, user).withStatus(newStatus, when);
-    accounts.put(username, updated);
+    accounts.put(key(username), updated);
     return new CredentialUpdateResult.Updated(updated);
   }
 

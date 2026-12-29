@@ -16,14 +16,17 @@ import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.RehashDecision;
 import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 import eu.jsentinel.jcustos.demo.skill.rest.security.roles.AuthorizationRole;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -79,6 +82,22 @@ import java.util.stream.Stream;
  * the lock, so what is in effect is what is stored (SB77); the audit events
  * of these calls are published once the lock is released.
  *
+ * <p>One account per canonical name (SC113, JS-SEC-123, CWE-178): accounts
+ * are found and refused by {@link SubjectKeyCanonicalizer#canonicalize(String)}
+ * of the name - by default NFKC, lower case, trimmed - the same key the
+ * login throttle counts on. {@code Alice}, {@code alice } or a full-width
+ * {@code alice} next to {@code alice} are refused as a name in use, and
+ * {@code ALICE} with the right password signs in to {@code alice}. The
+ * storage keeps the spelling each account was registered with, so its format
+ * is unchanged. A stored state in which two accounts have the same canonical
+ * name refuses the start with an {@link IllegalStateException} that names
+ * their ids - rename or delete one of them; merging them silently would drop
+ * an account. Until 00.86.00 the directory compared names exactly: a second
+ * account {@code Alice} shared the failure counter of {@code alice}, and its
+ * owner reset that counter with every sign-in. A canonicaliser of your own
+ * must be passed to this directory <em>and</em> to the login throttle;
+ * otherwise the gap opens again.
+ *
  * <p>Compared to the previous {@code users.ser}-based design this
  * avoids Java serialization entirely — neither {@link User}
  * nor {@link StoredUser} needs to implement
@@ -90,6 +109,14 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   private final UserDirectoryPersistence persistence;
   private final Supplier<PasswordHashingService> hashing;
   private final Map<String, StoredUser> byUsername = new ConcurrentHashMap<>();
+  /** Maps a user name to its canonical key (SC113). */
+  private final SubjectKeyCanonicalizer canonicalizer;
+  /**
+   * The canonical key of every account, mapped to the spelling it is stored
+   * under in {@code byUsername} (SC113). Replaced together with
+   * {@code byUsername}.
+   */
+  private final Map<String, String> registeredNames = new ConcurrentHashMap<>();
   private final Map<Long, User> byId = new ConcurrentHashMap<>();
   /**
    * The highest id ever held; persisted with every snapshot and never goes
@@ -113,22 +140,48 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
    */
   private final Map<Long, Long> generations = new HashMap<>();
 
-  /** Hashes through the pipeline the bootstrap configured. */
+  /**
+   * Hashes through the pipeline the bootstrap configured; names are compared
+   * with {@link SubjectKeyCanonicalizer#defaults()}, as the login throttle of
+   * {@code PersistenceBootstrapExtension} does.
+   *
+   * @throws IllegalStateException when two stored accounts have the same canonical name (SC113)
+   */
   public PersistentUserDirectory(UserDirectoryPersistence persistence) {
-    this(persistence, JCustosServiceResolver::credentialHashingService);
+    this(persistence, JCustosServiceResolver::credentialHashingService,
+        SubjectKeyCanonicalizer.defaults());
   }
 
   /** Hashes through {@code hashingService} — for tests and explicit wiring. */
   public PersistentUserDirectory(UserDirectoryPersistence persistence,
                                  PasswordHashingService hashingService) {
-    this(persistence, constant(hashingService));
+    this(persistence, constant(hashingService), SubjectKeyCanonicalizer.defaults());
+  }
+
+  /**
+   * Hashes through {@code hashingService} and compares names with
+   * {@code canonicalizer} (SC113) - pass the same instance to the login throttle.
+   *
+   * @param persistence    the storage
+   * @param hashingService the hashing pipeline
+   * @param canonicalizer  decides which spellings of a user name are the same account
+   * @throws IllegalStateException when two stored accounts have the same canonical name
+   */
+  public PersistentUserDirectory(UserDirectoryPersistence persistence,
+                                 PasswordHashingService hashingService,
+                                 SubjectKeyCanonicalizer canonicalizer) {
+    this(persistence, constant(hashingService), canonicalizer);
   }
 
   private PersistentUserDirectory(UserDirectoryPersistence persistence,
-                                  Supplier<PasswordHashingService> hashing) {
+                                  Supplier<PasswordHashingService> hashing,
+                                  SubjectKeyCanonicalizer canonicalizer) {
     this.persistence = Objects.requireNonNull(persistence, "persistence");
     this.hashing = hashing;
+    this.canonicalizer = Objects.requireNonNull(canonicalizer, "canonicalizer");
     Map<String, StoredUser> snapshot = persistence.load();
+    // SC113: refuse the start before anything is in effect when two stored accounts collide
+    registeredNames.putAll(canonicalNames(snapshot));
     long highest = persistence.loadHighestIssuedId();
     for (Map.Entry<String, StoredUser> entry : snapshot.entrySet()) {
       byUsername.put(entry.getKey(), entry.getValue());
@@ -186,7 +239,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
    * under the lock the mutators hold (SB38-C), or empty for an unknown name.
    */
   private synchronized Optional<Candidate> candidate(String username) {
-    StoredUser stored = byUsername.get(username);
+    StoredUser stored = lookup(username);
     if (stored == null) {
       return Optional.empty();
     }
@@ -234,9 +287,11 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
       PasswordHashResult fresh = service.hash(raw);
       boolean replaced;
       synchronized (this) {
-        replaced = byUsername.get(username) == stored;
+        // SC113: the account is stored under its registered spelling, not the one typed
+        String registered = registeredName(username);
+        replaced = registered != null && byUsername.get(registered) == stored;
         if (replaced) {
-          commit(next -> next.put(username, new StoredUser(stored.user(), fresh.encodedHash())),
+          commit(next -> next.put(registered, new StoredUser(stored.user(), fresh.encodedHash())),
               highestIssuedId);
         }
       }
@@ -283,7 +338,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     EnumSet<AuthorizationRole> roleSet = EnumSet.noneOf(AuthorizationRole.class);
     roleSet.addAll(roles);
     synchronized (this) {
-      if (byUsername.containsKey(username)) {
+      if (nameTaken(username)) {
         return Result.failure(UserDirectoryError.USERNAME_TAKEN);
       }
     }
@@ -331,7 +386,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
 
   @Override
   public synchronized void registerWithHashedPassword(String username, String passwordHash, User user) {
-    if (byUsername.containsKey(username)) {
+    if (nameTaken(username)) {
       throw new IllegalStateException("user already exists: " + username);
     }
     if (byId.containsKey(user.id())) {
@@ -450,7 +505,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
 
   /** Test seam: the stored hash of {@code username}, or empty. */
   public Optional<String> storedPasswordHash(String username) {
-    StoredUser stored = byUsername.get(username);
+    StoredUser stored = lookup(username);
     return stored == null ? Optional.empty() : Optional.of(stored.passwordHash());
   }
 
@@ -475,6 +530,8 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   private void commit(Consumer<Map<String, StoredUser>> change, long nextHighestIssuedId) {
     Map<String, StoredUser> next = new LinkedHashMap<>(byUsername);
     change.accept(next);
+    // SC113: checked before the save, so a colliding state is never stored
+    Map<String, String> nextNames = canonicalNames(next);
     try {
       persistence.save(new LinkedHashMap<>(next), nextHighestIssuedId);
     } catch (Throwable failure) {
@@ -484,7 +541,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
       }
       throw failure;
     }
-    install(next);
+    install(next, nextNames);
     highestIssuedId = nextHighestIssuedId;
   }
 
@@ -493,11 +550,13 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
    * ones that are gone are removed, so a reader without the lock never sees
    * an empty directory in between.
    */
-  private void install(Map<String, StoredUser> next) {
+  private void install(Map<String, StoredUser> next, Map<String, String> nextNames) {
     Map<Long, User> nextById = new LinkedHashMap<>();
     next.values().forEach(stored -> nextById.put(stored.user().id(), stored.user()));
     byUsername.putAll(next);
     byUsername.keySet().retainAll(next.keySet());
+    registeredNames.putAll(nextNames);
+    registeredNames.keySet().retainAll(nextNames.keySet());
     byId.putAll(nextById);
     byId.keySet().retainAll(nextById.keySet());
   }
@@ -517,7 +576,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
 
   /** The reason {@code username} or {@code id} cannot be added (SB38), or empty. The caller holds the lock. */
   private Optional<UserDirectoryError> takenBy(String username, Long id) {
-    if (byUsername.containsKey(username)) {
+    if (nameTaken(username)) {
       return Optional.of(UserDirectoryError.USERNAME_TAKEN);
     }
     if (byId.containsKey(id)) {
@@ -591,6 +650,55 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     if (user.roles().contains(AuthorizationRole.ADMIN)) return AuthorizationRole.ADMIN.name();
     if (user.roles().contains(AuthorizationRole.USER)) return AuthorizationRole.USER.name();
     return "USER";
+  }
+
+  // ── SC113: one account per canonical name ──────────────────────
+
+  /** The canonical key of {@code username}, the key the login throttle counts on (SC113). */
+  private String key(String username) {
+    return canonicalizer.canonicalize(username);
+  }
+
+  /** Whether an account answers to {@code username} in any spelling (SC113). */
+  private boolean nameTaken(String username) {
+    return registeredNames.containsKey(key(username));
+  }
+
+  /** The spelling the account that answers to {@code username} is stored under, or {@code null}. */
+  private String registeredName(String username) {
+    return registeredNames.get(key(username));
+  }
+
+  /** The account that answers to {@code username} in any spelling, or {@code null} (SC113). */
+  private StoredUser lookup(String username) {
+    String registered = username == null ? null : registeredName(username);
+    return registered == null ? null : byUsername.get(registered);
+  }
+
+  /**
+   * The canonical key of every account in {@code accounts}, mapped to the name
+   * it is stored under (SC113). Two accounts with the same key are refused with
+   * an {@link IllegalStateException} that names their ids: merging them would
+   * drop one of them, and keeping both would let them share one failure counter.
+   */
+  private Map<String, String> canonicalNames(Map<String, StoredUser> accounts) {
+    Map<String, String> names = new LinkedHashMap<>();
+    Map<String, List<Long>> collisions = new LinkedHashMap<>();
+    for (Map.Entry<String, StoredUser> entry : accounts.entrySet()) {
+      String canonical = key(entry.getKey());
+      String previous = names.putIfAbsent(canonical, entry.getKey());
+      if (previous != null) {
+        collisions.computeIfAbsent(canonical, k -> new ArrayList<>(
+                List.of(accounts.get(previous).user().id())))
+            .add(entry.getValue().user().id());
+      }
+    }
+    if (!collisions.isEmpty()) {
+      throw new IllegalStateException("The user directory holds accounts whose names are the same"
+          + " account for the login throttle (SC113), account ids " + collisions.values()
+          + ": rename or delete all but one account of each group, then start again");
+    }
+    return names;
   }
 
   /** An account and the credential version read with it (SB38-C). */

@@ -37,6 +37,7 @@ import com.vaadin.flow.server.VaadinServiceInitListener;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.util.List;
 import java.util.ServiceLoader;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -126,7 +127,10 @@ public final class DemoPolicyInitListener implements VaadinServiceInitListener, 
   private static final Duration ADDRESS_INITIAL_LOCKOUT = Duration.ofMinutes(1);
   private static final Duration ADDRESS_MAX_LOCKOUT = Duration.ofMinutes(15);
 
+  /** Set only once the bootstrap was installed (SC116); guarded by {@link #LOCK}. */
   private static final AtomicBoolean DONE = new AtomicBoolean();
+
+  private static final Object LOCK = new Object();
 
   /**
    * The login throttle of this demo (SB34): the default per-account thresholds plus an
@@ -153,11 +157,16 @@ public final class DemoPolicyInitListener implements VaadinServiceInitListener, 
 
   @Override
   public void serviceInit(ServiceInitEvent event) {
-    if (!DONE.compareAndSet(false, true)) {
-      return;
+    // SC116 (CWE-636, CWE-392): the once-guard is set only after the bootstrap was installed,
+    // so a failed start - a service missing or ambiguous - is retried by the next service
+    synchronized (LOCK) {
+      if (DONE.get()) {
+        return;
+      }
+      JCustosRuntime runtime = installSecurity();
+      DONE.set(true);
+      logger().info("{}", runtime.log());
     }
-    JCustosRuntime runtime = installSecurity();
-    logger().info("{}", runtime.log());
   }
 
   /**
@@ -168,14 +177,12 @@ public final class DemoPolicyInitListener implements VaadinServiceInitListener, 
    * @return the installed runtime
    */
   static JCustosRuntime installSecurity() {
-    AuthenticationService<?, ?> authn = ServiceLoader.load(AuthenticationService.class)
-        .findFirst().orElseThrow(() -> new IllegalStateException(
-            "No AuthenticationService registered. "
-                + "Expected RestBackedAuthenticationService via @JCustosAutoService."));
-    AuthorizationService<?> authz = ServiceLoader.load(AuthorizationService.class)
-        .findFirst().orElseThrow(() -> new IllegalStateException(
-            "No AuthorizationService registered. "
-                + "Expected RestBackedAuthorizationService via @JCustosAutoService."));
+    // SC116 (CWE-636): exactly one implementation each - findFirst() would pick one of two by
+    // class path order
+    AuthenticationService<?, ?> authn = requireSingleService(AuthenticationService.class,
+        "RestBackedAuthenticationService");
+    AuthorizationService<?> authz = requireSingleService(AuthorizationService.class,
+        "RestBackedAuthorizationService");
 
     VaadinJCustosBootstrap bootstrap = VaadinSecurity.bootstrap()
         .use(VaadinJCustosStarter.developmentDefaults())
@@ -224,10 +231,42 @@ public final class DemoPolicyInitListener implements VaadinServiceInitListener, 
       // Browsers connect to this server directly (jetty:run listens on loopback), so the
       // connection peer is the browser. Behind a reverse proxy, register
       // ClientAddressResolver.trustedProxies(...) instead - otherwise every browser has the
-      // proxy's address and the address counter locks all of them out together.
+      // proxy's address and the address counter locks all of them out together. SC117
+      // (SB27, CWE-348): each proxy listed must append the address it saw to X-Forwarded-For
+      // or replace the header (nginx: proxy_set_header X-Forwarded-For $remote_addr;), see
+      // docs/security/deployment/reverse-proxy.md - a proxy that passes the browser's header
+      // on unchanged lets the browser choose the address counted here and forwarded to the
+      // backend.
       bootstrap = bootstrap.clientAddress(ClientAddressResolver.remoteAddress());
     }
     return bootstrap.install();
+  }
+
+  /**
+   * The one implementation of {@code service} registered through {@code ServiceLoader}
+   * (SC116). Every registered implementation is looked at: two would make the choice depend on
+   * the class path order.
+   *
+   * @param service  the service type
+   * @param expected the simple name of the implementation this demo registers
+   * @param <S>      the service type
+   * @return the registered implementation
+   * @throws IllegalStateException when none or more than one is registered
+   */
+  static <S> S requireSingleService(Class<S> service, String expected) {
+    List<ServiceLoader.Provider<S>> providers = ServiceLoader.load(service).stream().toList();
+    if (providers.isEmpty()) {
+      throw new IllegalStateException("No " + service.getName() + " registered. Expected "
+          + expected + " via @JCustosAutoService; check that jCustos-autoservice-processor comes"
+          + " before jCustos-autoservice-annotations in <annotationProcessorPaths> and that the"
+          + " packaging keeps META-INF/services.");
+    }
+    if (providers.size() > 1) {
+      throw new IllegalStateException(providers.size() + " implementations of "
+          + service.getName() + " are registered, exactly one is expected: "
+          + providers.stream().map(provider -> provider.type().getName()).sorted().toList());
+    }
+    return providers.getFirst().get();
   }
 
   private static boolean clientAddressResolverRegistered() {

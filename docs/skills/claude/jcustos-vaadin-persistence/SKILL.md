@@ -424,6 +424,24 @@ With a persistent store the *amount* of data grows — substring
 filtering across 100k events is slow. For production-scale audit,
 extend `AuditEventStore` with a substring-capable query method.
 
+## One account per canonical name (SC113)
+
+The login throttle counts failures per canonical user name
+(`SubjectKeyCanonicalizer.defaults()`: NFKC, lower case, trimmed;
+JS-SEC-123). Since 00.87.00 `PersistentUserDirectory` agrees with it:
+a name whose canonical form is in use is refused (`USERNAME_TAKEN` or
+`IllegalStateException`, as for the exact name), and every spelling
+finds the account. The snapshot keeps each account under the spelling it
+was registered with, so the stored format is unchanged and an existing
+storage loads as before.
+
+A storage written before 00.87.00 can hold two accounts such as `alice`
+and `Alice`. The directory then refuses the start with
+`IllegalStateException` and names the account ids of each group, never
+the names; nothing is loaded or changed. Rename or delete all but one
+account of each group, then start again. A throttle with a canonicaliser
+of its own needs the directory constructor that takes the same instance.
+
 ## A foreign root refuses the start (SL082)
 
 `EclipseStoreUserDirectoryPersistence` creates a new, empty `AppUsersRoot`

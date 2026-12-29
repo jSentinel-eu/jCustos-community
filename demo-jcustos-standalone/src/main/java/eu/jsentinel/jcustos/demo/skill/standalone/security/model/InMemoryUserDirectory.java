@@ -16,6 +16,7 @@ import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.RehashDecision;
 import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.bootstrap.BootstrapBuilder;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.roles.AuthorizationRole;
 
@@ -55,6 +56,20 @@ import java.util.stream.Stream;
  * exist only when the development switch
  * {@value #INSECURE_SEED_ACCOUNTS_PROPERTY}{@code =true} is set, and the
  * server refuses to start with it outside {@code DEVELOPMENT} mode.
+ *
+ * <p>One account per canonical name (SC113, JS-SEC-123, CWE-178): the
+ * directory keys its accounts by {@link SubjectKeyCanonicalizer#canonicalize(String)}
+ * of the name - by default NFKC, lower case, trimmed - the same key the
+ * login throttle counts on. {@code Alice}, {@code alice } or a full-width
+ * {@code alice} next to {@code alice} are refused as a name in use, and
+ * {@code ALICE} with the right password signs in to {@code alice}. Until
+ * 00.87.00 the directory compared names exactly: a second account
+ * {@code Alice} shared the failure counter of {@code alice}, and its owner
+ * reset that counter with every sign-in. The registered spelling is kept for
+ * display and audit events. A canonicaliser of your own must be passed to
+ * this directory <em>and</em> to the login throttle; otherwise the gap opens
+ * again.
+ *
  * <strong>Migrate to the InitialAdminBootstrapService token flow
  * ({@code jcustos-standalone-persistence}) before any deployment.</strong>
  */
@@ -69,6 +84,9 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
 
   private final Supplier<PasswordHashingService> hashing;
   private final PasswordPolicy passwordPolicy;
+  /** Maps a user name to the key of {@link #byUsername} (SC113). */
+  private final SubjectKeyCanonicalizer canonicalizer;
+  /** Accounts by canonical name ({@link #key(String)}); each keeps its registered spelling. */
   private final Map<String, StoredUser> byUsername = new ConcurrentHashMap<>();
   private final Map<Long, User> byId = new ConcurrentHashMap<>();
   /** The highest id ever issued; never goes down, so no id is reused (SL062). Guarded by {@code this}. */
@@ -95,6 +113,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     this.hashing = JCustosServiceResolver::credentialHashingService;
     this.passwordPolicy = BootstrapBuilder.accountPasswordPolicy(
         Objects.requireNonNull(passwordPolicy, "passwordPolicy"));
+    this.canonicalizer = SubjectKeyCanonicalizer.defaults();
   }
 
   /**
@@ -113,10 +132,26 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
    * @since 00.87.00
    */
   public InMemoryUserDirectory(PasswordHashingService hashingService, PasswordPolicy passwordPolicy) {
+    this(hashingService, passwordPolicy, SubjectKeyCanonicalizer.defaults());
+  }
+
+  /**
+   * Hashes through {@code hashingService}, applies {@code passwordPolicy} on
+   * top of the account policy and compares names with {@code canonicalizer}
+   * (SC113) - pass the same instance to the login throttle.
+   *
+   * @param hashingService the hashing pipeline
+   * @param passwordPolicy the application's password rule
+   * @param canonicalizer  decides which spellings of a user name are the same account
+   * @since 00.87.00
+   */
+  public InMemoryUserDirectory(PasswordHashingService hashingService, PasswordPolicy passwordPolicy,
+                               SubjectKeyCanonicalizer canonicalizer) {
     Objects.requireNonNull(hashingService, "hashingService");
     this.hashing = () -> hashingService;
     this.passwordPolicy = BootstrapBuilder.accountPasswordPolicy(
         Objects.requireNonNull(passwordPolicy, "passwordPolicy"));
+    this.canonicalizer = Objects.requireNonNull(canonicalizer, "canonicalizer");
   }
 
   /** @return whether {@value #INSECURE_SEED_ACCOUNTS_PROPERTY} is set to {@code true} */
@@ -153,7 +188,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     // SL108: a copy - the caller overwrites its own array after the login
     char[] raw = credentials.password().clone();
     try {
-      StoredUser stored = byUsername.get(credentials.username());
+      StoredUser stored = byUsername.get(key(credentials.username()));
       // CWE-208: an unknown name costs one KDF run, like a wrong password.
       // SB19: the outcome is audited when the bootstrap registered a publisher.
       CredentialVerificationResult result = verifyAndAudit(
@@ -209,8 +244,11 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
                       RehashDecision.Required required) {
     try {
       PasswordHashResult fresh = service.hash(raw);
-      StoredUser replaced = byUsername.computeIfPresent(username, (k, current) ->
-          current == stored ? new StoredUser(stored.user, fresh.encodedHash()) : current);
+      // SC113: the same key as the lookup, whatever spelling was typed
+      StoredUser replaced = byUsername.computeIfPresent(key(username), (k, current) ->
+          current == stored
+              ? new StoredUser(stored.username, stored.user, fresh.encodedHash())
+              : current);
       if (replaced != null && fresh.encodedHash().equals(replaced.passwordHash)) {
         auditRehash(username, verified, required, fresh);
       }
@@ -242,7 +280,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     Objects.requireNonNull(passwordHash, "passwordHash");
     Objects.requireNonNull(user, "user");
     requireNewIdentity(username, user);
-    byUsername.put(username, new StoredUser(user, passwordHash));
+    byUsername.put(key(username), new StoredUser(username, user, passwordHash));
     byId.put(user.id(), user);
     highestIssuedId = user.id();
   }
@@ -303,7 +341,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
    */
   private void insert(String username, char[] password, User user, String actorId) {
     String hash = hashing.get().hash(password).encodedHash();
-    byUsername.put(username, new StoredUser(user, hash));
+    byUsername.put(key(username), new StoredUser(username, user, hash));
     byId.put(user.id(), user);
     highestIssuedId = user.id();
     audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), actorId));
@@ -317,7 +355,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
    */
   private void requireNewIdentity(String username, User user) {
     Objects.requireNonNull(user.id(), "user.id");
-    if (byUsername.containsKey(username)) {
+    if (byUsername.containsKey(key(username))) {
       throw new IllegalStateException("user already exists: " + username);
     }
     if (user.id() <= highestIssuedId) {
@@ -330,9 +368,10 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
   public synchronized void deleteUser(Long id, String actorId) {
     User removed = byId.remove(id);
     if (removed == null) return;
-    String username = byUsername.entrySet().stream()
-        .filter(e -> e.getValue().user.equals(removed))
-        .map(Map.Entry::getKey)
+    // SC113: the spelling the account was registered with, not the canonical key
+    String username = byUsername.values().stream()
+        .filter(stored -> stored.user.equals(removed))
+        .map(StoredUser::username)
         .findFirst().orElse(null);
     byUsername.values().removeIf(stored -> stored.user.equals(removed));
     if (username != null) {
@@ -373,7 +412,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
 
   /** Test seam: the stored hash of {@code username}, or empty. */
   public Optional<String> storedPasswordHash(String username) {
-    StoredUser stored = byUsername.get(username);
+    StoredUser stored = username == null ? null : byUsername.get(key(username));
     return stored == null ? Optional.empty() : Optional.of(stored.passwordHash);
   }
 
@@ -391,8 +430,9 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
 
   private void replace(User oldUser, User newUser) {
     byId.put(newUser.id(), newUser);
-    byUsername.replaceAll((username, stored) ->
-        stored.user.equals(oldUser) ? new StoredUser(newUser, stored.passwordHash) : stored);
+    byUsername.replaceAll((k, stored) -> stored.user.equals(oldUser)
+        ? new StoredUser(stored.username, newUser, stored.passwordHash)
+        : stored);
   }
 
   private static void audit(eu.jsentinel.jcustos.audit.AuditEvent event) {
@@ -405,13 +445,22 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
   }
 
   /**
-   * One account as the directory keeps it. {@link #toString()} masks the hash (SL070,
+   * The key of {@link #byUsername} for {@code username} (SC113): its canonical
+   * form, the key the login throttle counts on.
+   */
+  private String key(String username) {
+    return canonicalizer.canonicalize(username);
+  }
+
+  /**
+   * One account as the directory keeps it: the spelling it was registered with
+   * (SC113), the account and its hash. {@link #toString()} masks the hash (SL070,
    * CWE-532): the generated form would print it into any log line that formats the record.
    */
-  private record StoredUser(User user, String passwordHash) {
+  private record StoredUser(String username, User user, String passwordHash) {
     @Override
     public String toString() {
-      return "StoredUser[user=" + user + ", passwordHash=***]";
+      return "StoredUser[username=" + username + ", user=" + user + ", passwordHash=***]";
     }
   }
 }

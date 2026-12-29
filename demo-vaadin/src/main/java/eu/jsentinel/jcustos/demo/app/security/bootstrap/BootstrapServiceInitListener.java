@@ -33,6 +33,7 @@ import com.vaadin.flow.server.ServiceInitEvent;
 import com.vaadin.flow.server.SessionDestroyEvent;
 import com.vaadin.flow.server.VaadinServiceInitListener;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.ServiceLoader;
 import java.util.Set;
@@ -55,6 +56,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@code -D}{@value InMemoryDemoUserDirectory#INSECURE_DEMO_ACCOUNTS_PROPERTY}{@code =true},
  * and the listener refuses to start with that switch in any mode other
  * than {@code DEVELOPMENT}.
+ * <p>
+ * SC116 (CWE-636, CWE-392): the bootstrap is not optional. It is the only place in this demo
+ * that turns deny-by-default on (JS-SEC-085) and registers the session inventory for the
+ * per-request revocation check (JS-SEC-131). Without exactly one registered
+ * {@link AuthenticationService} and one {@link AuthorizationService} the listener logs an
+ * ERROR and throws an {@link IllegalStateException} that names the missing or ambiguous
+ * service, and the demo does not start. A failed start is not marked as done; the next Vaadin
+ * service runs the bootstrap again. Until 00.86.00 the listener returned silently, marked the
+ * bootstrap as done before it ran, and the demo started without deny-by-default.
  */
 public class BootstrapServiceInitListener implements VaadinServiceInitListener, HasLogger {
 
@@ -73,7 +83,22 @@ public class BootstrapServiceInitListener implements VaadinServiceInitListener, 
    */
   public static final String POLICY_ADMIN_OR_EDIT = "demo.admin-or-edit";
 
+  /**
+   * What to check when a service is not registered (SC116): the {@code META-INF/services}
+   * entries that {@code JCustosAutoServiceProcessor} generates for {@code MyAuthenticationService}
+   * and {@code MyAuthorizationService} ({@code @JCustosAutoService}) are missing at run time.
+   */
+  static final String MISSING_SERVICE_HINT = "the demo registers MyAuthenticationService and"
+      + " MyAuthorizationService through @JCustosAutoService; check that"
+      + " jCustos-autoservice-processor comes before jCustos-autoservice-annotations in"
+      + " <annotationProcessorPaths>, that target/classes/META-INF/services holds the generated"
+      + " entry, and that the packaging keeps META-INF/services (a shade plugin needs the"
+      + " ServicesResourceTransformer)";
+
+  /** Set only once the bootstrap was installed (SC116); guarded by {@link #LOCK}. */
   private static final AtomicBoolean DX_BOOTSTRAP_DONE = new AtomicBoolean();
+
+  private static final Object LOCK = new Object();
 
   private final JCustosBootstrapMode mode;
 
@@ -94,9 +119,7 @@ public class BootstrapServiceInitListener implements VaadinServiceInitListener, 
   public void serviceInit(ServiceInitEvent event) {
     refuseInsecureDemoAccountsOutsideDevelopment(mode);
     BootstrapWiring.instance();
-    if (DX_BOOTSTRAP_DONE.compareAndSet(false, true)) {
-      runDxBootstrap(mode);
-    }
+    bootstrapOnce(mode);
     // SL106 (CWE-613, CWE-770): per service, not once per JVM - every Vaadin service ends
     // its own sessions
     if (event != null) {
@@ -132,16 +155,59 @@ public class BootstrapServiceInitListener implements VaadinServiceInitListener, 
     }
   }
 
-  private static void runDxBootstrap(JCustosBootstrapMode mode) {
-    AuthenticationService<?, ?> authn = ServiceLoader.load(AuthenticationService.class)
-        .findFirst().orElse(null);
-    AuthorizationService<?> authz = ServiceLoader.load(AuthorizationService.class)
-        .findFirst().orElse(null);
-    if (authn == null || authz == null) {
-      // Falls back to the legacy ServiceLoader path; the V00.72 bootstrap is
-      // additive and not required for the demo to function.
-      return;
+  /**
+   * Runs the security bootstrap once per JVM; a second Vaadin service reuses the configuration.
+   * The bootstrap counts as done only once it was installed (SC116): when it fails, the
+   * exception reaches the caller and the next call runs it again.
+   *
+   * @param mode the bootstrap mode
+   * @throws IllegalStateException when a service is missing or ambiguous
+   */
+  static void bootstrapOnce(JCustosBootstrapMode mode) {
+    synchronized (LOCK) {
+      if (DX_BOOTSTRAP_DONE.get()) {
+        return;
+      }
+      runDxBootstrap(mode);
+      DX_BOOTSTRAP_DONE.set(true);
     }
+  }
+
+  /**
+   * The one implementation of {@code service} registered through {@code ServiceLoader} on the
+   * thread's context class loader (SC116). Every registered implementation is looked at: two
+   * would make the choice depend on the class path order.
+   *
+   * @param service the service type
+   * @param <S>     the service type
+   * @return the registered implementation
+   * @throws IllegalStateException when none or more than one is registered
+   */
+  static <S> S requireSingleService(Class<S> service) {
+    List<ServiceLoader.Provider<S>> providers = ServiceLoader.load(service).stream().toList();
+    if (providers.isEmpty()) {
+      throw refused("No " + service.getName()
+          + " is registered, the security bootstrap cannot start: " + MISSING_SERVICE_HINT);
+    }
+    if (providers.size() > 1) {
+      throw refused(providers.size() + " implementations of " + service.getName()
+          + " are registered, exactly one is expected: "
+          + providers.stream().map(provider -> provider.type().getName()).sorted().toList());
+    }
+    return providers.getFirst().get();
+  }
+
+  private static IllegalStateException refused(String message) {
+    HasLogger.staticLogger().error("{}", message);
+    return new IllegalStateException(message);
+  }
+
+  private static void runDxBootstrap(JCustosBootstrapMode mode) {
+    // SC116 (CWE-636): no silent return - without the services the bootstrap never sets
+    // deny-by-default nor the revocation store, and every route without a security
+    // annotation would be open
+    AuthenticationService<?, ?> authn = requireSingleService(AuthenticationService.class);
+    AuthorizationService<?> authz = requireSingleService(AuthorizationService.class);
     // V00.73: typed sub-builders. .credentials(...) exposes the V00.71
     // password-hashing pipeline that BootstrapWiring already uses internally
     // so it shows up in JCustosRuntime.services().

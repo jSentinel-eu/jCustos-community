@@ -169,6 +169,15 @@ import java.util.stream.Collectors;
  * to loopback only, so trusting {@code 127.0.0.1} lets every local process choose its
  * address; outside the demo, name the address of the tier, never a network.
  * <p>
+ * SC114 (CWE-645): the throttle of {@code POST /api/bootstrap/admin} counts per resolved client
+ * address ({@link DemoBootstrapHandlers}), so wrong bootstrap tokens from one client no longer
+ * lock the creation of the first administrator for every other client. Without a trusted
+ * proxy, all local clients share the address {@code 127.0.0.1} and therefore also the
+ * bootstrap counter: a local process can then still lock the bootstrap. Where that separation
+ * matters, put a proxy in front that sets the real client address and name it in
+ * {@code -D}{@value #TRUSTED_PROXIES_PROPERTY}; the counters live in memory, so a restart
+ * lifts such a lockout.
+ * <p>
  * SB73, NB03 (CWE-306, CWE-640, CWE-770), since 00.85.00: the public routes are bounded.
  * {@code /api/auth/token/issue} requires a sign-in and issues for the signed-in subject only;
  * the password-reset request no longer returns the token - it goes to the notification sender,

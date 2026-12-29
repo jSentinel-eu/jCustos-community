@@ -37,7 +37,11 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
  * reverse proxy in front before exposing it, and name that proxy in
  * {@code -D}{@value #TRUSTED_PROXIES_PROPERTY} (SB37): the per-address
  * login limit and the audit trail then use the client address the proxy
- * forwards in {@code X-Forwarded-For}. Without the property the
+ * forwards in {@code X-Forwarded-For}, provided that proxy appends the
+ * address it saw to {@code X-Forwarded-For} or replaces the header
+ * (docs/security/deployment/reverse-proxy.md, SB27); a proxy that passes
+ * the client's header on unchanged lets the client choose its address
+ * (SC117, CWE-348). Without the property the
  * connection peer is the client, so behind a proxy every client has the
  * proxy's address and shares one login bucket; the start logs a warning.
  * Deny-by-default is on: every handler carries a restriction or

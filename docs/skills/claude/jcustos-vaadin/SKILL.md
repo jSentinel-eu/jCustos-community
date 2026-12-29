@@ -834,6 +834,18 @@ session.
   and any id not above `highestIssuedId()` with `IllegalStateException`.
 - The persistence layer keeps the mark across restarts (see
   `jcustos-vaadin-persistence`).
+- **One account per canonical name (SC113, 00.87.00).** The directory
+  keys its accounts by `SubjectKeyCanonicalizer.defaults()` (NFKC, lower
+  case, trimmed) - the canonicaliser the default login throttle counts
+  on (JS-SEC-123). `Alice`, `alice ` or a full-width `alice` next to
+  `alice` is refused as `USERNAME_TAKEN`, and `ALICE` with the right
+  password signs in to `alice`; the account keeps its registered spelling
+  for display and audit events. Until 00.86.00 names were compared
+  exactly: a second account `Alice` shared the failure counter of `alice`,
+  and its owner reset that counter with every sign-in, so a guesser never
+  reached the lockout. A throttle with a canonicaliser of its own needs
+  the directory constructor that takes the same instance. Projects
+  rendered from an earlier skill version take the template again.
 
 Projects generated from an earlier version: take `UserDirectory.java.tmpl`,
 the new `UserDirectoryError.java.tmpl`, `InMemoryUserDirectory.java.tmpl`

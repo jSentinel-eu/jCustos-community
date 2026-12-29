@@ -59,6 +59,9 @@ class DemoUserStoreCanonicalNameTest {
     store.create("Ops.1", "Ops-Pass-7x9q-Lw", "Ops", DemoRole.ROLE_EDITOR);
     store.create("ops.2", "Ops-Pass-7x9q-Lw", "Ops", DemoRole.ROLE_EDITOR);
     assertTrue(store.findUser("Ops.1").isPresent());
-    assertTrue(store.findUser("ops.1").isEmpty(), "sign-in still matches exactly");
+    // SC113: since 00.87.00 every spelling finds the account; it keeps the spelling it was
+    // created with (until 00.86.00 "ops.1" found nothing)
+    assertEquals("Ops.1", store.findUser("ops.1").orElseThrow().username());
+    assertEquals("ops.2", store.findUser("OPS.2").orElseThrow().username());
   }
 }
