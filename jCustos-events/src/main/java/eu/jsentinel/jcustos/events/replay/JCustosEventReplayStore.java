@@ -71,7 +71,11 @@ import java.util.Objects;
  *
  * <p>{@code ReplayStoreContract} of {@code jCustos-events-testkit} is the
  * acceptance test for these requirements, the atomic {@code markSeen}
- * included; a store passes it before it is put into service (SL165).
+ * included; a store passes it before it is put into service (SL165). It
+ * checks atomicity, a second node, a restart and {@code forget} over the
+ * methods with a bare id and over the scoped overloads, so a store that
+ * overrides the scoped methods is held to the same requirements on the path
+ * the pipelines use (RF12).
  *
  * @since 00.75.00
  */

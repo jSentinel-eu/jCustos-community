@@ -102,15 +102,23 @@ class ReplayStoreContractCatchesCheckThenActTest {
     assertDoesNotThrow(CONTRACT::nullArgumentsAreRefused);
     assertDoesNotThrow(CONTRACT::purgeExpiredAtTheBoundary);
     assertDoesNotThrow(CONTRACT::envelopeIdsAreScopedToTheirOrigin);
+    assertDoesNotThrow(CONTRACT::scopedForgetRemovesOnlyThatOrigin);
+    assertDoesNotThrow(CONTRACT::scopedForgetUnknownReturnsFalse);
+    assertDoesNotThrow(CONTRACT::scopedForgottenMarkIsNotPurgedLater);
   }
 
   @Test
-  @DisplayName("SL165: the check-then-act store fails the contention check")
+  @DisplayName("SL165: the check-then-act store fails the contention checks")
   void contentionCheckFails() {
     AssertionError failure = assertThrows(AssertionError.class,
         CONTRACT::markSeenIsAtomicUnderContention);
     assertTrue(failure.getMessage().contains("must check and mark in one atomic step"),
         failure.getMessage());
+    // RF12: the scoped defaults delegate to the bare markSeen, so the scoped race fails too
+    AssertionError scoped = assertThrows(AssertionError.class,
+        CONTRACT::scopedMarkSeenIsAtomicUnderContention);
+    assertTrue(scoped.getMessage().contains("must check and mark in one atomic step"),
+        scoped.getMessage());
   }
 
   @Test
@@ -118,5 +126,8 @@ class ReplayStoreContractCatchesCheckThenActTest {
   void missingHooksSkip() {
     assertThrows(TestAbortedException.class, CONTRACT::secondNodeSeesTheMarkAndRacesAtomically);
     assertThrows(TestAbortedException.class, CONTRACT::markSurvivesReopen);
+    assertThrows(TestAbortedException.class,
+        CONTRACT::scopedMarkIsSeenOnTheSecondNodeAndRacesAtomically);
+    assertThrows(TestAbortedException.class, CONTRACT::scopedMarkSurvivesReopen);
   }
 }

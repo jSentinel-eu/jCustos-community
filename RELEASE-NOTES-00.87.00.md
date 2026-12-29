@@ -2013,6 +2013,14 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | `JCustosEventReplayStore` (Javadoc) | The contract is the acceptance test of a store. |
 | Tests | `ReplayStoreContractCatchesCheckThenActTest` (3): a check-then-act store passes the sequential checks and fails the contention check; the optional checks are skipped without hooks. Enterprise `EclipseStoreReplayStoreContractTest` provides both hooks. |
 
+### The replay contract checks the scoped methods the pipelines call (RF12, completes SL165)
+
+| Area | Change |
+|---|---|
+| `ReplayStoreContract` (`jCustos-events-testkit`, CWE-367, CWE-1068) | Six new checks run the contention, second-node, restart and `forget` checks over `markSeen`, `hasSeen` and `forget` with tenant and producer, the overloads that the pipelines have called since SL164: `scopedMarkSeenIsAtomicUnderContention`, `scopedMarkIsSeenOnTheSecondNodeAndRacesAtomically`, `scopedMarkSurvivesReopen`, `scopedForgetRemovesOnlyThatOrigin` (the mark of one origin goes, those of another producer and another tenant stay, the id can be marked again), `scopedForgetUnknownReturnsFalse` and `scopedForgottenMarkIsNotPurgedLater`. The checks over the bare id stay. Until now a store that overrode the scoped methods with a composite key - as the SPI Javadoc allows - passed the contract with a scoped `markSeen` that checked and then wrote, or with scoped marks that a restart dropped. A binding needs no change; the second-node and restart checks still need the `secondNodeStore` and `reopen` hooks. |
+| `JCustosEventReplayStore` (Javadoc), testkit package Javadoc | The contract checks both paths. |
+| Tests | `ReplayStoreContractCatchesScopedOverridesTest` (2, new): a store whose scoped `markSeen` is `containsKey`, pause, `put` on a `ConcurrentHashMap`, and one whose scoped marks lie in a field that `reopen` and a second node do not see, both with atomic and durable bare methods, pass every check of the bare path and the sequential scoped checks; the first fails the scoped single-node and two-node races, the second the scoped restart and second-node checks. With the scoped checks running over the bare methods, as before RF12, both tests fail. `ReplayStoreContractCatchesCheckThenActTest`: the check-then-act store also fails the scoped race, and the scoped hook checks are skipped without hooks. `InMemoryReplayStore` and, in enterprise, `EclipseStoreReplayStore` pass the new checks. |
+
 ### The Javadoc of `SessionRevokedEvent` no longer promises a consumer (SL166, decision SL166-D1)
 
 | Area | Change |

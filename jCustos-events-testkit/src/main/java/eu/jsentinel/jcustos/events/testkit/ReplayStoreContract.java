@@ -44,6 +44,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -71,6 +72,17 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * the second node's view from {@link #secondNodeStore} and the reopened store
  * from {@link #reopen}; without them the tests for those properties are
  * skipped, and the report names them as skipped.
+ *
+ * <p><strong>Both paths (RF12, since 00.87.00).</strong> Since SL164 the
+ * publish and consume pipelines call only the methods with tenant and
+ * producer, and a store may override them with a composite key. The
+ * contention, second-node, restart and {@code forget} checks therefore run
+ * twice: once over the methods with a bare id, and once over the scoped
+ * overloads with a fixed origin (the tests named {@code scoped...}). Until RF12 they ran
+ * over the bare methods only, so a store whose scoped {@code markSeen}
+ * checked and then wrote, or kept its scoped marks in a cache that a restart
+ * drops, passed the contract although the path the pipelines use was neither
+ * atomic nor durable.
  *
  * @since 00.75.00
  */
@@ -100,6 +112,16 @@ public interface ReplayStoreContract {
    */
   private static Instant futureOfTheWallClock() {
     return Instant.parse("2099-01-01T00:00:00Z");
+  }
+
+  /** Tenant of the scoped checks (RF12). */
+  private static TenantId contractTenant() {
+    return TenantId.of("acme");
+  }
+
+  /** Producer of the scoped checks (RF12). */
+  private static EventProducerId contractProducer() {
+    return EventProducerId.of("vaadin-client");
   }
 
   /**
@@ -151,10 +173,12 @@ public interface ReplayStoreContract {
 
   /**
    * Lets {@code CONTENTION_THREADS} callers mark the same id at once, spread
-   * over {@code stores}, and counts the callers that won.
+   * over {@code stores}, and counts the callers that won. {@code mark} is the
+   * call each caller makes on its store: the bare or the scoped
+   * {@code markSeen} (RF12).
    */
   private static int concurrentWinners(List<JCustosEventReplayStore> stores,
-      EventEnvelopeId id, Instant expires) throws Exception {
+      Predicate<JCustosEventReplayStore> mark) throws Exception {
     ExecutorService pool = Executors.newFixedThreadPool(CONTENTION_THREADS);
     try {
       CountDownLatch ready = new CountDownLatch(CONTENTION_THREADS);
@@ -165,7 +189,7 @@ public interface ReplayStoreContract {
         Callable<Boolean> caller = () -> {
           ready.countDown();
           start.await();
-          return store.markSeen(id, expires);
+          return mark.test(store);
         };
         outcomes.add(pool.submit(caller));
       }
@@ -259,7 +283,7 @@ public interface ReplayStoreContract {
     Instant expires = futureOfTheWallClock().plusSeconds(300);
     for (int round = 0; round < CONTENTION_ROUNDS; round++) {
       EventEnvelopeId id = EventEnvelopeId.of("env-contended-" + round);
-      int winners = concurrentWinners(List.of(store), id, expires);
+      int winners = concurrentWinners(List.of(store), s -> s.markSeen(id, expires));
       assertEquals(1, winners, "round " + round + ": exactly one markSeen of an envelope id"
           + " succeeds - markSeen must check and mark in one atomic step");
       assertTrue(store.hasSeen(id), "round " + round + ": the id is seen afterwards");
@@ -353,7 +377,8 @@ public interface ReplayStoreContract {
     assertFalse(other.markSeen(id, expires), "the second node refuses the replay");
     for (int round = 0; round < CONTENTION_ROUNDS; round++) {
       EventEnvelopeId contended = EventEnvelopeId.of("env-two-nodes-contended-" + round);
-      assertEquals(1, concurrentWinners(List.of(store, other), contended, expires),
+      assertEquals(1, concurrentWinners(List.of(store, other),
+              s -> s.markSeen(contended, expires)),
           "round " + round + ": exactly one markSeen over both nodes succeeds");
     }
   }
@@ -371,5 +396,130 @@ public interface ReplayStoreContract {
     assertNotSame(store, after, "reopen must return a new instance over the same storage");
     assertTrue(after.hasSeen(id), "the mark is kept across the restart");
     assertFalse(after.markSeen(id, expires), "the envelope is still a replay after the restart");
+  }
+
+  @Test
+  @DisplayName("RF12: under contention exactly one scoped markSeen of an origin and id succeeds, every round")
+  default void scopedMarkSeenIsAtomicUnderContention() throws Exception {
+    JCustosEventReplayStore store = newReplayStore();
+    TenantId tenant = contractTenant();
+    EventProducerId producer = contractProducer();
+    Instant expires = futureOfTheWallClock().plusSeconds(300);
+    for (int round = 0; round < CONTENTION_ROUNDS; round++) {
+      EventEnvelopeId id = EventEnvelopeId.of("env-scoped-contended-" + round);
+      int winners = concurrentWinners(List.of(store),
+          s -> s.markSeen(tenant, producer, id, expires));
+      assertEquals(1, winners, "round " + round + ": exactly one scoped markSeen of an envelope"
+          + " id succeeds - markSeen with tenant and producer, which the pipelines call,"
+          + " must check and mark in one atomic step");
+      assertTrue(store.hasSeen(tenant, producer, id),
+          "round " + round + ": the id is seen under its origin afterwards");
+    }
+  }
+
+  @Test
+  @DisplayName("RF12: scoped forget takes back the mark of one origin only, so it is accepted again")
+  default void scopedForgetRemovesOnlyThatOrigin() {
+    JCustosEventReplayStore store = newReplayStore();
+    TenantId acme = contractTenant();
+    TenantId globex = TenantId.of("globex");
+    EventProducerId ui = contractProducer();
+    EventProducerId rest = EventProducerId.of("rest-service");
+    EventEnvelopeId id = EventEnvelopeId.of("env-scoped-forget");
+    Instant expires = futureOfTheWallClock().plusSeconds(300);
+    assertTrue(store.markSeen(acme, ui, id, expires));
+    assertTrue(store.markSeen(acme, rest, id, expires));
+    assertTrue(store.markSeen(globex, ui, id, expires));
+
+    if (!supportsForget()) {
+      assertFalse(store.forget(acme, ui, id), "a store without forget must answer false");
+      assertTrue(store.hasSeen(acme, ui, id), "and keep the scoped mark");
+      return;
+    }
+    assertTrue(store.forget(acme, ui, id));
+    assertFalse(store.hasSeen(acme, ui, id), "the scoped mark is gone");
+    assertTrue(store.hasSeen(acme, rest, id), "the mark of another producer stays");
+    assertTrue(store.hasSeen(globex, ui, id), "the mark of another tenant stays");
+    assertTrue(store.markSeen(acme, ui, id, expires),
+        "the id can be marked again under its origin");
+    assertFalse(store.markSeen(acme, ui, id, expires));
+  }
+
+  @Test
+  @DisplayName("RF12: scoped forget of an origin and id that were never marked answers false and changes nothing")
+  default void scopedForgetUnknownReturnsFalse() {
+    JCustosEventReplayStore store = newReplayStore();
+    TenantId tenant = contractTenant();
+    EventProducerId producer = contractProducer();
+    EventEnvelopeId kept = EventEnvelopeId.of("env-scoped-kept");
+    assertTrue(store.markSeen(tenant, producer, kept, futureOfTheWallClock().plusSeconds(300)));
+
+    assertFalse(store.forget(tenant, producer, EventEnvelopeId.of("env-scoped-unknown")));
+    assertFalse(store.forget(tenant, EventProducerId.of("rest-service"), kept),
+        "the id was never marked under another producer");
+    assertTrue(store.hasSeen(tenant, producer, kept));
+  }
+
+  @Test
+  @DisplayName("RF12: a forgotten scoped mark is gone from the expiry bookkeeping as well")
+  default void scopedForgottenMarkIsNotPurgedLater() {
+    JCustosEventReplayStore store = newReplayStore();
+    TenantId tenant = contractTenant();
+    EventProducerId producer = contractProducer();
+    EventEnvelopeId id = EventEnvelopeId.of("env-scoped-purge");
+    assertTrue(store.markSeen(tenant, producer, id, futureOfTheWallClock().plusSeconds(10)));
+    if (!supportsForget()) {
+      return;
+    }
+    assertTrue(store.forget(tenant, producer, id));
+    // marked again with a later expiry: a purge between the two expiries must keep it
+    assertTrue(store.markSeen(tenant, producer, id, futureOfTheWallClock().plusSeconds(1000)));
+    store.purgeExpired(futureOfTheWallClock().plusSeconds(100));
+    assertTrue(store.hasSeen(tenant, producer, id),
+        "the purge must not act on the forgotten first scoped mark");
+  }
+
+  @Test
+  @DisplayName("RF12: a scoped mark set on one node is seen on the second, and only one node wins a scoped race")
+  default void scopedMarkIsSeenOnTheSecondNodeAndRacesAtomically() throws Exception {
+    JCustosEventReplayStore store = newReplayStore();
+    Optional<JCustosEventReplayStore> second = secondNodeStore(store);
+    assumeTrue(second.isPresent(), "this store declares no second node (secondNodeStore)");
+    JCustosEventReplayStore other = second.get();
+    TenantId tenant = contractTenant();
+    EventProducerId producer = contractProducer();
+    Instant expires = futureOfTheWallClock().plusSeconds(300);
+
+    EventEnvelopeId id = EventEnvelopeId.of("env-scoped-two-nodes");
+    assertTrue(store.markSeen(tenant, producer, id, expires));
+    assertTrue(other.hasSeen(tenant, producer, id),
+        "the second node sees the scoped mark of the first");
+    assertFalse(other.markSeen(tenant, producer, id, expires),
+        "the second node refuses the scoped replay");
+    for (int round = 0; round < CONTENTION_ROUNDS; round++) {
+      EventEnvelopeId contended = EventEnvelopeId.of("env-scoped-two-nodes-contended-" + round);
+      assertEquals(1, concurrentWinners(List.of(store, other),
+              s -> s.markSeen(tenant, producer, contended, expires)),
+          "round " + round + ": exactly one scoped markSeen over both nodes succeeds");
+    }
+  }
+
+  @Test
+  @DisplayName("RF12: a scoped mark survives a restart of the store")
+  default void scopedMarkSurvivesReopen() {
+    JCustosEventReplayStore store = newReplayStore();
+    TenantId tenant = contractTenant();
+    EventProducerId producer = contractProducer();
+    EventEnvelopeId id = EventEnvelopeId.of("env-scoped-durable");
+    Instant expires = futureOfTheWallClock().plusSeconds(300);
+    assertTrue(store.markSeen(tenant, producer, id, expires));
+    Optional<JCustosEventReplayStore> reopened = reopen(store);
+    assumeTrue(reopened.isPresent(), "this store declares no restart (reopen)");
+    JCustosEventReplayStore after = reopened.get();
+    assertNotSame(store, after, "reopen must return a new instance over the same storage");
+    assertTrue(after.hasSeen(tenant, producer, id),
+        "the scoped mark is kept across the restart");
+    assertFalse(after.markSeen(tenant, producer, id, expires),
+        "the envelope is still a replay under its origin after the restart");
   }
 }

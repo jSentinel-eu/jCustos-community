@@ -39,7 +39,9 @@
  * abstract {@code boundProducer()} and {@code foreignProducer()}). Since
  * 00.87.00 (SL165) the replay contract also checks that marking is atomic
  * under contention, and - when a binding supplies the optional hooks - that a
- * second node and a restart see the mark.
+ * second node and a restart see the mark; since RF12 it checks these
+ * properties and {@code forget} over the scoped overloads with tenant and
+ * producer as well, which the pipelines call.
  *
  * @since 00.75.00
  */
