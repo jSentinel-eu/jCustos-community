@@ -13,7 +13,8 @@ import java.util.Optional;
  *
  * <p>Since 00.87.00 (SL189) the jCustos validators accept a compact JWT only in its canonical
  * spelling ({@link JoseLimits#isCanonicalCompact(String, int)}): base64url characters and dots,
- * no padding, no whitespace. A {@code compact} value produced by them is therefore a function of
+ * no padding, no whitespace, and every segment in canonical base64url with zero unused bits in
+ * its last character (RF02). A {@code compact} value produced by them is therefore a function of
  * the token and is safe to use as a key (cache, revocation list, throttle).
  *
  * @param compact     the raw compact JWT (masked in {@code toString()}); canonical when it comes

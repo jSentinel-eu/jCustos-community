@@ -27,8 +27,12 @@ package eu.jsentinel.jcustos.jwt.impl;
 
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.ECDSASigner;
 import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jose.jwk.Curve;
+import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.RSAKey;
+import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
@@ -36,6 +40,7 @@ import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.jwt.api.AlgorithmProfile;
 import eu.jsentinel.jcustos.jwt.api.ClaimExpectations;
 import eu.jsentinel.jcustos.jwt.api.ClockSkewPolicy;
+import eu.jsentinel.jcustos.jwt.api.JoseLimits;
 import eu.jsentinel.jcustos.jwt.api.JwksClient;
 import eu.jsentinel.jcustos.jwt.api.JwksRefreshResult;
 import eu.jsentinel.jcustos.jwt.api.JwsAlgorithm;
@@ -49,10 +54,12 @@ import java.security.PublicKey;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -261,5 +268,57 @@ class NimbusJwtValidatorTest {
         "without an expected typ, the header must not be checked");
     assertTrue(validator.validate(issueWithTyp(validClaims().build(), null)).toOptional().isPresent(),
         "without an expected typ, a missing typ header must be accepted");
+  }
+
+  // ── RF02 (V00.87.00): unused bits of the last base64url character (RFC 4648 §3.5) ─────
+
+  private static NimbusJwtValidator validatorFor(String kid, PublicKey publicKey) {
+    JwksClient staticKeys = new JwksClient() {
+      @Override
+      public Optional<PublicKey> findKey(String k, JwsAlgorithm alg) {
+        return kid.equals(k) ? Optional.of(publicKey) : Optional.empty();
+      }
+
+      @Override
+      public JwksRefreshResult refreshOnce() {
+        return new JwksRefreshResult(1, NOW, Duration.ofMinutes(5), Optional.empty());
+      }
+    };
+    ClaimExpectations expectations = new ClaimExpectations(
+        Optional.of(ISSUER), Set.of(AUDIENCE), true, false, false, false, ClockSkewPolicy.DEFAULT);
+    return new NimbusJwtValidator(
+        AlgorithmProfile.STRICT_MODERN.toAllowList(), staticKeys, expectations, () -> NOW);
+  }
+
+  private static void assertOneSpelling(NimbusJwtValidator v, String token) {
+    assertEquals(token, v.validate(token).fold(ValidatedJwt::compact, e -> null),
+        "the token as issued still validates");
+    List<String> variants = UnusedBitVariants.of(token, 2);
+    assertEquals(15, variants.size(), "a 2-modulo-4 signature segment has four unused bits");
+    for (String variant : variants) {
+      assertFalse(JoseLimits.isCanonicalCompact(variant, JoseLimits.JWS_SEGMENTS), variant);
+      assertInstanceOf(JwtValidationError.MalformedJwt.class, errorOf(v, variant),
+          "variant with set unused bits [" + variant.substring(variant.length() - 4) + "]");
+    }
+  }
+
+  @Test
+  @DisplayName("RF02: an RS256 signature (RSA-2048, 342 characters) with set unused bits is MalformedJwt")
+  void rsaSignatureUnusedBitsRefused() throws Exception {
+    String token = issue(validClaims().build());
+    assertEquals(2, token.substring(token.lastIndexOf('.') + 1).length() % 4);
+    assertOneSpelling(validator, token);
+  }
+
+  @Test
+  @DisplayName("RF02: an ES256 signature (EC P-256, 86 characters) with set unused bits is MalformedJwt")
+  void ecSignatureUnusedBitsRefused() throws Exception {
+    ECKey ecJwk = new ECKeyGenerator(Curve.P_256).keyID("ec-1").generate();
+    SignedJWT jwt = new SignedJWT(
+        new JWSHeader.Builder(JWSAlgorithm.ES256).keyID("ec-1").build(), validClaims().build());
+    jwt.sign(new ECDSASigner(ecJwk));
+    String token = jwt.serialize();
+    assertEquals(86, token.substring(token.lastIndexOf('.') + 1).length());
+    assertOneSpelling(validatorFor("ec-1", ecJwk.toECPublicKey()), token);
   }
 }

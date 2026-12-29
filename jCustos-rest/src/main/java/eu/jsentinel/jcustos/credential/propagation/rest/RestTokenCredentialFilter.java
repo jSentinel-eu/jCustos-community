@@ -24,7 +24,10 @@ import eu.jsentinel.jcustos.jwt.api.JwtValidator;
 import eu.jsentinel.jcustos.jwt.api.ValidatedJwt;
 import eu.jsentinel.jcustos.rest.BearerTokenExtractor;
 import eu.jsentinel.jcustos.rest.RestRequest;
+import eu.jsentinel.jcustos.util.json.BoundedJson;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -99,6 +102,16 @@ import java.util.Optional;
  * {@code token + "!!"} and so on each reached a token-exchange strategy under
  * a raw value of their own and cost one exchange request per variant. Opaque
  * tokens of another shape are bound as before.
+ *
+ * <p><strong>Unused bits (RF02, decision RF02-D1).</strong> A value of
+ * base64url characters only that is not canonical base64url per segment - a
+ * last character with set unused bits, a segment of length 1 modulo 4 - is
+ * not bound either when its first segment is a JOSE header (decodes to a JSON
+ * object): it is a bit variant of a signed or encrypted token, whose header
+ * cannot be altered without breaking the signature or the authentication tag.
+ * A value whose first segment is no JOSE header - an opaque token that merely
+ * has two or four dots, such as a PASETO {@code v4.local.…} token - is bound
+ * as before.
  *
  * @since 00.74.00
  */
@@ -196,8 +209,32 @@ public final class RestTokenCredentialFilter implements HasLogger {
    */
   static boolean isNonCanonicalJose(String value) {
     int segments = JoseLimits.countSegments(value);
-    return (segments == JoseLimits.JWS_SEGMENTS || segments == JoseLimits.JWE_SEGMENTS)
-        && !JoseLimits.isCanonicalCompact(value, segments);
+    if (segments != JoseLimits.JWS_SEGMENTS && segments != JoseLimits.JWE_SEGMENTS) {
+      return false;
+    }
+    if (JoseLimits.isCanonicalCompact(value, segments)) {
+      return false;
+    }
+    // SL189: a character outside base64url or an empty segment. RF02 (decision RF02-D1): a
+    // base64url value that is not canonical per segment is a bit variant of a token only when it
+    // carries a JOSE header; an opaque value of that shape (PASETO v4.local...) stays bindable.
+    return !JoseLimits.isBase64UrlCompact(value, segments) || hasJoseHeader(value);
+  }
+
+  /**
+   * @return {@code true} if the first segment of {@code value} decodes, as base64url, to a JSON
+   *         object - the protected header of a JWS or JWE (RFC 7515 §7.1, RFC 7516 §7.1)
+   */
+  private static boolean hasJoseHeader(String value) {
+    String header = value.substring(0, value.indexOf('.'));
+    byte[] decoded;
+    try {
+      decoded = Base64.getUrlDecoder().decode(header);
+    } catch (IllegalArgumentException notBase64Url) {
+      // a segment of length 1 modulo 4 carries no whole byte - no header of a real token
+      return false;
+    }
+    return BoundedJson.parseObject(new String(decoded, StandardCharsets.UTF_8)).isSuccess();
   }
 
   /**

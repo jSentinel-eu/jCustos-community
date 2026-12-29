@@ -43,6 +43,7 @@ package eu.jsentinel.jcustos.jwt.impl;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -64,6 +65,7 @@ import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.jwt.api.AlgorithmProfile;
 import eu.jsentinel.jcustos.jwt.api.ClaimExpectations;
 import eu.jsentinel.jcustos.jwt.api.ClockSkewPolicy;
+import eu.jsentinel.jcustos.jwt.api.JoseLimits;
 import eu.jsentinel.jcustos.jwt.api.JweAlgorithmAllowList;
 import eu.jsentinel.jcustos.jwt.api.JweDecoder;
 import eu.jsentinel.jcustos.jwt.api.JweDecodingError;
@@ -322,5 +324,25 @@ class JoseCompactRobustnessTest {
     JweDecodingError error = decoder().decode(dir, encPriv()).fold(ok -> null, e -> e);
     assertInstanceOf(JweDecodingError.UnsupportedAlgorithm.class, error,
         "dir is refused by the allow-list, not as a non-canonical value");
+  }
+
+  @Test
+  @DisplayName("RF02: a JWE whose 22-character tag (or ciphertext) has set unused bits is refused by decorator and decoder")
+  void jweUnusedBitsRefused() {
+    String jwe = encryptedJwt();
+    assertTrue(unwrapping().validate(jwe).isSuccess(), "the JWE as issued");
+    assertTrue(decoder().decode(jwe, encPriv()).isSuccess(), "the JWE as issued");
+    String[] parts = jwe.split("\\.", -1);
+    assertEquals(22, parts[4].length(), "A256GCM tag: 16 bytes");
+    List<String> variants = new java.util.ArrayList<>(UnusedBitVariants.of(jwe, 4));
+    assertEquals(15, variants.size());
+    variants.addAll(UnusedBitVariants.of(jwe, 3));
+    for (String variant : variants) {
+      assertFalse(JoseLimits.isCanonicalCompact(variant, JoseLimits.JWE_SEGMENTS), variant);
+      assertInstanceOf(JwtValidationError.MalformedJwt.class,
+          unwrapping().validate(variant).fold(ok -> null, e -> e), "validator");
+      assertInstanceOf(JweDecodingError.Malformed.class,
+          decoder().decode(variant, encPriv()).fold(ok -> null, e -> e), "decoder");
+    }
   }
 }

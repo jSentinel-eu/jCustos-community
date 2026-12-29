@@ -94,4 +94,27 @@ class DpopCanonicalProofTest {
       assertEquals("proof is not a canonical compact JWS", ((ProofMalformed) error).detail());
     }
   }
+
+  private static final String ALPHABET =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+  @Test
+  @DisplayName("RF02: an ES256 proof signature (86 characters) with set unused bits in its last character is ProofMalformed")
+  void proofSignatureUnusedBitsRefused() throws Exception {
+    ECKey key = new ECKeyGenerator(Curve.P_256).generate();
+    String token = proof(key);
+    String signature = token.substring(token.lastIndexOf('.') + 1);
+    assertEquals(86, signature.length(), "ES256: 64 bytes, four unused bits in the last character");
+    String head = token.substring(0, token.length() - 1);
+    int last = ALPHABET.indexOf(token.charAt(token.length() - 1));
+    assertEquals(0, last & 0x0F, "the issued spelling has the unused bits clear");
+    assertTrue(validator().validate(DpopValidationRequest.of(token, "GET", RESOURCE)).isSuccess());
+    for (int bits = 1; bits <= 0x0F; bits++) {
+      String variant = head + ALPHABET.charAt(last | bits);
+      DpopValidationError error = validator().validate(DpopValidationRequest.of(variant, "GET", RESOURCE))
+          .fold(ok -> null, e -> e);
+      assertInstanceOf(ProofMalformed.class, error, "unused bits " + bits);
+      assertEquals("proof is not a canonical compact JWS", ((ProofMalformed) error).detail());
+    }
+  }
 }

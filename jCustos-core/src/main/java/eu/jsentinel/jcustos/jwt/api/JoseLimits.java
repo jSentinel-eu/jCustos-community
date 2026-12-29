@@ -100,6 +100,18 @@ public final class JoseLimits {
   /** Index of the JWE encrypted-key segment, the only one RFC 7516 allows to be empty. */
   private static final int JWE_ENCRYPTED_KEY_SEGMENT = 1;
 
+  /**
+   * Unused low-order bits of the last character of a segment whose length is 2 modulo 4: two
+   * characters carry 12 bits for one byte, the last four bits are padding (RFC 4648 §3.5).
+   */
+  private static final int UNUSED_BITS_TWO_REMAINING = 0x0F;
+
+  /**
+   * Unused low-order bits of the last character of a segment whose length is 3 modulo 4: three
+   * characters carry 18 bits for two bytes, the last two bits are padding (RFC 4648 §3.5).
+   */
+  private static final int UNUSED_BITS_THREE_REMAINING = 0x03;
+
   private JoseLimits() {
   }
 
@@ -130,14 +142,20 @@ public final class JoseLimits {
    * Whether {@code compact} is a JOSE compact serialisation in its single canonical spelling
    * (SL189, CWE-347, CWE-20): exactly {@code expectedSegments} dot-separated segments, every
    * character from the base64url alphabet {@code [A-Za-z0-9_-]} (RFC 7515 §2: no padding, no
-   * line breaks, no whitespace, no other characters), and no empty segment where the
-   * specification requires content.
+   * line breaks, no whitespace, no other characters), no empty segment where the
+   * specification requires content, and every segment in canonical base64url (RFC 4648 §3.5,
+   * RF02): its length is not {@code 1} modulo 4, and the unused low-order bits of its last
+   * character are zero — four bits when the length is {@code 2} modulo 4, two bits when it is
+   * {@code 3} modulo 4.
    *
-   * <p>The JOSE library skips characters outside the alphabet while decoding and trims
-   * surrounding whitespace, so without this check one signed token is accepted in any number of
-   * spellings — and anything keyed on the raw value (a token-exchange cache, a revocation list,
-   * a per-token throttle) no longer keys on the token. The parsers call it after the
-   * {@link #MAX_COMPACT_BYTES} check and before the value reaches the library.
+   * <p>The JOSE library skips characters outside the alphabet while decoding, trims
+   * surrounding whitespace and ignores the unused bits of the last character, so without this
+   * check one signed token is accepted in several spellings — and anything keyed on the raw
+   * value (a token-exchange cache, a revocation list, a per-token throttle) no longer keys on
+   * the token. For a JWS only the signature segment can be varied that way (header and payload
+   * are signed in their ASCII form): up to 16 spellings for a 2-modulo-4 segment such as an
+   * ES256 signature. The parsers call it after the {@link #MAX_COMPACT_BYTES} check and before
+   * the value reaches the library.
    *
    * <p>Empty segments: a JWS ({@code expectedSegments == 3}) has none — jCustos accepts neither
    * the unsecured {@code alg:none} form with its empty signature nor a detached payload. A JWE
@@ -154,6 +172,33 @@ public final class JoseLimits {
    * @since 00.87.00
    */
   public static boolean isCanonicalCompact(String compact, int expectedSegments) {
+    return checkCompact(compact, expectedSegments, true);
+  }
+
+  /**
+   * Whether {@code compact} has the shape of a JOSE compact serialisation in base64url: the
+   * checks of {@link #isCanonicalCompact(String, int)} without the per-segment base64url
+   * canonicality of RF02 — exactly {@code expectedSegments} dot-separated segments, every
+   * character from {@code [A-Za-z0-9_-]}, and no empty segment except the JWE encrypted key.
+   *
+   * <p>A value that passes this check but not {@link #isCanonicalCompact(String, int)} is either
+   * a variant of a token with set unused bits or a value that only resembles one, such as an
+   * opaque PASETO token {@code v4.local.…}. Code that has to tell the two apart (the REST
+   * credential filter, decision RF02-D1) uses this check together with a look at the header;
+   * a JOSE parser uses {@link #isCanonicalCompact(String, int)}.
+   *
+   * @param compact          the value; {@code null} does not pass
+   * @param expectedSegments {@link #JWS_SEGMENTS} or {@link #JWE_SEGMENTS}
+   * @return {@code true} if the value has the base64url compact shape
+   * @throws IllegalArgumentException if {@code expectedSegments} is neither
+   *                                  {@link #JWS_SEGMENTS} nor {@link #JWE_SEGMENTS}
+   * @since 00.87.00
+   */
+  public static boolean isBase64UrlCompact(String compact, int expectedSegments) {
+    return checkCompact(compact, expectedSegments, false);
+  }
+
+  private static boolean checkCompact(String compact, int expectedSegments, boolean canonicalBits) {
     if (expectedSegments != JWS_SEGMENTS && expectedSegments != JWE_SEGMENTS) {
       throw new IllegalArgumentException("expectedSegments must be 3 or 5, was " + expectedSegments);
     }
@@ -162,10 +207,11 @@ public final class JoseLimits {
     }
     int segment = 0;
     int segmentLength = 0;
+    int lastValue = 0;
     for (int i = 0; i < compact.length(); i++) {
       char c = compact.charAt(i);
       if (c == '.') {
-        if (segmentLength == 0 && !mayBeEmpty(segment, expectedSegments)) {
+        if (!isAcceptedSegment(segment, segmentLength, lastValue, expectedSegments, canonicalBits)) {
           return false;
         }
         segment++;
@@ -173,22 +219,63 @@ public final class JoseLimits {
           return false;
         }
         segmentLength = 0;
-      } else if (isBase64UrlCharacter(c)) {
-        segmentLength++;
       } else {
-        return false;
+        int value = base64UrlValue(c);
+        if (value < 0) {
+          return false;
+        }
+        lastValue = value;
+        segmentLength++;
       }
     }
     return segment == expectedSegments - 1
-        && (segmentLength > 0 || mayBeEmpty(segment, expectedSegments));
+        && isAcceptedSegment(segment, segmentLength, lastValue, expectedSegments, canonicalBits);
+  }
+
+  private static boolean isAcceptedSegment(int segment, int length, int lastValue,
+                                           int expectedSegments, boolean canonicalBits) {
+    if (length == 0) {
+      return mayBeEmpty(segment, expectedSegments);
+    }
+    return !canonicalBits || isCanonicalSegment(length, lastValue);
+  }
+
+  /**
+   * Whether one non-empty segment of {@code length} characters, ending in the character with
+   * alphabet index {@code lastValue}, is canonical base64url without padding (RFC 4648 §3.5):
+   * a length of {@code 1} modulo 4 carries no whole byte, and the bits of the last character
+   * that do not reach a whole byte must be zero, or several spellings decode to the same bytes.
+   */
+  private static boolean isCanonicalSegment(int length, int lastValue) {
+    return switch (length % 4) {
+      case 1 -> false;
+      case 2 -> (lastValue & UNUSED_BITS_TWO_REMAINING) == 0;
+      case 3 -> (lastValue & UNUSED_BITS_THREE_REMAINING) == 0;
+      default -> true;
+    };
   }
 
   private static boolean mayBeEmpty(int segment, int expectedSegments) {
     return expectedSegments == JWE_SEGMENTS && segment == JWE_ENCRYPTED_KEY_SEGMENT;
   }
 
-  private static boolean isBase64UrlCharacter(char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
-        || c == '-' || c == '_';
+  /** The base64url alphabet index of {@code c} (RFC 4648 Table 2), or {@code -1} outside it. */
+  private static int base64UrlValue(char c) {
+    if (c >= 'A' && c <= 'Z') {
+      return c - 'A';
+    }
+    if (c >= 'a' && c <= 'z') {
+      return c - 'a' + 26;
+    }
+    if (c >= '0' && c <= '9') {
+      return c - '0' + 52;
+    }
+    if (c == '-') {
+      return 62;
+    }
+    if (c == '_') {
+      return 63;
+    }
+    return -1;
   }
 }

@@ -161,6 +161,52 @@ class RestTokenCredentialFilterExchangeVariantsTest {
     assertEquals(1, exchanges.get());
   }
 
+  private static final String ALPHABET =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+  @Test
+  @DisplayName("RF02: a signature whose last character has set unused bits is neither bound nor exchanged")
+  void unusedBitVariantsAreNotExchanged() {
+    String token = signedToken();
+    String signature = token.substring(token.lastIndexOf('.') + 1);
+    assertEquals(2, signature.length() % 4, "RS256 with RSA-2048: 342 characters, four unused bits");
+    int last = ALPHABET.indexOf(token.charAt(token.length() - 1));
+    assertEquals(0, last & 0x0F, "the issued spelling has the unused bits clear");
+    RestTokenCredentialFilter filter = new RestTokenCredentialFilter(store, validator());
+
+    Observed issued = run(filter, token);
+    assertInstanceOf(OidcAccessToken.class, issued.credential.orElseThrow());
+    assertEquals(Optional.of(BEARER_PREFIX + "EXCHANGED-1"), issued.header.map(HeaderValue::value));
+
+    for (int bits = 1; bits <= 0x0F; bits++) {
+      String variant = token.substring(0, token.length() - 1) + ALPHABET.charAt(last | bits);
+      assertTrue(validator().validate(variant).fold(ok -> null, e -> e)
+          instanceof JwtValidationError.MalformedJwt, "precondition: the validator refuses bits " + bits);
+      Observed observed = run(filter, variant);
+      assertTrue(observed.handlerRan, "the filter does not authenticate; the handler runs");
+      assertTrue(observed.credential.isEmpty(), "a bit variant of the token is not bound, bits " + bits);
+      assertTrue(observed.header.isEmpty(), "nothing is exchanged for an empty slot");
+    }
+    assertEquals(1, exchanges.get(), "the 15 bit variants cost no further exchange request");
+
+    Observed again = run(filter, token);
+    assertEquals(Optional.of(BEARER_PREFIX + "EXCHANGED-1"), again.header.map(HeaderValue::value),
+        "the issued spelling is still served from the cache");
+    assertEquals(1, exchanges.get());
+  }
+
+  @Test
+  @DisplayName("RF02-D1: an opaque three-part token without a JOSE header (PASETO v4.local) is still bound and exchanged")
+  void opaqueThreePartTokenWithoutJoseHeaderIsBound() {
+    // "v4" and "local" are no canonical base64url segments (set unused bits, length 5), but the
+    // first segment is no JOSE header: an opaque token, bound as before RF02
+    String paseto = "v4.local.c29tZS1vcGFxdWUtcGF5bG9hZC1vZi1hLXBhc2V0by10b2tlbg";
+    Observed observed = run(new RestTokenCredentialFilter(store, validator()), paseto);
+    BearerToken bound = assertInstanceOf(BearerToken.class, observed.credential.orElseThrow());
+    assertEquals(paseto, bound.value());
+    assertEquals(Optional.of(BEARER_PREFIX + "EXCHANGED-1"), observed.header.map(HeaderValue::value));
+  }
+
   @Test
   @DisplayName("a character outside base64url inside the signature is not bound either")
   void starInsideTheSignatureIsNotBound() {
