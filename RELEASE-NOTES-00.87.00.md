@@ -1,15 +1,64 @@
 # jCustos V00.87.00 — Identity and sessions
 
-> **Draft.** This file collects the entries of the items delivered in the 00.87.00 window. Theme,
-> headline change, test counts, mutation coverage and the results of the release gates (standards
-> pass, exit review, PIT) are filled in by the closing phase. Sections marked *to be completed* are
-> placeholders.
+**Theme:** the security debt of the earlier analyses is paid off. Every entry under "What's new in
+detail" closes a finding or a legacy item - new API appears only where a fix needs it -, nearly all
+of them by failing closed where the code used to fail open, guess or stay silent. The identity and session layers carry the largest
+share: sign-in, credentials and their changes, tenants, session stores and registries, logout and
+the audit records of all of them.
 
-**Theme:** *to be completed.*
+1. **Legacy items of the security hardening** (ER32–ER60, SA42, SA44, SA44-F, SA45, PWLEN, WA-CAP,
+   the SB65 carry-over; decision AL-D1): policy combinators, login-attempt windows, the bootstrap
+   state, audit failures, the process-global Vaadin holders, a transactional REST bootstrap, typed
+   secrets in the OIDC clients, the release key, the security policy, the static analysis and the CI
+   workflows.
+2. **SC001–SC186**, the findings of the review areas the analysis of 2 December 2026 had left out
+   (one high, 33 medium, 152 low; decision AL-D3): above all tenant boundaries, the second factor in
+   the Vaadin sign-in, credential changes that end every session, token, step-up and pending sign-in,
+   the emergency access and the release tooling.
+3. **SL001–SL221**, the 221 confirmed low findings of that analysis, bundled per module (decision
+   AL-D2): bounded stores and registries, audit lines without secrets or raw input, contracts that
+   race and restart the store, and demos and skill templates that start safely.
+4. **Release close**: the standards pass SP01–SP10, the exit review with the fixes RF01–RF15 and the
+   mutation pass with the tests PIT87.1–PIT87.3 (see "Release gates" and "Mutation coverage").
+
+**Compatibility.** No security check or default was relaxed. Many changes alter behaviour, and some
+break source compatibility where an SPI method lost its default, a record or a sealed hierarchy grew,
+or a store contract became stricter; each is marked *behaviour change* or *breaking* under
+"Upgrading", with what to do.
 
 Community and enterprise are released together as 00.87.00. The release appears on
 `repo.jsentinel.eu` on the day it is made and reaches Maven Central only with a later monthly
 deploy.
+
+## Headline change
+
+Before 00.87.00 a number of paths answered a doubtful case in the user's favour: a full store
+forgot someone else's record, a failing resolver or audit sink went unnoticed, a session or token
+outlived the credential that created it, an administrator reached into another tenant. They now
+refuse, report or end. The changes most likely to be noticed after the upgrade:
+
+- **Passwords**: the default policy follows ASVS level 1 with a minimum of 12 code points (SL047);
+  passwords are normalised with NFKC before they are measured, hashed and verified (SL045); a new
+  password the algorithm cannot hash is refused before any KDF run (SL032, RF04); the shipped KDF
+  floors follow OWASP (SC043).
+- **Tenants**: session management, lockout administration, credential-change revocation, two-factor
+  counters and the multi-factor audit records stay within the tenant they act in (SC002, SC008,
+  SC011, SC013, SC019, SC022, SL055).
+- **Sessions**: the in-memory session store and registry are bounded, with a quota per account
+  (SL053, SC110, RF07, RF08); a credential change ends API keys, step-up assurances, pending REST
+  sign-ins and the session records (SC007, SC016, SC046, SC047); a standalone logout reaches every
+  thread and the tasks queued before it (SL179, RF10); a logout whose listener failed is audited as
+  `LogoutIncomplete` (SL057).
+- **Abuse limits**: services that cannot pause refuse a delayed request, and the shipped limits for
+  links, recovery codes and password changes are lower (SC183).
+- **APIs**: `RestResponse.header` is abstract (ER48), `TokenResponse.refreshToken()` is an
+  `Optional<SecretValue>` (ER54), the attempt operations of `LoginAttemptStore` and the atomic
+  operations of the sequence store have no default (SL014, ER60), `PasswordPolicyResult` is sealed
+  (ER40) and `PasswordResetConsumeResult.Succeeded` names the account (SL043).
+- **Release tooling**: the registry release is built from the tag (SC159), and the check after the
+  upload binds coordinates and bytes to the files Maven deployed (SC168, RF01).
+
+Each of them is described with its migration note under "Upgrading".
 
 ## What's new in detail
 
@@ -34,7 +83,7 @@ deploy.
 | Area | Change |
 |---|---|
 | `MinimumLengthPasswordPolicy` (CWE-521) | The minimum length is now counted in Unicode code points (`Character.codePointCount`), as NIST SP 800-63B-4 §3.1.1.2 requires, instead of in UTF-16 code units (`char[].length`). A character outside the Basic Multilingual Plane, such as the emoji U+1F600, counts once instead of twice; an unpaired surrogate counts once. Until now a password of eight such emoji (16 code units) met a minimum of 15, also during the set-up of the first administrator (`InitialAdminBootstrapService`). The violation message and `minLength()` are unchanged. |
-| `PasswordInputValidator` (CWE-521, PWLEN-D1, option a) | The same correction for password change (`PasswordChangeService`), password reset (`PasswordResetService`) and `ContextAwarePasswordValidator`: `PasswordInputPolicy.minLengthChars` is compared with the number of code points, so four emoji no longer meet the minimum (8 up to 00.86.00, 12 since SL047). `maxLengthChars` stays counted in UTF-16 code units; it bounds the work of normalisation and key derivation (CWE-400), and in code units it is the stricter bound. |
+| `PasswordInputValidator` (CWE-521, PWLEN-D1, option a) | The same correction for password change (`PasswordChangeService`), password reset (`PasswordResetService`) and `ContextAwarePasswordValidator`: `PasswordInputPolicy.minLengthChars` is compared with the number of code points, so four emoji no longer meet the minimum (8 up to 00.86.00, 12 since SL047). Since RF04 the validator refuses an unpaired surrogate after the length checks, which still count it once. `maxLengthChars` stays counted in UTF-16 code units; it bounds the work of normalisation and key derivation (CWE-400), and in code units it is the stricter bound. |
 | `PasswordPolicy.minLength()` | The Javadoc states that the hint is a number of code points, and that client-side checks counting UTF-16 code units (HTML `minlength`, Vaadin `PasswordField.setMinLength`) may accept a password the server rejects. |
 | Unicode normalisation (PWLEN-D2, option a) | Not part of this change; it was left to a separate item. That item is SL045 in this release: change, reset and the hashing pipeline now count and hash the NFKC form - see "Passwords are normalised before they are measured, hashed and verified" below. The bootstrap path (`MinimumLengthPasswordPolicy`) still counts the password as entered. |
 
@@ -557,7 +606,7 @@ deploy.
 
 | Area | Change |
 |---|---|
-| `StandaloneThreadPropagationContext.wrap` (`jCustos-dx-standalone`, CWE-613, CWE-488) | With `.threadPropagation(t -> t.inheritOnSubmit())` a task that runs on a thread other than the submitter's now runs with exactly the submitter's state - its subject, or none when the submitter is anonymous - and leaves the worker without a subject on return. Up to 00.86.00 a task from an anonymous submitter ran with whatever the pooled worker still held, the `finally` re-installed the worker's earlier entry after every task, and a `logout()` inside a task was undone: a login run in the background from the anonymous UI thread left the user bound on the worker, and every later anonymous task - also after the logout and for the next person at a shared workstation - ran as that user and passed that user's authorisation checks. A task that runs on the submitting thread (direct executor, `ThreadPoolExecutor.CallerRunsPolicy`) still gets the submitter's own entry back. A store that all threads share is left untouched as since SB59. |
+| `StandaloneThreadPropagationContext.wrap` (`jCustos-dx-standalone`, CWE-613, CWE-488) | With `.threadPropagation(t -> t.inheritOnSubmit())` a task that runs on a thread other than the submitter's now runs with exactly the submitter's state - its subject, or none when the submitter is anonymous - and leaves the worker without a subject on return. Up to 00.86.00 a task from an anonymous submitter ran with whatever the pooled worker still held, the `finally` re-installed the worker's earlier entry after every task, and a `logout()` inside a task was undone: a login run in the background from the anonymous UI thread left the user bound on the worker, and every later anonymous task - also after the logout and for the next person at a shared workstation - ran as that user and passed that user's authorisation checks. A task that runs on the submitting thread (direct executor, `ThreadPoolExecutor.CallerRunsPolicy`) still gets the submitter's own entry back, unless a logout of every thread happened during the task (RF10, below). A store that all threads share is left untouched as since SB59. |
 | No subject type (SC017-D1, option a) | Without a registered `AuthenticationService` the shipped `ThreadLocalSubjectStore` is cleared as a whole on a worker before and after the task, so the task never sees a leftover entry; another thread-confined store loses the entry under the application's subject type. |
 | Token slot | The per-thread slot of `ThreadLocalTokenCredentialStore` (`jCustos-standalone`) is cleared on the worker before and after the task as well; a token bound in a background task (`StandaloneLoginFlow.bindToken`) no longer stays on the pooled thread. A store that all threads share is not cleared. |
 | Diagnosis | A subject found on a worker outside a propagated task is logged once per process (WARN, "subject was bound on the pooled worker thread ... outside a propagated task"). |
@@ -646,11 +695,11 @@ deploy.
 | Docs | `docs/dx/5-minute-setup-eventbus.md` section 5 (storing what was accepted), section 6 (the persistent stores of 00.87.00 and `purgeExpired` on earlier releases, SC027; the 503 answer and the request deadline of the bridge, SC028/SC029); `docs/operations/backup-and-restore.md` (the enterprise event storage changes its stored format in 00.87.00 - back it up before the upgrade); Javadoc of `ConsumePipeline`, the two SPIs and the new types. |
 | Tests | `ConsumePipelineAcceptTest` (10, new): a refusing sink on a fresh scope and on a scope at `5` with a tolerated gap leaves `hasSeen == false` and the original sequence, and the retry is accepted; a fresh scope whose first envelope is `50` (`new SequenceValidator(100, 10)`) is empty afterwards and accepts the retry and the next envelope (the blocker of the first review of this item); a throwing sink and an `Error` of the sink; a replay store without `forget` (`REPLAY_MARK_KEPT`, sequence kept, the next envelope passes); a later envelope committed inside the sink (`SEQUENCE_MOVED_ON`); a replay store that throws in `markSeen`, through `verifyAndAccept` and through `verify`; rejections never reach the sink. `ReplayStoreWithoutForgetContractTest` and `SequenceStoreWithoutClearContractTest` (testkit) run the contracts against stores that keep the defaults. |
 
-### Calibration profiles are written without following links and loaded only from a trusted file (SC036, decision SC036-D1)
+### Calibration profiles are written without following links and loaded only from a trusted file (SC036, decision SC036-D1; completed by RF06)
 
 | Area | Change |
 |---|---|
-| `CalibrationProfileStore.save` (CWE-59, CWE-377, CWE-732) | Writes a temporary file with a random name (`.<profile>.<random>.tmp`, `rw-------` on POSIX) next to the profile, forces it to the device and moves it over the profile in one atomic step; the directory is synchronised afterwards on POSIX, a filesystem that cannot move atomically is refused (no non-atomic fallback), and the temporary file is removed when the write fails. Missing parent directories are created `rwx------` on POSIX. A symbolic link or another non-regular entry at the profile path is refused with `IllegalStateException` (`calibration/profile-refused: ...`). Keys and values are escaped as `Properties.store` escapes them, so a value with a line break and a name with `\`, `=` or `:` survive the round trip; a non-integer parameter value is refused. Until now `save` wrote through the fixed name `<profile>.tmp` with a writer that followed a link there: another account that could write the directory could have an arbitrary file of the service account overwritten with the profile, and the link itself was then moved to the profile path. |
+| `CalibrationProfileStore.save` (CWE-59, CWE-377, CWE-732) | Writes a temporary file with a random name (`.<profile>.<random>.tmp`, `rw-------` on POSIX) next to the profile, forces it to the device and moves it over the profile in one atomic step (since RF06 written through the channel that created it and checked before and after the move, see below); the directory is synchronised afterwards on POSIX, a filesystem that cannot move atomically is refused (no non-atomic fallback), and the temporary file is removed when the write fails. Missing parent directories are created `rwx------` on POSIX. A symbolic link or another non-regular entry at the profile path is refused with `IllegalStateException` (`calibration/profile-refused: ...`). Keys and values are escaped as `Properties.store` escapes them, so a value with a line break and a name with `\`, `=` or `:` survive the round trip; a non-integer parameter value is refused. Until now `save` wrote through the fixed name `<profile>.tmp` with a writer that followed a link there: another account that could write the directory could have an arbitrary file of the service account overwritten with the profile, and the link itself was then moved to the profile path. |
 | `CalibrationProfileStore.load` (CWE-732, CWE-59) | Reads a profile only when it is a regular file with a single name, judged without following a link, on POSIX owned by the process user and not writable by group or others (reading may stay open - the profile is no secret), opened without following a link, compared by identity and size with the checked entry, and at most 16 KiB (`MAX_PROFILE_BYTES`) long; every `param.*` value must be an integer. A refused file ends in `IllegalStateException` with `calibration/profile-refused` (`REFUSED_CODE`); a missing file is still an `UncheckedIOException`. On a filesystem without POSIX attributes owner and permissions are not checked and a WARN line says so (JS-SEC-016). The rules are those of `PepperSourceFiles`, repeated here (decision SC036-D1, option b). |
 | `CalibrationProfile.requireWithin(minimum, maximum)` (new, experimental, CWE-1284) | Checks every parameter of a profile against the bounds of the provider (for PBKDF2 `Pbkdf2Defaults.minimumParameters()` / `maximumParameters()`) and answers `Result<CalibrationProfile, String>` with a message naming algorithm, parameter, value and bound. The store stays algorithm-neutral; a policy built through `DefaultPasswordHashPolicy.builder()` with the reference minimum refuses such defaults already (SB24). |
 | Docs | Javadoc of `CalibrationProfileStore` and `CalibrationProfile`; `README.md` (phase 2). |
@@ -1153,7 +1202,7 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 
 | Area | Change |
 |---|---|
-| `AbusePatternMonitor` (CWE-778, CWE-693) | `RESET_REQUEST` feeds a second detector keyed by the client: one client that requests resets for `resetAbuseDistinctUsersPerClient` distinct user names within `resetAbuseClientWindow` (default 10 per hour) raises `RESET_ABUSE` with `distinctTargets` = the number of those names. The client counts in its address bucket (IPv6 per /64, as in SL033); a request without a user name counts as a target of its own. The class description, `AbusePattern.RESET_ABUSE` and the playbook promised this detection, but until now the monitor counted per user name only, so a client that asked once for each of many accounts raised no signal. The per-user-name detector is unchanged and still reports `distinctTargets` 1. The client table is bounded by `maxTrackedKeys` and purged by `purgeIdle` like the others. |
+| `AbusePatternMonitor` (CWE-778, CWE-693) | `RESET_REQUEST` feeds a second detector keyed by the client: one client that requests resets for `resetAbuseDistinctUsersPerClient` distinct user names within `resetAbuseClientWindow` (default 10 per hour) raises `RESET_ABUSE` with `distinctTargets` = the number of those names. The client counts in its address bucket (IPv6 per /64, as in SL033; the prefix is configurable since RF05, below); a request without a user name counts as a target of its own. The class description, `AbusePattern.RESET_ABUSE` and the playbook promised this detection, but until now the monitor counted per user name only, so a client that asked once for each of many accounts raised no signal. The per-user-name detector is unchanged and still reports `distinctTargets` 1. The client table is bounded by `maxTrackedKeys` and purged by `purgeIdle` like the others. |
 | `AbusePatternMonitor.Config` | Two new components, `resetAbuseDistinctUsersPerClient` (0 disables) and `resetAbuseClientWindow`; new constants `DEFAULT_RESET_ABUSE_DISTINCT_USERS_PER_CLIENT` (10) and `DEFAULT_RESET_ABUSE_CLIENT_WINDOW` (1 h), experimental. The six-argument constructor stays and takes these defaults; `Config.defaults()` contains them. |
 | Docs | Javadoc of `AbusePatternMonitor`, `AbusePattern.RESET_ABUSE` and `AbusePatternSignal.distinctTargets`; `docs/security/credentials/playbooks/reset-abuse.md` ("Trigger": what `distinctTargets` 1 and above 1 mean). |
 | Tests | `AbusePatternMonitorResetByClientTest` (9, new): ten requests from `127.0.0.1` for `u0` to `u9` raise exactly one signal with `distinctTargets` 10; from ten loopback addresses none; ten sources of one /64 count as one client; five requests for `alice` still give `distinctTargets` 1; threshold 0 disables the detector, and nine requests without a user name plus one with it reach the threshold; the window expires; with `maxTrackedKeys` 2 three clients leave two; the six-argument `Config` takes the defaults; over a JDK `HttpServer` on loopback with the real `InMemoryAbuseDetectionService` and `AbuseLimitsPolicy.defaults()`, the tenth reset request for ten names from one client raises the signal while every decision of the address throttle is still `Allow`. Two of them, run against the monitor before the fix, fail. |
@@ -1275,7 +1324,7 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 
 | Area | Change |
 |---|---|
-| `PasswordChangeService`, `PasswordResetService` (behaviour change, CWE-203, CWE-755) | A new password the preferred hash provider cannot take is refused as `NewPasswordRejected(violation)` before the current password is verified, and by the reset before the link is redeemed (`Failed`; the link stays usable). Until now bcrypt refused a new password of more than 71 UTF-8 bytes or with U+0000 only inside `hash`, after the current password had been verified: a wrong guess answered `CurrentPasswordRejected`, a right one an unchecked exception (HTTP 500 in an adapter) - an oracle for the current password - and a reset ended in an exception with the link still open. A provider that refuses only inside `hash` now ends in the same orderly refusal as well. |
+| `PasswordChangeService`, `PasswordResetService` (behaviour change, CWE-203, CWE-755) | A new password the preferred hash provider cannot take is refused as `NewPasswordRejected(violation)` before the current password is verified, and by the reset before the link is redeemed (`Failed`; the link stays usable). Until now bcrypt refused a new password of more than 71 UTF-8 bytes or with U+0000 only inside `hash`, after the current password had been verified: a wrong guess answered `CurrentPasswordRejected`, a right one an unchecked exception (HTTP 500 in an adapter) - an oracle for the current password - and a reset ended in an exception with the link still open. A provider that refuses only inside `hash` with a `PasswordNotRepresentableException` now ends in the same orderly refusal as well; Argon2id threw an `IllegalStateException` for an unpaired surrogate until RF04 (below). |
 | `PasswordHashProvider.inputViolation(char[])`, `PasswordHashingService.inputViolation(char[])` and `inputViolation(SecretValue)` (new default methods, experimental) | Ask, without running a KDF, whether a password can be hashed; the default answers that every password can. `DefaultPasswordHashingService` asks the preferred provider with the normalised form (SL045). `BcryptPasswordHashProvider` reports an empty password (`TOO_SHORT`), U+0000 (`CONTAINS_CONTROL_CHARACTER`) and more than 71 UTF-8 bytes (`TOO_LONG`), exactly what its `hash` refuses. |
 | `PasswordNotRepresentableException` (new, experimental) | Common supertype of the refusals of `hash`, carrying the `PasswordInputViolation`. The three bcrypt exceptions (`BcryptInputTooLongException`, `BcryptEmptyPasswordException`, `BcryptNulCharacterException`) now extend it instead of `RuntimeException` directly; they remain unchecked, and a `catch (RuntimeException e)` still catches them. |
 | `BcryptDefaults.inputPolicy()` (new, experimental) | The default input policy with the maximum set to the bcrypt limit of 71, for an application that also wants the length hint of its form to match. |
@@ -1592,7 +1641,7 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 
 | Area | Change |
 |---|---|
-| `InMemorySessionStore` (CWE-770, CWE-613), behaviour change | Holds at most `maxEntries` records (`CapacityBound.DEFAULT_MAX_ENTRIES`, 100,000, by default; new constructors `(int)` and `(int, Clock)`, `maxEntries()`, `evictionCount()`). A save beyond the bound evicts a retired record first - `EXPIRED`, or `REVOKED` longer than `SessionEvictionOrder.REVOKED_RETENTION` (30 days) ago -, then the oldest `ACTIVE` one, logged as WARN `sessions/in-memory-store-evicted` at most once a minute. A `REVOKED` record within its retention is never evicted: when only such records are left, the save is refused with `IllegalStateException` and the code `sessions/in-memory-store-capacity-exceeded` (`CAPACITY_EXCEEDED_CODE`). Until now every login added a record that was never removed. |
+| `InMemorySessionStore` (CWE-770, CWE-613), behaviour change | Holds at most `maxEntries` records (`CapacityBound.DEFAULT_MAX_ENTRIES`, 100,000, by default; new constructors `(int)` and `(int, Clock)`, `maxEntries()`, `evictionCount()`). A save beyond the bound evicts a retired record first - `EXPIRED`, or `REVOKED` longer than `SessionEvictionOrder.REVOKED_RETENTION` (30 days) ago -, then the oldest `ACTIVE` one (since RF08 of the account at its quota, see below), logged as WARN `sessions/in-memory-store-evicted` at most once a minute. A `REVOKED` record within its retention is never evicted: when only such records are left, the save is refused with `IllegalStateException` and the code `sessions/in-memory-store-capacity-exceeded` (`CAPACITY_EXCEEDED_CODE`). Until now every login added a record that was never removed. |
 | `SessionEvictionOrder` (new, experimental) | The one rule which records a bounded session store may evict and which first, shared by `InMemorySessionStore` and the Eclipse-Store session store. |
 | `SweepingSessionStore`, behaviour change | `save` sweeps expired and outdated terminal records at most once per `SAVE_SWEEP_INTERVAL` (one minute); a failing sweep is logged as WARN `sessions/save-sweep-failed` and does not fail the save. `sweepAll()` (new, experimental) sweeps every record at once and returns how many were expired or deleted. Until now the sweep ran only when a record was read. |
 | `InMemorySubjectSessionRegistry` (CWE-770), behaviour change | At most `DEFAULT_MAX_SESSIONS_PER_SUBJECT` (1,000) registrations per principal and `CapacityBound.DEFAULT_MAX_ENTRIES` in all (constructor `(TenantId, int, int)`); beyond the bound of the principal its oldest registration is forgotten, counted (`evictionCount()`) and logged as WARN `session-registry/evicted` without subject or session id. A forgotten registration is no longer reached by a logout of all sessions; the session itself is not ended. Beyond the total bound a registration is refused since RF07 (see below). |
@@ -1642,7 +1691,7 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | `SubjectSessionRegistry` (CWE-668), experimental API | New default methods `register`, `unregister`, `sessionsOf` and `clearAll` with a `TenantId`; for `TenantId.DEFAULT` they delegate to the methods without one, any other tenant is refused with `UnsupportedOperationException`, so a registry of your own that knows no tenants fails instead of ending the sessions of every tenant. |
 | `InMemorySubjectSessionRegistry`, behaviour change | Keyed by principal - tenant and subject id - and bound to a tenant (`TenantId.DEFAULT`, or the one of the new constructor). Until now `clearAll(admin)` ended the registrations of `admin` in every tenant. A tenant-scoped `clearAll`/`sessionsOf` that meets registrations of the same subject id under the bound tenant logs WARN `session-registry/registered-under-bound-tenant` at most once a minute, with both tenants and without the subject id; it does not end them (SL055-D1, option a). |
 | `StoreBackedSubjectSessionRegistry`, behaviour change | Bound to the tenant of its constructor; the tenant overloads address another one. A record is only refreshed, revoked, listed or cleared for the tenant it carries: `register` replaces an `ACTIVE` record of another tenant by one of its own, `unregister` leaves it untouched - both log WARN `session-registry/foreign-tenant-record` -, and a `REVOKED` record blocks its id in every tenant, as before. Until now `register` for `beta` refreshed a record of `acme` and kept it under `acme`, and `unregister` revoked it across the boundary. |
-| `LogoutService`, `SubjectClearingLogoutService`, `NoopLogoutService`, `VaadinLogoutService` | `logout(TenantId, SubjectId, LogoutScope)` (new default, experimental) and `SubjectClearingLogoutService.logoutWithOutcome(TenantId, ...)`; the default refuses `AllSessionsOfSubject` for a tenant other than `DEFAULT`. `VaadinLogoutService.logoutAllSessions(subject, tenant)` clears the application registry for that tenant, and still revokes the session records of that tenant when the registry refuses, rethrowing its failure afterwards. Remembered incomplete logouts are kept per principal. |
+| `LogoutService`, `SubjectClearingLogoutService`, `NoopLogoutService`, `VaadinLogoutService` | `logout(TenantId, SubjectId, LogoutScope)` (new default, experimental) and `SubjectClearingLogoutService.logoutWithOutcome(TenantId, ...)`; the default refuses `AllSessionsOfSubject` for a tenant other than `DEFAULT`. `VaadinLogoutService.logoutAllSessions(subject, tenant)` clears the application registry for that tenant, and still revokes the session records of that tenant when the registry refuses, rethrowing its failure afterwards. Remembered incomplete logouts are kept per principal; since RF09 a logout without a tenant keeps them under the registry's bound tenant (see above). |
 | Tests | `SubjectSessionRegistryTenantAndBoundTest` (two tenants with one subject id in both registries, the takeover and the refused revocation of a foreign record, the warnings, the logout overloads and the refusing defaults), `VaadinLogoutServiceTest` (`logoutAllSessions(admin, beta)` leaves `acme/admin` registered; a tenant-less registry refuses while the store record of `beta` is revoked). |
 
 ### The session registry warns about a raw session id (SL056, decision SL056-D1)
@@ -1845,7 +1894,7 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 | `JoseLimits.isCanonicalCompact(String, int)` (core, new, experimental, CWE-347, CWE-20) | A compact JWS or JWE is canonical when it has the expected number of segments, consists of base64url characters and dots only (no padding, no white space, no other character, RFC 7515 §2) and has no empty segment - except the encrypted key of a JWE (`dir`, `ECDH-ES`, RFC 7516 §7.1). The segment counts are the new public constants `JoseLimits.JWS_SEGMENTS` (3) and `JoseLimits.JWE_SEGMENTS` (5), which the parsers pass instead of bare numbers. |
 | `NimbusJwtValidator`, `JweUnwrappingJwtValidator`, `NimbusJweDecoder` (`jCustos-jwt`), `NimbusDpopProofValidator` (`jCustos-dpop`), behaviour change | A value that is not canonical is `MalformedJwt` / `Malformed` / `ProofMalformed` before the key lookup and before the JOSE library parses it. The library skips characters outside the alphabet and trims white space, so up to 00.86.00 `token + "!"`, `token + "="`, `" " + token` and a `*` inside the signature validated with the same claims under a different raw value; everything keyed on that value - `ValidatedJwt.compact()`, the cache of `TokenExchangeStrategy` - was no function of the token. `NimbusJwtValidator` reads the header first, so an unsecured token (`alg: none`, empty signature) keeps its code `jwt/algorithm-none-attempted`. |
 | `RestTokenCredentialFilter` (`jCustos-rest`), behaviour change | A bearer value with the segment count of a compact JWS or JWE (three or five parts) that is not canonical is not bound at all: the handler runs with an empty slot, as for a request without a bearer token, with or without a validator (SL189-D1, option a; DEBUG `propagation/inbound-token-not-canonical`). Up to 00.86.00 a value the validator refused was bound as a `BearerToken` - forwardable, without an expiry - so `token + "!"`, `token + "!!"` and so on each reached `TokenExchangeStrategy` under a raw value of its own and cost one exchange request; the holder of one valid token forced a token exchange per request. Opaque tokens of another shape are bound as before. |
-| `ValidatedJwt` (core, Javadoc) | `compact()` is the canonical spelling when it comes from a jCustos validator and is safe to use as a key. |
+| `ValidatedJwt` (core, Javadoc) | `compact()` is the canonical spelling when it comes from a jCustos validator and is safe to use as a key; for the unused bits of the last character of a segment this holds only since RF02 (below). |
 | Tests | `JoseLimitsCanonicalCompactTest` (core, 22 cases): empty segments, two consecutive dots, `+` and `/`, padding, white space, wrong segment counts, the empty JWE encrypted key. `JoseCompactRobustnessTest` (`jCustos-jwt`): the issued JWS is accepted and its `compact()` unchanged; `token + "="`, `"!"`, `"~~~"`, `"ä"`, a leading blank, a trailing tab and a `*` inside the signature are `MalformedJwt`; the same for a real JWE through the decorator and the decoder; a `dir` JWE with an empty encrypted key passes the check and is refused by the allow-list. `DpopCanonicalProofTest` (`jCustos-dpop`, fresh EC key): the same spellings of a valid proof are `ProofMalformed`. `RestTokenCredentialFilterExchangeVariantsTest` (`jCustos-rest`, 7; the real filter, the real `NimbusJwtValidator` with a generated RSA key, the real `TokenExchangeStrategy` and `InMemoryTokenExchangeCache`, a counting token endpoint on a loopback JDK `HttpServer`): the issued token is bound as `OidcAccessToken` and exchanged once; `token!`, `token!!`, `token=`, `token==`, `token~~~`, `token~~~~~~` and a `*` inside the signature are not bound, the handler runs with an empty slot and the token endpoint stays at one request; the issued spelling is still answered from the cache; without a validator a variant is not bound either and a canonical value is bound as a `BearerToken`; an opaque token with `~`, `+`, `/` and `=` is bound and exchanged as before. The variants fail against the code without the filter change. |
 
 ### A signed or encrypted token has no second spelling in its unused bits (RF02, completes SL189, decision RF02-D1)
@@ -2009,7 +2058,7 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 
 | Area | Change |
 |---|---|
-| `ReplayStoreContract` (`jCustos-events-testkit`, CWE-367, CWE-1068) | New checks: 32 threads marking one id in 8 rounds produce exactly one winner per round; `null` arguments are refused; `purgeExpired` keeps a mark until its expiry and drops it one millisecond later; the scope of SL164, and that a bare mark of 00.86.00 is seen under every origin while a scoped mark is no bare one. Optional hooks `secondNodeStore(store)` and `reopen(store)`: a second store over the same storage sees the mark and races atomically with the first, and a reopened store still knows the mark. Until now a store that checked and marked in two steps passed the contract. |
+| `ReplayStoreContract` (`jCustos-events-testkit`, CWE-367, CWE-1068) | New checks: 32 threads marking one id in 8 rounds produce exactly one winner per round; `null` arguments are refused; `purgeExpired` keeps a mark until its expiry and drops it one millisecond later; the scope of SL164, and that a bare mark of 00.86.00 is seen under every origin while a scoped mark is no bare one. Optional hooks `secondNodeStore(store)` and `reopen(store)`: a second store over the same storage sees the mark and races atomically with the first, and a reopened store still knows the mark. Until now a store that checked and marked in two steps passed the contract. These checks ran over the bare id; RF12 (below) runs them over the scoped methods as well. |
 | `JCustosEventReplayStore` (Javadoc) | The contract is the acceptance test of a store. |
 | Tests | `ReplayStoreContractCatchesCheckThenActTest` (3): a check-then-act store passes the sequential checks and fails the contention check; the optional checks are skipped without hooks. Enterprise `EclipseStoreReplayStoreContractTest` provides both hooks. |
 
@@ -2403,7 +2452,7 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 
 | Area | Change |
 |---|---|
-| `SubjectBinding` (`jCustos-standalone`, new, experimental), CWE-613, CWE-226 | `runAs(subject, type, runnable)`, `callAs(subject, type, callable)` and `wrap(subject, type, runnable)` bind a subject for the duration of a task and, in a `finally` block - also when the task throws - restore the thread's previous binding or remove the subject. With the per-thread `ThreadLocalTokenCredentialStore` the token slot is empty during a task that runs as another subject and is restored afterwards. A logout during the task leaves the thread without subject and token. A store that all threads share is not written (`standalone/subject-binding-shared-store`, logged once per process). The building block for handing work to a pooled thread without the DX thread propagation. |
+| `SubjectBinding` (`jCustos-standalone`, new, experimental), CWE-613, CWE-226 | `runAs(subject, type, runnable)`, `callAs(subject, type, callable)` and `wrap(subject, type, runnable)` bind a subject for the duration of a task (a task made by `wrap` before a logout runs anonymously since RF10, below) and, in a `finally` block - also when the task throws - restore the thread's previous binding or remove the subject. With the per-thread `ThreadLocalTokenCredentialStore` the token slot is empty during a task that runs as another subject and is restored afterwards. A logout during the task leaves the thread without subject and token. A store that all threads share is not written (`standalone/subject-binding-shared-store`, logged once per process). The building block for handing work to a pooled thread without the DX thread propagation. |
 | `ThreadLocalSubjectStore` (`jCustos-standalone`), CWE-613 | Every binding remembers the logout epoch of the store; `currentSubject(...)` ignores a binding of an earlier epoch. The new `invalidateAll()` starts a new epoch, and `StandaloneLoginFlow.logout()` calls it when `logoutEndsEveryThread()` is `true` - the default. A subject a task left bound on a pooled worker is therefore no longer seen after the user logged out on another thread; a later task without a binding of its own is refused instead of running as the logged-out user. `ThreadLocalSubjectStore.perThreadLogout()` (new, experimental) keeps the earlier per-thread logout for applications that sign in a different user on each thread. |
 | README section 4, `FEATURES.md`, Javadoc | README section 4 and the Javadoc of `ThreadLocalSubjectStore` name `SubjectBinding` as the way without the DX wrapper, require `deleteCurrentSubject` in a `finally` block for a hand-made binding, and describe the logout across threads and the opt-out. |
 | Tests | `SubjectBindingTest` (new): `wrap` binds for the task only and the next task on the same worker sees no subject, also after a task that throws; an existing binding is restored; `callAs` returns and passes a checked exception on; the token slot belongs to the subject; a logout during the task restores nothing; a shared store is not written; a binding left on the worker by a bare `setCurrentSubject` is gone after `flow.logout()` on the main thread and a `@RequiresRole("ADMIN")` call through `SecuredProxy` on the worker is refused; `perThreadLogout()` keeps the other thread's binding; `invalidateAll()` ends earlier bindings only; README section 4 and the Javadoc carry the cleanup and the helper. |
@@ -3094,7 +3143,7 @@ SC061 describes the overflow that SL058 removed: `SessionDurations.elapsedBeyond
 |---|---|
 | Cause | A bounded session store kept a `REVOKED` record for 30 days and nothing bounded the records of one account. An account that signed in about as often as the bound and then signed out everywhere turned the store into revocations that refused every new session - for every user - for 30 days, although the sessions behind them had ended at their absolute lifetime long before. |
 | `SessionEvictionOrder` (`jCustos-core`), new members, experimental | `REVOKED_GRACE` (five minutes), `registeredPolicy()` and `isRetired(record, now, policy)`: a `REVOKED` record is retired as well once the registered session policy answers `AbsoluteLifetimeExceeded` for its `createdAt` and the grace since the revocation has passed. A policy without an absolute lifetime (`NoopSessionPolicy`, an inherited `evaluate`), one that cannot be resolved or one that throws keeps the 30 days. An unresolvable policy - more than one registered (ER32) - is reported with the WARN line `session-store/eviction-policy-unresolved` for the first time in the process and for every further 1 000th, not on every save at the bound. |
-| `InMemorySessionStore`, `EclipseStoreSessionStore`, behaviour change | At the bound both apply the rule above. The Eclipse-Store store also holds at most 64 records per account (tenant and subject): a new active session of an account at its quota makes room among that account's own records - its oldest retired record, else its oldest active one; a quota full of revocations within their retention refuses that account's new session with `persistence/session-store-subject-quota-exceeded` and no one else's. A revocation or expiry is never refused by the quota. The records of an account are read from a transient index by account (tenant and subject) that the session table keeps beside its own index, rebuilt on open and after a failed write operation (SL196), so a sign-in counts the account's own records instead of walking up to 100 000 records under the write lock (CWE-400); `findBySubject` reads the same index. |
+| `InMemorySessionStore`, `EclipseStoreSessionStore`, behaviour change | At the bound both apply the rule above. The Eclipse-Store store also holds at most 64 records per account (tenant and subject; since RF08 the in-memory store as well): a new active session of an account at its quota makes room among that account's own records - its oldest retired record, else its oldest active one; a quota full of revocations within their retention refuses that account's new session with `persistence/session-store-subject-quota-exceeded` and no one else's. A revocation or expiry is never refused by the quota. The records of an account are read from a transient index by account (tenant and subject) that the session table keeps beside its own index, rebuilt on open and after a failed write operation (SL196), so a sign-in counts the account's own records instead of walking up to 100 000 records under the write lock (CWE-400); `findBySubject` reads the same index. |
 | `VaadinSessionRevocation.revoke` | A record that is revoked already keeps the instant of its first revocation; a repeated revocation no longer renews its retention. |
 | Docs | Javadoc of `SessionStore`, `SessionEvictionOrder`, `InMemorySessionStore`, `EclipseStoreSessionStore`, `EclipseStoreJCustosStorage.sessionStore()` and `SessionStoreContract`. |
 | Tests | `EclipseStoreSessionStoreRevocationFloodTest` (6, new): the flood of one account with "sign out everywhere" over `StoreBackedSubjectSessionRegistry` still refuses within the lifetime and makes room after twelve hours and the grace, also after a restart; the quota of 64, which refuses only the flooding account; the index by account rebuilt on open, which counts another account's records out and keeps the order of the table; a revocation of a new id passes the quota; a `NoopSessionPolicy` keeps the 30 days; the grace. `StoredTableTest.groupIndexFollowsEveryMutation` and `noGroupsWithoutGroupBy` (new): the index follows put, a changed group, remove, `removeIf`, eviction and `touch` and is rebuilt with the table; `EclipseStoreFailedCommitTest` (two cases extended): after a taken-back write the index by account matches the table, also after a restart. `InMemorySessionStoreBoundTest.evictionOrderWithThePolicy` and `unresolvedPolicyReportIsThrottled` (new); `VaadinSessionRevocationPipelineTest.repeatedRevoke_keepsTheFirstRevocationInstant` (new). Without the change the cases past the lifetime, the quota and the repeated revocation fail. |
@@ -3301,7 +3350,7 @@ The five log lines of `MyLoginView` in `demo-vaadin` and `demo-vaadin-rest-clien
 | Area | Change |
 |---|---|
 | Problem | `jc_validsig_fingerprints` read the `VALIDSIG` lines of `gpg --status-fd` and took the last one. A file signed by the release key and a second, revoked or unknown key - or by the release key twice, once with a revoked subkey - carries one `GOODSIG` next to a `REVKEYSIG`, `ERRSIG` or `NO_PUBKEY`; gpg exits with 0 for the good one, and the parser accepted the release key. |
-| `scripts/lib/release-common.sh` | `jc_validsig_fingerprints` accepts exactly one signature: one `NEWSIG` at most, exactly one result line, which is `GOODSIG`, exactly one `VALIDSIG`, whose key matches the `GOODSIG`; any `BADSIG`, `ERRSIG`, `EXPSIG`, `EXPKEYSIG`, `REVKEYSIG` or `NO_PUBKEY` refuses the file. Artefact signatures and tag signatures (`jc_check_tag_signature`) go through it. The enterprise edition carries the same program (`release-trust.sh`). |
+| `scripts/lib/release-common.sh` | `jc_validsig_fingerprints` accepts exactly one signature: one `NEWSIG` at most, exactly one result line, which is `GOODSIG`, exactly one `VALIDSIG`, whose key matches the `GOODSIG` (for v5 and v6 keys since RF14, below); any `BADSIG`, `ERRSIG`, `EXPSIG`, `EXPKEYSIG`, `REVKEYSIG` or `NO_PUBKEY` refuses the file. Artefact signatures and tag signatures (`jc_check_tag_signature`) go through it. The enterprise edition carries the same program (`release-trust.sh`). |
 | Tests | `scripts/tests/test_release_signature.py` (9), with real gpg keys in a temporary `GNUPGHOME` and a real `git mktag`: one signature by the pinned key passes; the revoked pinned key alone fails; another key and the revoked pinned key in one file fail in either order, two valid signatures in one file fail, and so does a tag whose single armour block holds another key's and the revoked pinned key's signature (`jc_check_tag_signature`); the pinned key next to an unknown key fails in either order; a rotated pin rejects the file with two signatures; lines that are no status lines are ignored. Against the parser before this change the cases with two signatures (another key followed by the revoked pinned key, two valid signatures, the tag, the unknown key) are accepted. |
 
 ### A signature of a v5 or v6 release key is accepted (RF14, follow-up to SC165, CWE-347)
@@ -3338,7 +3387,7 @@ The five log lines of `MyLoginView` in `demo-vaadin` and `demo-vaadin-rest-clien
 | Area | Change |
 |---|---|
 | Problem | `verify_published` of `deploy-jsentinel.sh` fetched POM, jar and the JSON SBOM of every module and verified their signatures only. A signature binds bytes to a key, not to a path: a registry that served the correctly signed files of an older release under the new version passed, and the sources and Javadoc jars and the XML SBOM were not fetched at all. |
-| `scripts/lib/release-common.sh` | New: `jc_verify_published` (moved from `deploy-jsentinel.sh`), `jc_published_suffixes`, `jc_coordinates_match` and `jc_manifest_sha256`. Every published file - POM, jar, sources, Javadoc, both SBOM formats; the parent its POM and SBOMs, the BOM its POM - is fetched with its `.asc`, its signature verified against the pinned key, and the coordinates it declares compared with its path: `pom.properties` in the jar and the sources jar, `groupId`/`artifactId`/`version` (or the parent's) in the POM, `metadata.component` in both SBOMs, the version in the title of the Javadoc's `index.html`. A file of another kind fails. After the upload each file, and its `.asc` where the build kept one, is compared by SHA-256 with the build output of the run, and a passing run writes `target/registry-release-<version>/jsentinel-release.manifest.txt` with the SHA-256 of every file and signature. The function refuses a base URL other than `https://` or loopback `http://` itself. |
+| `scripts/lib/release-common.sh` | New: `jc_verify_published` (moved from `deploy-jsentinel.sh`), `jc_published_suffixes`, `jc_coordinates_match` and `jc_manifest_sha256`. Every published file - POM, jar, sources, Javadoc, both SBOM formats; the parent its POM and SBOMs, the BOM its POM - is fetched with its `.asc`, its signature verified against the pinned key, and the coordinates it declares compared with its path: `pom.properties` in the jar and the sources jar, `groupId`/`artifactId`/`version` (or the parent's) in the POM, `metadata.component` in both SBOMs, the version in the title of the Javadoc's `index.html`. A file of another kind fails. After the upload each file, and its `.asc` where the build kept one, is compared by SHA-256 with the build output of the run (since RF01 with what the run installed into its local repository, see below), and a passing run writes `target/registry-release-<version>/jsentinel-release.manifest.txt` with the SHA-256 of every file and signature. The function refuses a base URL other than `https://` or loopback `http://` itself. |
 | `scripts/deploy-jsentinel.sh` | `--verify-published <version> --manifest <file>` compares files and signatures with such a manifest as well; without it the output says that nothing binds the files to the release build. A release or dry run refuses `JCUSTOS_VERIFY_BASE_URL`: the check after the upload reads from the registry the release went to. The messages after the upload say what was checked. |
 | Docs | Header and usage of `deploy-jsentinel.sh`; `docs/security/release-verification.md`. |
 | Tests | `scripts/tests/test_verify_published.py` (9), with synthetic releases 0.0.1 and 0.0.2 of `jCustos-core` in all six kinds of file, signed by a throw-away key and served by a loopback HTTP server: the signed 0.0.1 files under 0.0.2 fail with "carries a valid release signature, but is not that artefact" for all six; a POM of another module and a Javadoc jar of another version fail; a sources jar with a foreign signature and a Javadoc jar without one fail; a jar of a second build fails against the build output (and no manifest is written) and against a manifest; the complete release passes without, with the build output (6 of 6, 12 manifest lines) and with the manifest, and a re-signed jar fails against the manifest; `--manifest` needs a file and `--verify-published`, and `JCUSTOS_VERIFY_BASE_URL` is refused outside it. Against the function before this change all six behavioural tests fail. |
@@ -3498,10 +3547,40 @@ The five log lines of `MyLoginView` in `demo-vaadin` and `demo-vaadin-rest-clien
 
 SC186 asked for NFKC normalisation before validation and hashing, or for a documented refusal of non-ASCII input. Commit `4977fb6f` (SL032, SL036, SL045, SL047) normalises every password with NFKC in `DefaultPasswordHashingService` by default (`PasswordNormalizer`; another `PasswordInputPolicy` through `DefaultPasswordHashingService.withInputPolicy(...)`), refuses unrepresentable input first and raised the default minimum; `3d96395a` (SC169 to SC173) aligned the ASVS and NIST mappings, the traceability matrix and `gaps.md`. See the entry "Passwords are normalised before they are measured, hashed and verified" (SL045). No further change.
 
+## Known limitations
+
+Limits that this release documents rather than removes; each is described in its entry above.
+
+- **Session state across nodes.** The session attributes of jCustos (version snapshot and others)
+  are not serialisable (ER42-D2), and a session with a signed-in user who holds a backend token is
+  not either (SC184): keep session persistence and replication off, or use sticky sessions. The
+  memory of incomplete logouts (SL057) and the single-flight coalescing of concurrent refreshes
+  (ER52) hold within one JVM only.
+- **Queued tasks after a logout** (RF10). The check relies on the logout epoch of the default
+  `ThreadLocalSubjectStore`; with `perThreadLogout()` or a thread-confined store of one's own, a task
+  queued before a logout still runs as the logged-out user.
+- **Directories above trusted files.** `CalibrationProfileStore` does not judge the directory of a
+  profile (RF06-D1), and the bootstrap token directory is checked but not pinned with a
+  `SecureDirectoryStream`; the directories above it are not checked (SC067).
+- **One tenant per credential layer** (SC181). The metrics SPI and the tenant resolvers of the
+  credential pipeline are documented as unwired (SL117).
+- **Demo gaps** (SL106-F1). `demo-jcustos-vaadin-rest-client` relies on the sweep alone to end the
+  session record, and the undo of a login without a record is not tested at run time in the two
+  in-memory demos.
+
 ## Decisions
 
-Implemented with the recommended option; the decision items are in the tracker and await the
-maintainer's confirmation:
+Decided by the maintainer:
+
+| Item | Question | Decided option |
+|---|---|---|
+| AL-D1 (`3346b65b`) | How, in which version and with which scope are the legacy items of the security hardening worked off? | (b) As a workflow, as for 00.84.30, in the 00.87.00 window, including the remainder of the analysis of 2 December 2026 that had never been reviewed |
+| AL-D2 (`62eca2ed`) | How are the 221 confirmed low findings SL001–SL221 implemented? | (a) Bundled per module, all in 00.87.00 |
+| AL-D3 (`fb470321`) | How are the 186 SC findings of the missing reviews implemented? | (a) Bundled and risk first: SC001 and the 33 medium findings before the SL bundles, the 152 low ones after them, all in 00.87.00 |
+
+Still open for the maintainer: the following decision items are `proposed` in the tracker. Each was
+implemented with the option shown, which is the recommended one unless the row says otherwise; the
+maintainer confirms it or decides differently:
 
 | Item | Question | Implemented option |
 |---|---|---|
@@ -3611,7 +3690,6 @@ maintainer's confirmation:
 | SL011-D2 (`abde2596`) | Which key hash does a bundle of unknown keys from one client address carry? | (a) `UNATTRIBUTED_KEY_HASH` and an empty subject once it stands for more than one refusal. |
 | SL014-D1 (`79fcf438`) | How is a `LoginAttemptStore` without atomic attempt operations handled? | (a) The four operations are abstract; the former defaults are `LegacyLoginAttemptStore`, reported by `isStoreAtomic()`, a WARN line and the finding `bruteforce/store-not-atomic` - a WARNING in PRODUCTION, an ERROR in STRICT only, although the finding asked for an ERROR in PRODUCTION as well |
 | SL015-D1 (`53d59a60`) | From which length and in which form is the user name of login audit events bounded? | (a) Unchanged up to 256 characters, beyond that 128 characters, `...` and the throttle's digest key; `LoginView` refuses such a name on the server |
-
 | SL021-D1 (`c9256c2e`) | How is a binding through `@JCustosAnnotation` marked as no restriction? | (a) An attribute `kind()` with `RESTRICTION` (default) and `ADVICE`; a restriction without an evaluator is refused |
 | SL023-D1 (`d1ecfe47`) | Do `PermissionGuard` and `SecuredVisibility` match wildcards and the role hierarchy as the enforcer does? | (a) Yes; `hasPermissionExactly` and `hasRoleExactly` keep the literal comparison |
 | SL024-D1 (`ef40ee25`) | What happens to a second policy name or resource type in the registry? | (a) Refused, the first stays; `replace(...)` for the deliberate exchange; bootstrap findings `policies/duplicate-*`; `namedOwnerOrAdmin(...)` |
@@ -3755,6 +3833,12 @@ maintainer's confirmation:
 | SC183-D1 (`e577185d`) | What do the services with `withAbuseDetection(...)` do with `AbuseDecision.Delay`, which they cannot apply? | (a) Refuse the delayed request like a blocked one and count it as a failure (recommended, proposed) |
 | SC183-D2 (`a2b8c97d`) | Does `PasswordChangeService` refuse a delay as well? | (a) Yes, like the reset and verification services: `VerificationUnavailable`, audited `THROTTLED`, counted as a failure (recommended, proposed) |
 | SC184-D1 (`c41f16a0`) | What happens to a pending second-factor login when the Vaadin session is serialised? | (a) Subject and backend token are `transient`; a pending login read back is dropped and the user signs in again (recommended, proposed) |
+| SC065-D1 (`d4e900dc`) | Which code do the failure lines of the audit publication in `PasswordResetService` and `EmailVerificationService` carry? | The shared `audit/sink-failure` of `SafeAuditPublisher`, not a code of their own (`accountlifecycle/audit-failed`), so that a failed audit publication is reported one way (ER33-D1) |
+| SC066-D1 (`d667a120`) | Where do `host` and `requestedAccount` stand in the audit fields of `EmergencyAccessRejected`, and what is recorded for an account name shaped like a PUK? | Both before `tenant`, which stays the last field, absent values left out; a PUK-shaped name is recorded as `<puk-shaped>` |
+| SC067-D1 (`eb1620d7`) | Is the directory rule delivered with SL004 enough for `FileBootstrapTokenStore`, or is the directory pinned with a `SecureDirectoryStream` as well? | The rule of SL004 stays; no `SecureDirectoryStream`, the residual is documented in the class Javadoc |
+| SL106-D1 (`4e189a56`) | How is the undo of a login without a session record tested in the in-memory demos `demo-jcustos-vaadin` and `demo-jcustos-vaadin-rest-client`? | (b) No store seam in reference code meant to be copied; tested at run time in the three demos whose store can fail, the gap carried over as SL106-F1 |
+| SL107-D1 (`7c533a89`) | How do the Vaadin skill demos end the session record at sign-out and session end? | Sign-out and session end delete the `ACTIVE` record instead of marking it `REVOKED`; the library-side end in `VaadinLogoutService` (option c) is not part of this release |
+| SP-D1 (`b6a82530`) | Are private helper methods that return `null` for success and a text for the reason of a failure moved to `Result` in 00.87.00 already? | No; they are moved to `Result` in 00.88.00, the standards pass of 00.87.00 leaves them as they are |
 
 ## Upgrading
 
@@ -3910,7 +3994,9 @@ deploying, check:
 - **`ReplayStoreContract` checks atomicity (SL165), breaking for implementors.** A store whose
   `markSeen` checks and marks in two steps now fails `markSeenIsAtomicUnderContention`; make it
   one atomic step. Persistent or shared stores override `reopen` and `secondNodeStore` so that
-  the restart and second-node checks run.
+  the restart and second-node checks run. Since RF12 the same checks run over `markSeen`,
+  `hasSeen` and `forget` with tenant and producer: a store that overrides them keeps them atomic
+  and durable as well.
 - **`SessionRevokedEvent` ends no session by itself (SL166), documentation.** Up to and including
   00.86.00 no shipped component ended sessions on `SessionRevokedEvent`, although its Javadoc
   said so. Hosts that relied on it register a listener that calls
@@ -5564,7 +5650,9 @@ deploying, check:
   profile that is a symbolic link, has a second name, belongs to another account, is writable by
   group or others, is larger than 16 KiB or has a non-integer parameter
   (`IllegalStateException`, `calibration/profile-refused`, or `IllegalArgumentException`);
-  `save` refuses a symbolic link at the profile path and writes the file `rw-------`. Give an
+  `save` refuses a symbolic link at the profile path and writes the file `rw-------`; since RF06
+  it also refuses when another entry is put at the temporary name or the profile path during the
+  write. Give an
   existing profile to the service account with `chmod 600` (or `644`); a profile produced under
   an operator account is handed to the service account before the start. Check a loaded profile
   with `CalibrationProfile.requireWithin(...)` before it becomes the defaults of a policy.
@@ -6090,3 +6178,143 @@ deploying, check:
   block that leads to the application; behind Caddy add `header_up -Proxy-auth-cert` and
   `header_up -Proxy-ssl-id`. Or switch the headers off at the customizer. Then run the curl check
   of "Verifying a deployment" with a forged `X-Forwarded-Host`.
+
+## Release gates
+
+**Standards pass** (HasLogger, HttpStatus, MediaType, Result, Vaadin i18n, constants) over the lines
+the window added or changed, ten findings SP01–SP10 in both editions. In this edition (`cd604eb9`):
+the test stubs and `HttpDemoBackendClient` use `HttpStatus` (SP01, SP02), the `demo-rest` tests
+`MediaType` (SP04); `SessionEvictionOrder.registeredPolicy()` and the testkit hook
+`EnvelopeStoreContract.newWindowedEnvelopeStore(int)` return an `Optional` instead of `null` (SP06,
+SP07, both new in 00.87.00, so no released API changes); the step names of
+`RevokingCredentialChangeListener`, the registered claims of `AuthorizationRequestSigner` and the 15
+keys `AuditEventFields` writes for more than one record are named constants (SP08–SP10; the audit
+line is byte-identical). SP03 and SP05 concern the enterprise edition. Logging (`HasLogger`) and the
+Vaadin translations were checked and found in order. Private helper methods that return `null` for
+success and a text for the reason of a failure stay as they are in this release; decision SP-D1
+(`b6a82530`, open) moves them to `Result` in 00.88.00.
+
+**Exit review** of the delivered state (marker item `d864285f`), every finding verified by a second
+reviewer who tried to refute it: seven areas (core credentials; core sessions, authorisation, audit
+and bootstrap; JOSE, OAuth2 and REST; Vaadin, WebAuthn and the processors; events, persistence and
+the testkits; the enterprise edition; build, demos and documentation), 28 raw findings, 15
+confirmed (one high, two medium, twelve low, all on paths this window delivered) and 13 refuted
+(documented limits, already covered by a decision, or unreachable in a correctly wired
+installation). All 15 were fixed in this window before the release, none was deferred to 00.88.00.
+Fourteen touch this edition; RF03 concerns the enterprise edition only, and RF12, RF13 and RF14
+both editions. Each is described in its entry above, next to the item it completes:
+
+- RF01: the check after a registry upload compares with the POMs Maven installed and deployed
+  (`9c2195ef`).
+- RF02: JOSE segments that are not canonical base64url are refused (`14fc8fd2`).
+- RF04: a new password with an unpaired surrogate is refused before any KDF run (`3cb41ddd`).
+- RF05: the spraying and stuffing detectors count a client in its address bucket (`e0ca0fe9`).
+- RF06: calibration profiles are written through the channel that created the temporary file, safe
+  against links (`c0c39c05`).
+- RF07: the session registry refuses a registration at its bound instead of forgetting another
+  account's (`15f7266a`).
+- RF08: `InMemorySessionStore` applies a quota per account (`6e514026`).
+- RF09: a repeated logout finds the incomplete sessions through either overload (`7dde2533`).
+- RF10: a task captured before a logout no longer binds the logged-out subject (`2c711dd2`).
+- RF11: the guarantees of a protected constructor of a `@Secured` class are stated correctly
+  (`b53259ee`).
+- RF12: the replay-store contract checks the scoped methods (`8394b729`; enterprise `7f5ff6e`).
+- RF13: an envelope id stored by two origins can be found per origin (`70959eb2`; enterprise
+  `a643b67`).
+- RF14: signatures of v5 and v6 release keys are verified (`8864cd61`; enterprise `2114910`).
+- RF15: the documentation of `--compare` names every kind of file it compares (`65da7394`).
+
+**Mutation coverage**: see below.
+
+## Mutation coverage
+
+Measured with pitest-maven 1.31.0 (JUnit 5 plugin 1.2.3, default mutators, 2 threads) on the code as
+committed on 30 December 2026, RF01–RF15 included, on 17 community modules changed in this window
+(and on six enterprise modules, see the enterprise release notes), run one at a time. The baseline is the last recorded measurement of the module.
+
+| Module | Baseline | 00.87.00 (killed/generated) | Line coverage | Against baseline |
+|---|---:|---:|---:|---|
+| `jCustos-core` | 83 % (8665/10381, 00.86.00) | 83 % (10726/12863), run in 8 class partitions | 90 % (22711/25165) | flat |
+| `jCustos-vaadin` | 88 % (00.86.00) | 87 % (2723/3119) | 90 % | −1 pp |
+| `jCustos-rest` | 88 % (892/1018, 00.86.00) | 85 % (1041/1224) | 88 % | −3 pp |
+| `jCustos-persistence-eclipsestore` | 84 % (00.86.00) | 82 % (1587/1940) | 91 % | −2 pp |
+| `jCustos-persistence-testkit` | 34 % (00.86.00) | 34 % (952/2769) | 97 % | flat |
+| `jCustos-events` | 90 % (00.86.00) | 89 % (1434/1613) | 94 % | −1 pp |
+| `jCustos-events-testkit` | 28 % (41/144, 00.84.00) | 34 % (145/430) | 97 % | +6 pp |
+| `jCustos-dx` | 75 % (00.86.00) | 78 % (1030/1328) | 89 % | +3 pp |
+| `jCustos-dx-standalone` | 96 % (64/67, 00.85.00) | 96 % (186/194), first run 79 % (154/194) | 95 % | flat (first run −17 pp) |
+| `jCustos-dx-vaadin` | 87 % (00.85.00) | 85 % (236/278) | 89 % | −2 pp |
+| `jCustos-standalone` | 95 % (53/56, 00.85.00) | 92 % (156/169) | 96 % | −3 pp |
+| `jCustos-processor` | 97 % (213/219, 00.84.00) | 94 % (358/380), first run 91 % (344/380) | 96 % | −3 pp (first run −6 pp) |
+| `jCustos-propagation-oidc` | 71 % (00.84.00) | 85 % (111/131) | 96 % | +14 pp |
+| `jCustos-webauthn` | 78 % (00.86.00) | 80 % (434/543) | 87 % | +2 pp |
+| `jCustos-admin-cli` | 65 % (00.86.00) | 70 % (258/371) | 85 % | +5 pp |
+| `jCustos-vaadin-starter` | 79 % (00.86.00) | 82 % (409/500) | 89 % | +3 pp |
+| `jCustos-oauth2` | 80 % (207/258, 00.84.30) | 78 % (333/427), first run 72 % (306/427) | 89 % | −2 pp (first run −8 pp) |
+
+`jCustos-core` ran out of heap in a single run: `.mvn/jvm.config` caps Maven at 512 MB and overrides
+`MAVEN_OPTS`, and the number of mutations has grown from 10 381 to 12 863. Instead of changing the
+configuration, core was measured in eight runs, each mutating one part of the classes (WebAuthn,
+password, the other credential code, authentication, authorisation, audit, brute force with policy
+and session, and the rest) against the full test suite. No class appears in two runs, and the eight
+results add up to the figure in the table. Every other module ran in a single pass.
+
+Four modules first fell more than 3 pp below their baselines. In each, new code from this window had
+arrived without tests that pin it, and tests were added before the release - test sources only, no
+production change, no mocks:
+
+- `jCustos-dx-standalone`, 79 % against 96 %: 37 of its 40 survivors sat on lines of this window
+  (the SC017 and RF10 branches of `StandaloneThreadPropagationContext.wrap`, the line reading of
+  `SecretPrompt` from SC140 and the holder rollback of SL119). `StandaloneThreadPropagationBranchesTest`,
+  `SecretPromptLineEdgesTest` and `StandaloneRefusedAfterPublishRollbackTest` bring it to 96 %
+  (PIT87.2, `2665c320`).
+- `jCustos-oauth2`, 72 % against 80 %: no test of the module ran the new `FederatedLoginAudit`.
+  `FederatedLoginAuditTest` brings it to 78 % (PIT87.1, `0d64a9e6`); most of the remaining survivors
+  of the window sit in the key manager of `MutualTls`, which only a non-exportable PKCS#11 key
+  reaches.
+- `jCustos-processor`, 91 % against 97 %: 12 survivors from this window and code from 00.85.00 and
+  00.86.00 that no earlier pass had measured. `SecuredProcessorWindowRulesTest` and
+  `SecuredProcessorDiagnosticDetailsTest` bring it to 94 % (PIT87.3, `6db9f66d`); the remaining 22
+  survivors are equivalent or unreachable, each listed in the commit body.
+- In the enterprise edition `jCustos-oauth2-server-testkit`, 63 % against 79 % (PIT87.4, see the
+  enterprise release notes).
+
+`jCustos-rest`, `jCustos-standalone` and `jCustos-processor` end at exactly −3 pp on the rounded
+values, as `jCustos-rest` did in 00.86.00. Unrounded, `jCustos-processor` is 3.6 pp below its
+baseline; it stays there because only equivalent or unreachable mutants survive. The low values of
+`jCustos-persistence-testkit` and `jCustos-events-testkit` are those of contract suites: a removed
+assertion survives as long as every store under test keeps the promise it checks, so a contract
+scores low unless each assertion meets a store that breaks exactly that promise, as the enterprise
+`StoreContractSingleFaultTest` now does for the authorisation-server contracts.
+
+## Tests
+
+Tests: counts follow the final build.
+
+New tests use real stores, real Eclipse-Store storages in temporary directories, servers on the
+loopback interface (JDK `HttpServer`, embedded Jetty), real gpg keys in a temporary `GNUPGHOME`,
+released jars in a child JVM for the layout compatibility tests, JDK proxies where a failing
+collaborator is needed, and the Vaadin Browserless test library; no mocking framework is used.
+
+## Roadmap
+
+Follow-up candidates for 00.88.00, named in the entries and decisions above:
+
+- `Result` instead of `null` for the private helper methods of the standards pass (SP-D1).
+- A tenant-resolving audit path for the remaining multi-factor producers (SC022-D4 with RF04-D4,
+  RF04-D5 and SC011-D2), and the tenant in the audit line (ER34-F).
+- Serialisable session attributes of jCustos (ER42-D2).
+- The split of `AbstractJCustosBootstrap` into configuration appliers (ER47-D1) and the
+  signature-based index of the processor, with the coverage check in the DX reader (SL125, SC021-D1).
+- Wiring of the metrics SPI and the tenant resolvers of the credential pipeline (SL117-D1).
+- The start-up check of the stored emergency PUK hash (SC003-D2).
+- The unreviewed baseline of the static analysis (SA44-D1), and the pinning of the npm build of the
+  Vaadin demos (SC163).
+- The remaining demo gaps (SL106-F1) and the mutation coverage of the testkits.
+
+## Footnotes
+
+- Plan, continuation notes and workflows (umbrella repository): `docs/v00.87.00/`
+  (`fortsetzung-altlasten.md`, `workflows/`); finding texts of the analysis of 22 December 2026 under
+  `docs/analysis/security-2026-12-22/`.
+- Release item in the tracker: `clickup-86cbawyck`.
