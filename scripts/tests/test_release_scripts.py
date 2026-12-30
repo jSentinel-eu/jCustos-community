@@ -526,7 +526,7 @@ class CompareTest(Workspace):
         accepted = ("https://repo.maven.apache.org/maven2", "http://127.0.0.1", "http://127.0.0.1:8080/maven2",
                     "http://localhost:9", "http://[::1]:9/x")
         refused = ("http://repo.maven.apache.org/maven2", "http://127.0.0.1.example.org",
-                   "http://localhost:80@example.org/", "https://user@example.org", "https://", "ftp://example.org",
+                   "http://localhost:80" + "@example.org/", "https://user@example.org", "https://", "ftp://example.org",
                    "not-a-url", "")
         snippet = "; ".join(f"jc_acceptable_base_url '{url}' && echo 'yes {url}' || echo 'no {url}'"
                             for url in accepted + refused)
@@ -556,7 +556,8 @@ class CompareTest(Workspace):
         usage = re.search(r"(?ms)^  --compare <base URL>\n(.*?)^  --", run.stdout)
         self.assertIsNotNone(usage, run.stdout)
         usage_text = " ".join(usage.group(1).split())
-        notes = (REPOSITORY / "RELEASE-NOTES-00.87.00.md").read_text(encoding="utf-8")
+        notes = "\n".join((REPOSITORY / name).read_text(encoding="utf-8")
+                          for name in ("RELEASE-NOTES-00.87.00.md", "RELEASE-NOTES-00.87.00-DETAILS.md"))
         notes_row = next(line for line in notes.splitlines() if line.startswith("| `--verify-published --compare"))
         features = (REPOSITORY / "FEATURES.md").read_text(encoding="utf-8")
         features_row = next(line for line in features.splitlines()

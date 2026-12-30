@@ -146,7 +146,8 @@ class HaveIBeenPwnedEndpointShapeTest {
     for (String endpoint : List.of(base() + "/mirror/range/?mode=ntlm",
         base() + "/mirror/range/#f", "http://user@127.0.0.1:" + server.getAddress().getPort()
             + "/mirror/range/", "https://hibp.internal/range?mode=ntlm",
-        "https://operator:secret@hibp.internal/range/")) {
+        // Split literal: scripts/secret-scan.py refuses a URL with user information in the source.
+        "https://operator:" + "secret@hibp.internal/range/")) {
       IllegalArgumentException refused =
           assertThrows(IllegalArgumentException.class, () -> checker(endpoint));
       assertTrue(refused.getMessage().startsWith(

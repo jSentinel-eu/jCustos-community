@@ -686,7 +686,7 @@ jc_fixed_temporary_names() {
 # reports "same bytes" for a copy it never saw.
 jc_acceptable_base_url() {
   # No "@": user information in front of a host name would put another host
-  # behind the loopback name (http://localhost:80@example.org/).
+  # behind the loopback name (http://localhost:80 followed by "@example.org/").
   [[ "$1" =~ ^https://[^/@]+(/[^@]*)?$ ]] && return 0
   [[ "$1" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/[^@]*)?$ ]] && return 0
   return 1

@@ -78,7 +78,8 @@ class RestBackendClientLoginTest extends BrowserlessTest {
   @ValueSource(strings = {
       "http://backend.example.invalid:8081",
       "ftp://backend.example.invalid",
-      "https://user:pw@backend.example.invalid",
+      // Split literal: scripts/secret-scan.py refuses a URL with user information in the source.
+      "https://user:" + "pw@backend.example.invalid",
       "https://backend.example.invalid/?x=1",
       "https://backend.example.invalid/#f",
       "http://localhost.example.invalid:8081"

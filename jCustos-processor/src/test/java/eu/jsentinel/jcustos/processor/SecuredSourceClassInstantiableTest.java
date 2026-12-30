@@ -283,10 +283,15 @@ class SecuredSourceClassInstantiableTest {
   @DisplayName("RF11 the release note, README, Secured Javadoc and setup guide name the remaining paths")
   void documentation_namesTheRemainingPaths() throws IOException {
     Path root = repositoryRoot();
-    String releaseNotes = flat(root.resolve("RELEASE-NOTES-00.87.00.md"));
-    assertFalse(releaseNotes.contains(OLD_HEADING), "RELEASE-NOTES-00.87.00.md still promises "
+    // The per-item text moved into the companion file; both together are the release note.
+    String releaseNotes = flat(root.resolve("RELEASE-NOTES-00.87.00.md")) + " "
+        + flat(root.resolve("RELEASE-NOTES-00.87.00-DETAILS.md"));
+    assertFalse(releaseNotes.contains(OLD_HEADING), "RELEASE-NOTES-00.87.00(-DETAILS).md still promises "
         + "that @Secured classes cannot be instantiated past their wrapper");
-    for (String page : List.of("RELEASE-NOTES-00.87.00.md", "README.md",
+    assertTrue(releaseNotes.contains("same package"), "the release note does not name the same-package path");
+    assertTrue(releaseNotes.contains("anonymous subclass"),
+        "the release note does not name the anonymous-subclass path");
+    for (String page : List.of("README.md",
         "docs/dx/5-minute-setup-standalone.md",
         "jCustos-core/src/main/java/eu/jsentinel/jcustos/authorization/annotations/Secured.java")) {
       String text = flat(root.resolve(page));
