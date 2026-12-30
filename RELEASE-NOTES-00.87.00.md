@@ -6289,7 +6289,13 @@ scores low unless each assertion meets a store that breaks exactly that promise,
 
 ## Tests
 
-Tests: counts follow the final build.
+Full clean builds of the final state (30 December 2026), counted as `<testcase>` elements of the Surefire reports:
+the community reactor runs 14 612 tests in 58 modules, 78 of them skipped (74 store-contract cases whose
+assumption the store under test does not meet, for example a capability it does not declare, and the 4 timing tests,
+which run only with `-Djcustos.timing`), none failing. The enterprise reactor runs 1 851 tests in 12 modules, none
+failing or skipped. The first final build stopped at `SerializationSurfaceTest`: the RF04 exception
+`Argon2idPasswordHashProvider$Argon2idUnpairedSurrogateException` was missing from the serialisation allowlist; it is
+now listed under shape 2 (`throwable`, no hooks), and the survey in `serialization-policy.md` counts 108 classes.
 
 New tests use real stores, real Eclipse-Store storages in temporary directories, servers on the
 loopback interface (JDK `HttpServer`, embedded Jetty), real gpg keys in a temporary `GNUPGHOME`,
