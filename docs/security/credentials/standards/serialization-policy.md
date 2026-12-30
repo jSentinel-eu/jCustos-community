@@ -82,7 +82,7 @@ specifically **(1)** unless qualified otherwise.
 
 The survey is the allowlist, regenerated for 00.87.00 from the class files
 of every library module of the community edition (`jCustos-*/src/main` in
-the reactor; demos and test-only modules excluded): **107 classes in 14
+the reactor; demos and test-only modules excluded): **108 classes in 14
 modules**. The enterprise edition keeps its own list in its repository (seven
 `Throwable` classes in 00.87.00, checked by the enterprise copy of the test in
 `jCustos-monitoring`).
@@ -96,7 +96,7 @@ modules**. The enterprise edition keeps its own list in its repository (seven
 | `jCustos-identity-oidc-vaadin` | 4 | 2 listeners, 1 component, 1 session state |
 | `jCustos-oauth2-vaadin` | 4 | 1 component, 3 session state |
 | `jCustos-vaadin-starter` | 4 | 2 listeners, 2 components |
-| `jCustos-crypto-bc` | 3 | 3 throwables |
+| `jCustos-crypto-bc` | 4 | 4 throwables |
 | `jCustos-dx` | 2 | 2 throwables |
 | `jCustos-dx-vaadin` | 1 | 1 component |
 | `jCustos-oauth2` | 1 | 1 JDK collection |
