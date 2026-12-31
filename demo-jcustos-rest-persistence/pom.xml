@@ -20,6 +20,17 @@
   </properties>
 
   <dependencies>
+    <!-- Build order only: the processor runs from annotationProcessorPaths, and
+         without this edge Maven may build this module before it (empty local
+         repository of a release build). provided + optional: never on a consumer's
+         class path. -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-autoservice-processor</artifactId>
+      <version>${project.version}</version>
+      <scope>provided</scope>
+      <optional>true</optional>
+    </dependency>
     <dependency>
       <groupId>eu.jsentinel</groupId>
       <artifactId>jCustos-core</artifactId>
