@@ -78,18 +78,6 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
-    <!--
-      SL196 (00.87.00): the interim token of the REST second factor over the Eclipse-Store
-      single-use store whose commits fail - CommitFailingStorages from the test jar, a real
-      manager behind a JDK proxy. Test scope only.
-    -->
-    <dependency>
-      <groupId>eu.jsentinel</groupId>
-      <artifactId>jCustos-persistence-eclipsestore</artifactId>
-      <version>${project.version}</version>
-      <type>test-jar</type>
-      <scope>test</scope>
-    </dependency>
     <!-- SB61: end-to-end test of token propagation behind the real REST filters. -->
     <dependency>
       <groupId>eu.jsentinel</groupId>
@@ -143,4 +131,31 @@
     </plugins>
   </build>
 
+  <profiles>
+    <!--
+      SL196 (00.87.00): the interim token of the REST second factor over the Eclipse-Store
+      single-use store whose commits fail - CommitFailingStorages from the test jar, a real
+      manager behind a JDK proxy. Test scope only. In a profile that is off under
+      -Dmaven.test.skip=true: the registry release build skips the tests and produces no
+      test jars (they are never published), so the test jar of jCustos-persistence-eclipsestore
+      does not exist there and must not be resolved.
+    -->
+    <profile>
+      <id>sl196-commit-failing-storages</id>
+      <activation>
+        <property>
+          <name>!maven.test.skip</name>
+        </property>
+      </activation>
+      <dependencies>
+        <dependency>
+          <groupId>eu.jsentinel</groupId>
+          <artifactId>jCustos-persistence-eclipsestore</artifactId>
+          <version>${project.version}</version>
+          <type>test-jar</type>
+          <scope>test</scope>
+        </dependency>
+      </dependencies>
+    </profile>
+  </profiles>
 </project>
